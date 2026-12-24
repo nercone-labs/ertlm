@@ -1,6 +1,6 @@
 name: Test
 
-# Formatting, clippy, tests and the MSRV check through nercone-dev/workflows
+# The Build, then formatting, clippy, tests and the MSRV check through nercone-dev/workflows
 # (docs/test.md there), plus cargo-deny and CodeQL. The tests need no model
 # files and no GPU: they build small models of their own, and the GPU tests
 # skip themselves on a machine without one.
@@ -16,6 +16,10 @@ on:
         description: Cargo profile to build and test with (dev or release)
         type: string
         default: dev
+      build:
+        description: Build here (false when the calling workflow has built, as release.yml does)
+        type: boolean
+        default: true
 
 permissions:
   contents: read
@@ -25,8 +29,26 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # What the jobs below use, built once for every platform they run on; they
+  # unpack it (nercone-dev/workflows, docs/build.md). A release has its own
+  # Build, which serves the tests it calls this workflow for (build: false).
+  build:
+    name: Build
+    if: ${{ format('{0}', inputs.build) != 'false' }}
+    uses: nercone-dev/workflows/.github/workflows/build.yml@main
+    with:
+      platforms: linux-x86_64 linux-aarch64 macos-aarch64
+      build-rust: true
+      rust-profiles: ${{ inputs.profile || 'dev' }}
+      # As in the test job. The GPU features are built by the gpu and metal
+      # jobs, on top of this (.docs/ci.md).
+      rust-features: ""
+
   test:
     name: Test
+    needs: build
+    # Not run after a failed Build; a skipped one is the release's, which the caller waits for.
+    if: ${{ !cancelled() && !contains(needs.*.result, 'failure') }}
     # security-events: write is for test-codeql, which uploads to code scanning.
     permissions:
       contents: read
@@ -49,6 +71,8 @@ jobs:
   # are compiled for one fixed architecture each.
   gpu:
     name: GPU builds
+    needs: build
+    if: ${{ !cancelled() && !contains(needs.*.result, 'failure') }}
     uses: nercone-dev/workflows/.github/workflows/test.yml@main
     with:
       platforms: linux-x86_64
@@ -66,6 +90,8 @@ jobs:
 
   metal:
     name: Metal build
+    needs: build
+    if: ${{ !cancelled() && !contains(needs.*.result, 'failure') }}
     uses: nercone-dev/workflows/.github/workflows/test.yml@main
     with:
       platforms: macos-aarch64

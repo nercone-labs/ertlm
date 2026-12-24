@@ -21,8 +21,20 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # What the benchmarks build, once per platform; they unpack it
+  # (nercone-dev/workflows, docs/build.md).
+  build:
+    name: Build
+    uses: nercone-dev/workflows/.github/workflows/build.yml@main
+    with:
+      platforms: linux-x86_64 linux-aarch64 macos-aarch64
+      build-rust: true
+      rust-profiles: release
+      rust-features: ""
+
   bench:
     name: Bench
+    needs: build
     uses: nercone-dev/workflows/.github/workflows/bench.yml@main
     with:
       platforms: linux-x86_64 linux-aarch64 macos-aarch64

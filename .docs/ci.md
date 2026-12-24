@@ -11,6 +11,25 @@ repository's `docs/`; this file records how ErtLM uses them.
 | `bench.yml` | manual | The benchmarks of `crates/ertlm/benches` |
 | `release.yml` | a pushed `vX.Y.Z` tag, or a published GitHub release | `test.yml` in the release profile, then the shared `release.yml` |
 
+## The Build
+
+The shared `test.yml`, `bench.yml` and `release.yml` do not build for
+themselves: they unpack the artifact `build-rust-PLATFORM` that the shared
+`build.yml` made in the same run, and fail with "no artifact
+build-rust-... in this run" without it. So each workflow here starts with a
+job `build`, and the jobs that use it need it. Its `platforms` must include
+every platform of those jobs, and its first profile must be theirs.
+
+`release.yml` has its own `build`, in the release profile and with macOS
+x86_64 added, and calls `test.yml` with `build: false`: one run builds once,
+and two Builds would upload artifacts of the same name.
+
+The Build has no GPU features. The jobs `gpu` and `metal` unpack the same
+artifact and build what their features add. The Build's `rust-feature-sets`
+is not used because it applies to the first platform only (Metal needs
+macOS), and because the Build would then install the GPU compilers on every
+Linux platform, and a GPU build error would stop the CPU tests too.
+
 ## `test.yml`
 
 Job `test` (Linux x86_64 and AArch64, macOS AArch64): `cargo fmt --check`,
@@ -43,7 +62,7 @@ at build and link time where NVIDIA hardware is unavailable.
 
 Push a tag `vX.Y.Z` on the tip of `main`. `release.yml` then:
 
-1. runs `test.yml` in the release profile;
+1. builds once for every platform, then runs `test.yml` in the release profile;
 2. writes `X.Y.Z` into `Cargo.toml` (the workspace version and the versions of
    the path dependencies) and commits "Release vX.Y.Z";
 3. builds the `ertlm` command on Linux and macOS (x86_64, AArch64), CPU

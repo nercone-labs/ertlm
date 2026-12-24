@@ -1,7 +1,7 @@
 name: Release
 
-# A pushed vX.Y.Z tag (or a published GitHub release): the tests in the
-# release profile, then nercone-dev/workflows' release.yml (docs/release.md
+# A pushed vX.Y.Z tag (or a published GitHub release): the Build, the tests in
+# the release profile, then nercone-dev/workflows' release.yml (docs/release.md
 # there): the version is written into Cargo.toml, the `ertlm` command is
 # built for Linux and macOS (CPU backend; GPU builds depend on the user's
 # ROCm or CUDA and are built from source), the crates are published to
@@ -31,9 +31,23 @@ jobs:
       - id: release
         uses: nercone-dev/workflows/actions/release@main
 
+  # Every platform the tests, the release and the benchmarks build for, built
+  # once; they unpack it (nercone-dev/workflows, docs/build.md).
+  build:
+    name: Build
+    needs: plan
+    if: needs.plan.outputs.skip != 'true'
+    uses: nercone-dev/workflows/.github/workflows/build.yml@main
+    with:
+      platforms: linux-x86_64 linux-aarch64 macos-x86_64 macos-aarch64
+      build-rust: true
+      # The release profile is the tests' here, and the release's.
+      rust-profiles: release
+      rust-features: ""
+
   test:
     name: Test
-    needs: plan
+    needs: [plan, build]
     if: needs.plan.outputs.skip != 'true'
     permissions:
       contents: read
@@ -41,10 +55,12 @@ jobs:
     uses: ./.github/workflows/test.yml
     with:
       profile: release
+      # The Build above is the tests' too.
+      build: false
 
   release:
     name: Release
-    needs: test
+    needs: [build, test]
     permissions:
       contents: write
     uses: nercone-dev/workflows/.github/workflows/release.yml@main
