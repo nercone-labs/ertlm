@@ -1,0 +1,648 @@
+//! `ertlm`: run, chat with, serve and benchmark GGUF models.
+
+mod bench;
+
+use std::io::{BufRead, Write};
+use std::net::IpAddr;
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use clap::{Args, Parser, Subcommand};
+
+use ertlm::gguf::{GGUFLimits, GGUFSplit};
+use ertlm::{DeviceChoice, Engine, EngineConfig, GenerationRequest, GenerationResult, SamplerConfig};
+use ertlm_chat::{ChatEvent, Conversation, Message, OutputParser, Role};
+use ertlm_server::{APIServer, Generations, ServerOptions};
+
+#[derive(Parser)]
+#[command(name = "ertlm", version, about = "ErtLM: an efficient runtime for large language models")]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Show a model file's metadata and tensors.
+    Info {
+        /// The GGUF file (any shard of a split model).
+        model: PathBuf,
+        /// List every tensor.
+        #[arg(long)]
+        tensors: bool,
+        /// Open only this file, even if it is a shard of a split.
+        #[arg(long)]
+        single_file: bool,
+    },
+    /// Answer one prompt.
+    Run {
+        #[command(flatten)]
+        model: ModelArgs,
+        #[command(flatten)]
+        sampling: SamplingArgs,
+        #[command(flatten)]
+        chat: ChatArgs,
+        /// The prompt; read from standard input when absent.
+        #[arg(short, long)]
+        prompt: Option<String>,
+        /// Continue the prompt as raw text instead of as a chat message.
+        #[arg(long)]
+        raw: bool,
+    },
+    /// Talk with a model in the terminal.
+    Chat {
+        #[command(flatten)]
+        model: ModelArgs,
+        #[command(flatten)]
+        sampling: SamplingArgs,
+        #[command(flatten)]
+        chat: ChatArgs,
+        /// A system message for the conversation.
+        #[arg(long)]
+        system: Option<String>,
+    },
+    /// Serve the ErtLM, OpenAI-compatible and Anthropic-compatible HTTP APIs.
+    Serve {
+        #[command(flatten)]
+        model: ModelArgs,
+        #[command(flatten)]
+        sampling: SamplingArgs,
+        /// The address to listen on (`::` for every interface).
+        #[arg(long, default_value = "127.0.0.1")]
+        host: IpAddr,
+        #[arg(long, default_value_t = 8080)]
+        port: u16,
+        /// The model name clients see; the file name by default.
+        #[arg(long)]
+        model_id: Option<String>,
+        /// An API key clients must send (repeatable). Also read, comma-separated, from ERTLM_API_KEYS.
+        #[arg(long = "api-key")]
+        api_keys: Vec<String>,
+        /// The most generations accepted at once, running or waiting; more get 429.
+        #[arg(long, default_value_t = ServerOptions::DEFAULT_MAX_PENDING)]
+        max_pending: usize,
+        /// Without API keys: a host name, besides localhost and addresses, that requests may be sent to (repeatable; `*` for any).
+        #[arg(long = "allowed-host", value_name = "NAME")]
+        allowed_hosts: Vec<String>,
+        /// Without API keys: an origin (`scheme://host[:port]`), besides the server's own, whose pages and browser extensions may send requests (repeatable; `*` for any).
+        #[arg(long = "allowed-origin", value_name = "ORIGIN")]
+        allowed_origins: Vec<String>,
+        /// Seconds after which a response with nothing to send sends a byte, to notice a client that left (0: never).
+        #[arg(long, default_value_t = ServerOptions::DEFAULT_HEARTBEAT)]
+        heartbeat: f64,
+        /// Seconds a request's body has to arrive; a slower one is answered 408 (0: no limit).
+        #[arg(long, default_value_t = ServerOptions::DEFAULT_BODY_TIMEOUT)]
+        body_timeout: f64,
+    },
+    /// Measure prompt processing and generation speed.
+    Bench(bench::BenchArgs),
+}
+
+#[derive(Args)]
+struct ModelArgs {
+    /// The GGUF file (any shard of a split model).
+    model: PathBuf,
+    /// Open only this file, even if it is a shard of a split.
+    #[arg(long)]
+    single_file: bool,
+    /// CPU threads. Zero uses one per physical core with lower limits for
+    /// small Qwen3.5 models on Apple Silicon and 16-core AMD Linux CPUs.
+    #[arg(long, default_value_t = 0)]
+    threads: usize,
+    /// Longest sequence to serve, prompt and output together.
+    #[arg(long)]
+    context: Option<usize>,
+    /// Replace a metadata value of the model: KEY=TYPE:VALUE with TYPE int, float, bool or str (repeatable; e.g. qwen35.rope.scaling.type=str:yarn).
+    #[arg(long, value_name = "KEY=TYPE:VALUE", value_parser = |s: &str| ertlm::MetadataOverride::parse(s).map_err(|e| e.to_string()))]
+    override_kv: Vec<ertlm::MetadataOverride>,
+    /// Prompt tokens per pass. CPU and Metal default to 256. For Qwen3.5 up to 2 GiB,
+    /// Metal uses 1024 and multithreaded Apple Silicon CPUs without --exact use 512.
+    /// HIP/CUDA use 4096, or up to 16384 for Qwen4 as GPU memory allows.
+    #[arg(long)]
+    prefill_chunk: Option<usize>,
+    /// A Jinja chat template file to use instead of the model's.
+    #[arg(long)]
+    chat_template: Option<PathBuf>,
+    /// Multiply with f32 activations instead of 8-bit ones (slower, closer to the model's arithmetic; CPU only).
+    #[arg(long)]
+    exact: bool,
+    /// Use 16-bit activations for integer CPU products up to 15 tokens
+    /// and f32 for larger CPU batches. Also applies to host fallback.
+    #[arg(long, conflicts_with = "exact")]
+    cpu_q16: bool,
+    /// Maximum guesses per step, adaptive for a separate draft model (0 to 64).
+    #[arg(long, default_value_t = ertlm::EngineConfig::DEFAULT_DRAFT_TOKENS)]
+    draft: usize,
+    /// Separate GGUF model for proposals. Token bytes, types and end markers must match.
+    /// Requires a positive --draft. Both models are kept in memory.
+    #[arg(long, value_name = "GGUF")]
+    draft_model: Option<PathBuf>,
+    /// Backend for the draft model (defaults to CPU).
+    #[arg(long, requires = "draft_model", value_parser = DeviceChoice::parse)]
+    draft_device: Option<DeviceChoice>,
+    /// Verify N suffix guesses at most (0: off, omitted: adaptive for greedy Qwen4 with drafting).
+    #[arg(long)]
+    lookup_draft: Option<usize>,
+    /// Prompt states kept for reuse (default: 4 locally, 0 when serving).
+    #[arg(long)]
+    prefix_cache: Option<usize>,
+    /// GiB of GPU memory to keep free for caches and work buffers; weights that do not fit stay in RAM.
+    #[arg(long, default_value_t = ertlm::Device::DEFAULT_GPU_RESERVE as f64 / (1u64 << 30) as f64)]
+    gpu_reserve: f64,
+    /// Keep 16-bit float matrices as they are on the GPU instead of storing them as Q8_0 (more memory, slower).
+    #[arg(long)]
+    gpu_full_weights: bool,
+    /// Keep F16/BF16 matrices up to this size in MiB at original precision on HIP/CUDA.
+    #[arg(long, default_value_t = 0, conflicts_with = "gpu_full_weights")]
+    gpu_keep_mib: usize,
+    /// Pin the experts in RAM for the GPU: always, never, or auto (when at least 16 GiB and a quarter of the RAM stay unpinned).
+    #[arg(long, default_value = "auto", value_parser = ["auto", "always", "never"])]
+    gpu_pin_experts: String,
+    /// Tokens from which a product of a matrix left in RAM (no room on the GPU) runs on the GPU, the matrix copied there; fewer run on the CPU.
+    #[arg(long, default_value_t = ertlm::Device::DEFAULT_COPY_TOKENS)]
+    gpu_copy_tokens: usize,
+    /// Time every GPU operation (slower) and print a table when done.
+    #[arg(long)]
+    gpu_profile: bool,
+    /// Metal: tokens from which matrix products may run on the GPU; fewer run on the CPU.
+    #[arg(long, default_value_t = ertlm::Device::DEFAULT_METAL_TOKENS)]
+    metal_tokens: usize,
+    /// Use f16 input tiles with f32 accumulation for Q8_0, Q4_K, Q5_K and Q6_K prompts on Metal 4 (may change rounding).
+    #[arg(long, conflicts_with = "exact")]
+    metal_f16: bool,
+    /// Metal: MiB of matrices times tokens from which products run on the GPU; less runs on the CPU.
+    #[arg(long, default_value_t = ertlm::Device::DEFAULT_METAL_WORK >> 20)]
+    metal_work: usize,
+    /// How key/value caches store keys and values: f16, or q8 (8-bit, half the memory; GPU only).
+    #[arg(long, default_value = "f16", value_parser = ertlm::KVCacheType::parse)]
+    kv_cache: ertlm::KVCacheType,
+    /// GiB of GPU memory that key/value caches leave free for work buffers; pages beyond go to pinned RAM.
+    #[arg(long, default_value_t = ertlm::Device::DEFAULT_KV_FLOOR as f64 / (1u64 << 30) as f64)]
+    gpu_kv_floor: f64,
+    /// Positions of key/value cache that routed experts leave GPU memory for (default: the context length).
+    #[arg(long)]
+    gpu_kv_positions: Option<usize>,
+    /// Where to run: cpu, gpu (the first GPU), gpu:N or metal.
+    #[arg(long, default_value = "cpu", value_parser = DeviceChoice::parse)]
+    device: DeviceChoice,
+}
+
+#[derive(Args)]
+struct SamplingArgs {
+    #[arg(long)]
+    temperature: Option<f32>,
+    #[arg(long)]
+    top_k: Option<usize>,
+    #[arg(long)]
+    top_p: Option<f32>,
+    #[arg(long)]
+    min_p: Option<f32>,
+    #[arg(long)]
+    presence_penalty: Option<f32>,
+    #[arg(long)]
+    frequency_penalty: Option<f32>,
+    #[arg(long)]
+    repetition_penalty: Option<f32>,
+    #[arg(long)]
+    seed: Option<u64>,
+}
+
+#[derive(Args)]
+struct ChatArgs {
+    /// The most tokens to generate per answer.
+    #[arg(long)]
+    max_tokens: Option<usize>,
+    /// Ask the model not to think first.
+    #[arg(long)]
+    no_think: bool,
+    /// Print the model's reasoning (to standard error).
+    #[arg(long)]
+    show_thinking: bool,
+}
+
+/// What a failed command prints.
+struct Failure(String);
+
+impl<E: std::fmt::Display> From<E> for Failure {
+    fn from(e: E) -> Failure {
+        Failure(e.to_string())
+    }
+}
+
+impl ModelArgs {
+    fn load(&self) -> Result<Engine, Failure> {
+        let mut config: EngineConfig = EngineConfig::new(self.model.clone());
+        config.single_file = self.single_file;
+        config.threads = self.threads;
+        config.context_length = self.context;
+        config.metadata_overrides = self.override_kv.clone();
+        config.prefill_chunk = self.prefill_chunk;
+        config.exact = self.exact;
+        config.cpu_q16 = self.cpu_q16;
+        config.device = self.device;
+        config.prefix_cache = self.prefix_cache.unwrap_or(config.prefix_cache);
+        config.draft_tokens = self.draft;
+        config.lookup_draft_tokens = self.lookup_draft.unwrap_or(0);
+        if !(self.gpu_reserve >= 0.0 && self.gpu_reserve < 1e6) {
+            return Err(Failure(format!("--gpu-reserve {} is out of range", self.gpu_reserve)));
+        }
+        config.gpu_reserve = (self.gpu_reserve * (1u64 << 30) as f64) as usize;
+        config.gpu_compact_weights = !self.gpu_full_weights;
+        config.gpu_keep_bytes =
+            self.gpu_keep_mib.checked_mul(1 << 20).ok_or_else(|| Failure("--gpu-keep-mib is out of range".into()))?;
+        config.gpu_pin_experts = match self.gpu_pin_experts.as_str() {
+            "always" => Some(true),
+            "never" => Some(false),
+            _ => None,
+        };
+        config.gpu_copy_tokens = self.gpu_copy_tokens;
+        config.gpu_profile = self.gpu_profile;
+        config.metal_tokens = self.metal_tokens;
+        config.metal_f16 = self.metal_f16;
+        config.metal_work = self.metal_work.saturating_mul(1 << 20);
+        config.kv_type = self.kv_cache;
+        if !(self.gpu_kv_floor >= 0.0 && self.gpu_kv_floor < 1e6) {
+            return Err(Failure(format!("--gpu-kv-floor {} is out of range", self.gpu_kv_floor)));
+        }
+        config.gpu_kv_floor = (self.gpu_kv_floor * (1u64 << 30) as f64) as usize;
+        config.gpu_kv_positions = self.gpu_kv_positions;
+        if let Some(path) = &self.chat_template {
+            use std::io::Read;
+            let limit = ertlm_chat::JinjaFormat::MAX_SOURCE_BYTES;
+            let mut template = String::new();
+            std::fs::File::open(path)?.take(limit as u64 + 1).read_to_string(&mut template)?;
+            if template.len() > limit {
+                return Err(Failure(format!("--chat-template exceeds {limit} bytes")));
+            }
+            config.chat_template = Some(template);
+        }
+        let started: Instant = Instant::now();
+        // Load the proposer first so target placement accounts for its
+        // allocations when they share a discrete device.
+        if self.draft.max(config.lookup_draft_tokens) > EngineConfig::MAX_DRAFT_TOKENS {
+            return Err(Failure(format!("at most {} draft tokens are allowed", EngineConfig::MAX_DRAFT_TOKENS)));
+        }
+        let draft = if let Some(path) = &self.draft_model {
+            if self.draft == 0 {
+                return Err(Failure("--draft-model requires --draft greater than zero".into()));
+            }
+            let mut options = EngineConfig::new(path.clone());
+            options.context_length = config.context_length;
+            options.device = self.draft_device.unwrap_or(DeviceChoice::CPU);
+            options.threads = config.threads;
+            options.prefix_cache = 0;
+            options.draft_tokens = 0;
+            let draft = Engine::load(&options)?;
+            eprintln!(
+                "drafting with {} on {} (up to {} tokens)",
+                draft.info().name.as_deref().unwrap_or("model"),
+                draft.device(),
+                self.draft
+            );
+            Some(draft)
+        } else {
+            None
+        };
+        let mut engine = Engine::load(&config)?;
+        if let Some(draft) = draft {
+            engine = engine.with_draft_model(draft)?;
+        }
+        let engine = if self.lookup_draft.is_none() { engine.with_adaptive_lookup() } else { engine };
+        let info = engine.info();
+        eprintln!(
+            "loaded {} ({}, {:.2} GiB) on {} in {:.1}s; context {}",
+            info.name.as_deref().unwrap_or("model"),
+            info.architecture,
+            info.tensor_bytes as f64 / (1u64 << 30) as f64,
+            engine.device(),
+            started.elapsed().as_secs_f64(),
+            engine.context_length()
+        );
+        Ok(engine)
+    }
+}
+
+impl SamplingArgs {
+    fn config(&self) -> Result<SamplerConfig, Failure> {
+        let mut c: SamplerConfig = SamplerConfig::default();
+        let set = |target: &mut f32, value: Option<f32>| {
+            if let Some(v) = value {
+                *target = v;
+            }
+        };
+        set(&mut c.temperature, self.temperature);
+        set(&mut c.top_p, self.top_p);
+        set(&mut c.min_p, self.min_p);
+        set(&mut c.presence_penalty, self.presence_penalty);
+        set(&mut c.frequency_penalty, self.frequency_penalty);
+        set(&mut c.repetition_penalty, self.repetition_penalty);
+        if let Some(k) = self.top_k {
+            c.top_k = k;
+        }
+        c.seed = self.seed;
+        c.validate().map_err(Failure)?;
+        Ok(c)
+    }
+}
+
+impl Cli {
+    fn run(self) -> Result<(), Failure> {
+        match self.command {
+            Command::Info { model, tensors, single_file } => Cli::info(&model, tensors, single_file),
+            Command::Run { model, sampling, chat, prompt, raw } => {
+                let prompt: String = match prompt {
+                    Some(p) => p,
+                    None => std::io::read_to_string(std::io::stdin())?,
+                };
+                let engine: Engine = model.load()?;
+                let sampler: SamplerConfig = sampling.config()?;
+                if raw || !engine.has_chat() {
+                    let tokens: Vec<u32> = Cli::raw_tokens(&engine, &prompt);
+                    let request: GenerationRequest = Cli::request(&engine, tokens, &chat, sampler)?;
+                    let result: GenerationResult = engine.generate(&request, &mut |text: &str| {
+                        print!("{text}");
+                        let _ = std::io::stdout().flush();
+                        true
+                    })?;
+                    println!();
+                    Cli::report(&result);
+                } else {
+                    let mut conversation: Conversation = Cli::conversation(&chat);
+                    conversation.messages.push(Message::text(Role::User, &prompt));
+                    Cli::answer(&engine, &conversation, &chat, &sampler)?;
+                }
+                Ok(())
+            }
+            Command::Chat { model, sampling, chat, system } => {
+                let engine: Engine = model.load()?;
+                if !engine.has_chat() {
+                    return Err(Failure("the model has no chat template (give one with --chat-template)".into()));
+                }
+                let sampler: SamplerConfig = sampling.config()?;
+                let mut conversation: Conversation = Cli::conversation(&chat);
+                if let Some(system) = system {
+                    conversation.messages.push(Message::text(Role::System, &system));
+                }
+                eprintln!("type a message; an empty line or end of input quits");
+                let stdin = std::io::stdin();
+                loop {
+                    eprint!("> ");
+                    let mut line: String = String::new();
+                    if stdin.lock().read_line(&mut line)? == 0 || line.trim().is_empty() {
+                        return Ok(());
+                    }
+                    conversation.messages.push(Message::text(Role::User, line.trim_end()));
+                    let reply: Message = Cli::answer(&engine, &conversation, &chat, &sampler)?;
+                    conversation.messages.push(reply);
+                }
+            }
+            Command::Serve {
+                mut model,
+                sampling,
+                host,
+                port,
+                model_id,
+                mut api_keys,
+                max_pending,
+                allowed_hosts,
+                allowed_origins,
+                heartbeat,
+                body_timeout,
+            } => {
+                // A variable that is set names the keys: one that names
+                // none, or an empty one, must not quietly mean "no keys".
+                match std::env::var("ERTLM_API_KEYS") {
+                    Ok(keys) => {
+                        for key in keys.split(',').map(str::trim) {
+                            if key.is_empty() {
+                                return Err(Failure(
+                                    "ERTLM_API_KEYS holds an empty key (unset it to serve without keys)".into(),
+                                ));
+                            }
+                            api_keys.push(key.to_string());
+                        }
+                    }
+                    Err(std::env::VarError::NotPresent) => {}
+                    Err(std::env::VarError::NotUnicode(_)) => {
+                        return Err(Failure("ERTLM_API_KEYS is not valid UTF-8".into()));
+                    }
+                }
+                let id: String = model_id.unwrap_or_else(|| {
+                    model.model.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "model".into())
+                });
+                let mut options: ServerOptions = ServerOptions::new(id);
+                options.sampler = sampling.config()?;
+                options.api_keys = api_keys;
+                options.address = host;
+                options.max_pending = max_pending;
+                options.allowed_hosts = allowed_hosts;
+                options.allowed_origins = allowed_origins;
+                options.heartbeat = heartbeat;
+                options.body_timeout = body_timeout;
+                if !host.is_loopback() && options.api_keys.is_empty() {
+                    eprintln!("warning: serving on {host} without an API key; anyone who can reach it can use it");
+                }
+                options.validate().map_err(Failure)?;
+                model.prefix_cache = Some(model.prefix_cache.unwrap_or(0));
+                let engine: Arc<Engine> = Arc::new(model.load()?);
+                let runtime: tokio::runtime::Runtime =
+                    tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
+                let served: Result<(), Failure> = runtime.block_on(async move {
+                    let server: APIServer = APIServer::new(engine, options).map_err(Failure)?;
+                    let generations = server.generations();
+                    let handle = server.serve(&[soyokaze::Port::TCP(port)]).await?;
+                    // The port that was bound (port 0 asks for any).
+                    let bound: u16 = handle.address().map_or(port, |address| address.port());
+                    eprintln!(
+                        "serving on http://{}:{bound}/",
+                        if host.is_ipv6() { format!("[{host}]") } else { host.to_string() }
+                    );
+                    Cli::stop_signal().await?;
+                    eprintln!("shutting down (a second signal stops at once)");
+                    // Answers nobody will wait for are not generated.
+                    generations.cancel();
+                    tokio::select! {
+                        () = handle.close(Some(Generations::DRAIN_TIMEOUT.as_secs_f64())) => {}
+                        signal = Cli::stop_signal() => {
+                            // As a process that the signal ended.
+                            std::process::exit(128 + signal?);
+                        }
+                    }
+                    Ok::<(), Failure>(())
+                });
+                // The generations were told to stop, and do between two
+                // steps; one in a step that takes longer than this is left
+                // to end with the process.
+                runtime.shutdown_timeout(Duration::from_secs_f64(Cli::STEP_SECONDS));
+                served
+            }
+            Command::Bench(args) => args.run(),
+        }
+    }
+
+    /// Seconds a closed server then waits for the step a generation is in.
+    const STEP_SECONDS: f64 = 5.0;
+    /// The numbers of the signals that stop the server (POSIX's).
+    const INTERRUPT: i32 = 2;
+    const TERMINATE: i32 = 15;
+
+    /// Wait for the signal that asks the server to stop, and give its
+    /// number: an interrupt (Ctrl-C) or, on Unix, a termination request
+    /// (what service managers and containers send).
+    async fn stop_signal() -> std::io::Result<i32> {
+        #[cfg(unix)]
+        {
+            let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+            tokio::select! {
+                interrupted = tokio::signal::ctrl_c() => interrupted.map(|()| Cli::INTERRUPT),
+                _ = terminate.recv() => Ok(Cli::TERMINATE),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            tokio::signal::ctrl_c().await.map(|()| Cli::INTERRUPT)
+        }
+    }
+
+    fn info(path: &PathBuf, tensors: bool, single_file: bool) -> Result<(), Failure> {
+        let split: GGUFSplit = if single_file {
+            GGUFSplit::open_paths(std::slice::from_ref(path), GGUFLimits::default())?
+        } else {
+            GGUFSplit::open(path)?
+        };
+        for (key, value) in split.metadata() {
+            if key.starts_with("tokenizer.ggml.") && value.as_array().is_some() {
+                println!("{key} = [{} entries]", value.as_array().map(|a| a.len()).unwrap_or(0));
+            } else if key == "tokenizer.chat_template" {
+                println!("{key} = <{} bytes>", value.as_str().map(str::len).unwrap_or(0));
+            } else {
+                println!("{key} = {value}");
+            }
+        }
+        let count: usize = split.tensors().count();
+        if tensors {
+            for t in split.tensors() {
+                println!("{:48} {:8} {:?}", t.info.name, t.info.element_type.name(), t.info.dimensions);
+            }
+        }
+        println!(
+            "{} file(s), {count} tensors, {:.2} GiB",
+            split.files().len(),
+            split.tensor_bytes() as f64 / (1u64 << 30) as f64
+        );
+        Ok(())
+    }
+
+    fn conversation(chat: &ChatArgs) -> Conversation {
+        Conversation {
+            messages: Vec::new(),
+            tools: Vec::new(),
+            thinking: if chat.no_think { Some(false) } else { None },
+            reasoning_effort: None,
+            preserve_thinking: None,
+            add_generation_prompt: true,
+            extra: Default::default(),
+        }
+    }
+
+    fn raw_tokens(engine: &Engine, text: &str) -> Vec<u32> {
+        let tokenizer = engine.tokenizer();
+        let mut tokens: Vec<u32> = Vec::new();
+        if tokenizer.options().add_bos
+            && let Some(bos) = tokenizer.bos
+        {
+            tokens.push(bos);
+        }
+        tokens.extend(tokenizer.encode_with_specials(text));
+        tokens
+    }
+
+    fn request(
+        engine: &Engine,
+        prompt: Vec<u32>,
+        chat: &ChatArgs,
+        sampler: SamplerConfig,
+    ) -> Result<GenerationRequest, Failure> {
+        let room: usize = engine.context_length().saturating_sub(prompt.len());
+        if room == 0 {
+            return Err(Failure(format!(
+                "the prompt has {} tokens; the context is {}",
+                prompt.len(),
+                engine.context_length()
+            )));
+        }
+        let request: GenerationRequest =
+            GenerationRequest::new(prompt, chat.max_tokens.unwrap_or(room).min(room), sampler);
+        request.validate().map_err(Failure)?;
+        Ok(request)
+    }
+
+    /// Generate the assistant's next message, printing it as it streams.
+    fn answer(
+        engine: &Engine,
+        conversation: &Conversation,
+        chat: &ChatArgs,
+        sampler: &SamplerConfig,
+    ) -> Result<Message, Failure> {
+        let (prompt, mut parser): (Vec<u32>, Box<dyn OutputParser>) = engine.chat_prompt(conversation, "call_")?;
+        let request: GenerationRequest = Cli::request(engine, prompt, chat, sampler.clone())?;
+        let mut reply: Message = Message::text(Role::Assistant, "");
+        reply.content.clear();
+        let mut content: String = String::new();
+        let show = |event: ChatEvent, content: &mut String, reply: &mut Message| match event {
+            ChatEvent::Reasoning(t) => {
+                if chat.show_thinking {
+                    eprint!("{t}");
+                }
+                reply.reasoning.get_or_insert_with(String::new).push_str(&t);
+            }
+            ChatEvent::Content(t) => {
+                print!("{t}");
+                let _ = std::io::stdout().flush();
+                content.push_str(&t);
+            }
+            ChatEvent::ToolCall(c) => {
+                println!("[tool call {}: {}]", c.name, serde_json::Value::Object(c.arguments.clone()));
+                reply.tool_calls.push(c);
+            }
+        };
+        let result: GenerationResult = engine.generate(&request, &mut |text: &str| {
+            for event in parser.push(text) {
+                show(event, &mut content, &mut reply);
+            }
+            true
+        })?;
+        for event in parser.finish() {
+            show(event, &mut content, &mut reply);
+        }
+        println!();
+        Cli::report(&result);
+        reply.content.push(ertlm_chat::ContentPart::Text(content));
+        Ok(reply)
+    }
+
+    fn report(result: &GenerationResult) {
+        let u = &result.usage;
+        eprintln!(
+            "[{:?}: prompt {} tokens ({} cached) at {:.1} tok/s, {} tokens at {:.2} tok/s]",
+            result.finish_reason,
+            u.prompt_tokens,
+            u.cached_tokens,
+            (u.prompt_tokens - u.cached_tokens) as f64 / u.prompt_seconds.max(1e-9),
+            u.completion_tokens,
+            u.completion_tokens.saturating_sub(1) as f64 / u.generation_seconds.max(1e-9)
+        );
+    }
+}
+
+fn main() -> ExitCode {
+    match Cli::parse().run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(Failure(message)) => {
+            eprintln!("error: {message}");
+            ExitCode::FAILURE
+        }
+    }
+}

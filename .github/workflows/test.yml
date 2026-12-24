@@ -1,0 +1,75 @@
+name: Test
+
+# Formatting, clippy, tests and the MSRV check through nercone-dev/workflows
+# (docs/test.md there), plus cargo-deny and CodeQL. The tests need no model
+# files and no GPU: they build small models of their own, and the GPU tests
+# skip themselves on a machine without one.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+  workflow_call:
+    inputs:
+      profile:
+        description: Cargo profile to build and test with (dev or release)
+        type: string
+        default: dev
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-test-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Test
+    # security-events: write is for test-codeql, which uploads to code scanning.
+    permissions:
+      contents: read
+      security-events: write
+    uses: nercone-dev/workflows/.github/workflows/test.yml@main
+    with:
+      platforms: linux-x86_64 linux-aarch64 macos-aarch64
+      rust-profile: ${{ inputs.profile || 'dev' }}
+      test-rust: true
+      test-rust-deny: true
+      test-codeql: true
+      codeql-languages: rust
+      # Not --all-features: hip and cuda exclude each other, and without
+      # a GPU feature ertlm-gpu builds no kernels.
+      rust-features: ""
+      rust-msrv-args: --workspace --all-targets --locked
+
+  # The GPU backends, built (and their tests run, which skip without a GPU)
+  # with Ubuntu's HIP and CUDA compilers. Runners have no GPU, so the kernels
+  # are compiled for one fixed architecture each.
+  gpu:
+    name: GPU builds
+    uses: nercone-dev/workflows/.github/workflows/test.yml@main
+    with:
+      platforms: linux-x86_64
+      rust-profile: ${{ inputs.profile || 'dev' }}
+      test-rust: false
+      test-rust-features: true
+      rust-feature-sets: |
+        --features ertlm-cli/hip
+        --features ertlm-cli/cuda
+      apt-packages: hipcc libamdhip64-dev nvidia-cuda-toolkit
+      environment-variables: |
+        ERTLM_HIP_ARCH=gfx1100
+        ERTLM_CUDA_ARCH=sm_80
+
+
+  metal:
+    name: Metal build
+    uses: nercone-dev/workflows/.github/workflows/test.yml@main
+    with:
+      platforms: macos-aarch64
+      rust-profile: ${{ inputs.profile || 'dev' }}
+      test-rust: false
+      test-rust-features: true
+      rust-feature-sets: --features ertlm-cli/metal

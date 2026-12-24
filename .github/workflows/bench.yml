@@ -1,0 +1,34 @@
+name: Bench
+
+# The benchmarks of crates/ertlm/benches (CPU kernels, the tokenizer, a
+# synthetic model on the CPU) through nercone-dev/workflows (docs/bench.md
+# there). Runs by hand and from release.yml; not on pushes or pull requests:
+# shared runners are too noisy for the numbers to gate anything.
+# .docs/testing.md describes the harness and its variables.
+
+on:
+  workflow_dispatch:
+    inputs:
+      bench_time:
+        description: Seconds each benchmark case is measured for
+        default: "1"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-bench-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  bench:
+    name: Bench
+    uses: nercone-dev/workflows/.github/workflows/bench.yml@main
+    with:
+      platforms: linux-x86_64 linux-aarch64 macos-aarch64
+      bench-rust: true
+      # hip and cuda exclude each other; the runners have no GPU.
+      rust-features: ""
+      bench-env: |
+        ERTLM_BENCH_FORMAT=json
+        ERTLM_BENCH_TIME=${{ inputs.bench_time }}

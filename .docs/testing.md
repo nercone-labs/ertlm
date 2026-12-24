@@ -1,0 +1,566 @@
+# Testing
+
+Every test checks behaviour against an outside reference or a specification,
+never against what the code did before. Where the reference is a program
+(ggml, Hugging Face, transformers, llama.cpp), its output is stored as test
+data with the tool that made it in `tools/`, so the tests need neither the
+program nor the network.
+
+| Crate | Test | Reference |
+|---|---|---|
+| `ertlm-quant` | `ggml_reference.rs`: every type decodes bit for bit like ggml | ggml's `to_float` (`tools/ggml_dequant_reference.c`) |
+| `ertlm-quant` | `integer.rs`: unpacking gives the decoded values; integer dot products equal the exact sum over 8-bit activations; quantized activations follow their definition for every kind of block; a NaN or an infinity among the activations reaches every product | the decoders above, f64 sums |
+| `ertlm-quant` | `dot.rs`: products with half-precision vectors equal those of the widened values, at every length the kernels step by, with subnormals, infinities and NaN, on the CPU's kernels and without them | IEEE 754 (binary16 values are binary32 values), f64 sums |
+| `ertlm-gguf` | `format.rs`: round trips, every truncation refused, limits (each value's and all values' together), tensors without elements or dimensions read as ggml reads them, a shard under another name refused, errors that name the file | the GGUF specification, ggml's `gguf.cpp` |
+| `ertlm-tokenizer` | `reference.rs`: token ids equal Hugging Face's (Qwen3.6, DeepSeek V4.1) | `tokenizers` (`tools/tokenizer_reference.py`); needs `ERTLM_TOKENIZER_DIR`, skips without |
+| `ertlm-tokenizer` | `trie.rs`: special-token search, leftmost then longest, in linear time | its definition |
+| `ertlm-tokenizer` | `segments.rs`: special tokens are found in scaffold only; data cannot complete one with the scaffold's text; ordinary text is encoded as one text across segments | the definition of `Segment` |
+| `ertlm-tokenizer` | `tokens.rs`: end-of-generation tokens found by their text; stream decoding of invalid bytes; the `qwen2` pre-tokenizer; a long stretch without a match stays bounded; a run of white space of any length (millions of characters) is split as the pattern says, for every family; the split equals what the patterns give an engine that looks ahead, on random text; the white space of a run is the regex engine's `\s`, for every character; a piece of any length is merged in bounded parts without cutting a character; vocabulary ids are bounded | llama.cpp's `llama-vocab.cpp`, the patterns' own definition (`\s+(?!\S)`), the definitions |
+| `ertlm-chat` | `templates.rs`: rendered prompts equal transformers'; special text in messages stays data, and data cannot complete a special text with the template's (the special tokens of every reference prompt, counted by a tokenizer, are the template's); message text keeps its white space, quotes and length for the template; `tojson` takes transformers' arguments, sorts keys and escapes characters of message text as Python does, and keeps a text of line breaks one stretch of data; floats are written as Python writes them (60 values with their `repr`, among them floats midway between two shortest forms) and read back unchanged; `{% generation %}` tags behave as any block tag; a template written with placeholder characters is refused; reasoning inside an earlier answer renders as reasoning given apart; a `developer` message for templates without the role; errors name message text in its own characters | transformers' `apply_chat_template` (`tools/chat_template_reference.py`), Python's `json.dumps` and `repr` (CPython 3), Jinja's white-space rules for block tags, Qwen's templates |
+| `ertlm-chat` | `parsers.rs`: reasoning, content and tool calls (the XML form and the JSON form), streamed in pieces of every size; random text of tags, parts of tags and white space read whole and in pieces to the same events; white space without end is read in time proportional to it | the Qwen output formats (Qwen 3.5 and later; Qwen 2.5 and 3) |
+| `ertlm` | `qwen35.rs`: logits of a random model equal a direct transcription of Hugging Face's `modeling_qwen3_5.py` (f64), converted as llama.cpp converts; a file whose metadata gives no numbers (a negative epsilon, a rope base of 0, sizes of 0 or beyond any model) or that holds a weight of no elements (each tensor, each dimension) is refused; a Gated DeltaNet takes only shapes its state can hold | Hugging Face's model code, the layers' formulas |
+| `ertlm` | `qwen4exp.rs`: logits of a random model (hyper-connections, QSA with more blocks than kept, n-gram embedding with end-of-text tokens, experts) equal a direct f64 transcription of llama.cpp's `qwen4exp.cpp`; merged and separate tensors; Q8_0 against the same rounded weights; bad metadata refused; on the GPU with every weight in VRAM, two experts per layer in VRAM, and none | llama.cpp's model code |
+| `ertlm` | `deepseek4.rs`: logits of a small random model (window, ratio-4 and ratio-128 compression, indexer keeping fewer blocks than visible, hash routing, clamps, YaRN) at all 140 positions and in chunks equal llama.cpp's within 2e-3; on the GPU with experts on it and on the CPU | llama.cpp (`tests/data/deepseek4.logits.bin`, `tools/llama_logits.cpp`) |
+| `ertlm` | `deepseek41.rs`: the same for DeepSeek V4.1 (ratios 1 and 2, shared rows and choices, candidate blocks, two Engram modules with unmapped tokens) | llama.cpp (`tests/data/deepseek41.logits.bin`) |
+| `ertlm` | `engine.rs`: a prompt that continues an earlier one reuses its state (and a prompt sharing only an earlier prompt its checkpoint) and answers as on a fresh engine; requests at the same time answer as alone | the definition |
+| `ertlm` | every architecture's test: a snapshot continues exactly as a fresh sequence, whatever the original does; `forward_all` gives the logits of running token by token. `qwen4exp.rs` also: the prediction block's guesses equal the f64 reference's, generating with guesses gives the same text as without (greedy and sampled with a seed), and an answer kept in the prefix cache after guesses (of every length, ended by its length or by a stop text at each of its characters) continues as one computed afresh | the definitions |
+| `ertlm` | `sampler.rs`: draws follow the softmax, over a large vocabulary too; each truncation keeps what it defines, of what the one before left; the most likely tokens are found whatever the order of the logits (scattered, ascending, descending, tied, with values that are no numbers) and whatever the top-k, a large top-k keeps what a small one would, and a draw takes time in proportion to the vocabulary; equally likely tokens are kept by id, zeros of either sign being equal; `top_p` of 0 and 1; logits that are not numbers are never chosen, and infinity always | the definitions |
+| `ertlm` | `cpu_kernels.rs`: tiled attention against the plain softmax, RoPE coefficients, `Ops::exp` within its stated error over its whole range | f64 arithmetic |
+| `ertlm` | `qwen35.rs` through Metal (builds with `metal`): logits equal the Hugging Face transcription with every product on the GPU, one token at a time, a few and many at once; with options that leave the GPU nothing, the logits are the CPU's bit for bit | Hugging Face's model code |
+| `ertlm-gpu` | `kernels.rs`: GPU decoding equals the CPU's; products checked against the exact sum, including padded rows, split products and reused scales across batch sizes, with sentinel checks for the output boundary; bad sizes refused; a size no memory holds refused by every allocation; buffers, routes and lists of another GPU refused; memory whose buffer was dropped under a copy alongside the main stream is not written by that copy later | `ertlm-quant`, the definitions |
+| `ertlm-gpu` | `metal.rs`: quantized products and the fused SwiGLU equal ggml's arithmetic, with the Metal 4 tensor kernels and with the SIMD-group kernels (a device runs only one of them by itself) | ggml's decoders (`ertlm-quant`'s test data) |
+| `ertlm-server` | `api.rs`: status codes, shapes, stream framing and errors of the three APIs; the fields a 401 and a 405 must carry; `HEAD` answered as `GET` without content; requests a page could have caused refused without keys (hosts, origins, every field of either, over a connection too) and taken with them; the bound on JSON values, those inside tool calls' argument strings included; a place taken before a body is read, given back by a body that does not arrive (408), and kept by an answer until it is sent; a refusal read by a client that is still sending; an answer over HTTP/1.0 whole; a stream that ends with its last event or an error, when the server begins to close at the end and when the generation panics; unsupported OpenAI parameters refused; model ids percent-encoded; answers and streams of a closing server, including an unread response that must release the generation slot and report a short body; options that could never work refused | the OpenAI and Anthropic API references, RFC 9110, RFC 9112, RFC 3986, RFC 6454 |
+| `ertlm-server` | `bodies.rs`: the bodies of responses that wait, on a paused clock: a comment at each heartbeat and only between events, white space only before the JSON, a failure ends the body in an error, dropping a body cancels. The writer tests in `runner.rs` use a one-byte pipe and a paused clock to verify the shared shutdown deadline and exact bytes after a partial write | the HTML standard's server-sent events, RFC 8259 |
+| `ertlm-cli` | `cli.rs`: API keys that the environment names are never quietly none | the documented behaviour (`docs/cli.md`) |
+
+GPU tests run in builds with `hip` or `cuda`. Set `ERTLM_REQUIRE_GPU=1`
+to fail if the device cannot be opened. On RDNA 4 and CUDA builds with
+SM80 or newer PTX use `ERTLM_REQUIRE_MATRIX_CORES=1` as well. It checks
+the compiled kernel on the device, so tests for split packed products
+cannot silently miss that path. Leave it unset when checking the generic
+fallback. Otherwise a missing device skips the corresponding cases.
+
+On Apple Silicon the CPU tests compare Gated DeltaNet with the sequential
+recurrence across a prefix, an entire tile, a partial tile, a zero decay and
+the next single-token step for both output gates. The BLAS tests check
+output strides and a short last row. Metal tests exercise half-input range
+fallback for activations, dequantized weights and the SwiGLU intermediate.
+On HIP and CUDA, compare the short four-stream kernel with separate matvec
+and mixing calls for one to four tokens, including incomplete warps of rows.
+The dense Q8_0 tests cover every half-scale bit pattern, grouped products,
+odd tails, small and large inputs and a partly occupied 128-row CUDA
+block. Test with `ERTLM_REQUIRE_MATRIX_CORES=1` on a supported GPU.
+Also run a build targeting sm_75 without that requirement to exercise
+dispatch without an SM80 kernel.
+
+Metal tests run in builds with `metal` on Apple Silicon and skip without a
+Metal device unless `ERTLM_REQUIRE_METAL` is set. On a machine with Metal 4
+tensor hardware, set both `ERTLM_REQUIRE_METAL=1` and
+`ERTLM_REQUIRE_METAL_TENSORS=1` to fail if shader compilation falls back to
+the SIMD-group implementation. The tests cover 32-, 64- and 128-token
+tiles and partial tails, odd GGUF offsets, shared inputs and half overflow
+in each tile. Three simultaneous projections of distinct weight bands
+check every output across partial tiles at four different depths.
+One case puts an out-of-range coefficient in the last block of the last
+row and checks that the whole submission returns unrounded f32 results,
+including earlier output rows. A 193-token Gated DeltaNet test checks
+both gates, a refused state buffer, nonempty convolution history and a
+late overflow in the final projection against a scalar recurrence.
+The complete block is also tested with one and two tokens, odd head
+counts and overflow confined to the last feed-forward projection.
+The Metal 4 attention test compares all output lanes with an independent
+f64 implementation of two opposing query heads sharing one KV head.
+It exercises nonempty prefixes, a partial final page, a causal tile
+boundary, rejected lengths, KV overflow and a last-projection retry.
+A separate cache test verifies that a shortened fork exposes only its
+own rows to Metal and appends exact half bits across a page boundary. An
+AVX2 prompt test compares each output and the final state with independent
+reference kernels.
+
+The CPU KV test injects failures at every page allocation during an append,
+including a fork with a partially filled final page. It checks the old
+prefix, both page tables and a shorter retry. The AVX2 projection test
+compares the last token group and multiple accumulation panels against
+sequential fused multiply-adds on fully decoded rows.
+
+Metal recurrent tests chain two and three blocks with distinct states.
+They compare with serial submissions at 1, 2, 16 and 193 tokens, including
+an incompatible last block, a short norm and a half overflow that forces
+the entire group to retry. Check the final output and every state and
+convolution history.
+
+Quantization tests check the two activation precisions against scalar
+codes, sums, scales and scaled sums. They cover unaligned input, ties,
+subnormals and nonfinite values. K-quant and Q8_0 row decoders are
+checked against individual code extraction and ggml fixtures.
+
+Short CPU tests compare two through fifteen inputs with the corresponding
+single-token products, including Q16 and exact mode. Grouped attention
+tests cross the 1,024-token dispatch and a partition boundary. Compare
+each row with a separate call over just the visible prefix.
+
+The external draft tests exercise identical and different proposal models,
+greedy and seeded sampling, interruption, suffix lookup, shorter draft
+contexts and mismatched token IDs. Rewind tests for Qwen3.5 and Qwen4
+check every retained length in short and longer windows and compare the
+next prediction with a fresh run. For real-model comparisons collect both
+accepted and attempted token counts, wall time including prompt work and
+output differences from a run without drafting.
+
+Tests of timing do not depend on the machine's speed: `bodies.rs` runs on
+tokio's paused clock, and the end-to-end tests with heartbeats check only
+what a response may contain, not how much of it there is.
+
+The tokenizer unit tests check the ASCII path against the general
+patterns, compare both merge loops with a full rescan after each merge,
+and cover duplicate rules, equal ranks at several positions, piece-cache
+collisions, normalization and early termination at every token boundary.
+The server tests also hold a blocking worker across cancellation and
+check prompt, token-count and detokenization limits separately.
+
+The tokenizer's reference test needs the models' own `tokenizer.json`
+(`ERTLM_TOKENIZER_DIR`, as `<name>.tokenizer.json`; the files are
+`tokenizer.json` of the Hugging Face repositories Qwen/Qwen3.6-27B and
+deepseek-ai/DeepSeek-V4.1-Flash-1214). It was run with them on 2026-12-24,
+after the pre-tokenizer stopped using a look-ahead: the ids equal Hugging
+Face's. With the same two vocabularies, the token ids of this repository's
+own files (124 files, 2.3 MB, each whole and line by line) equal those the
+code before that change gives.
+
+### x86-64 on Apple Silicon
+
+The AVX2, FMA and F16C kernels run under Rosetta 2 when the environment
+asks it to advertise them, so the x86-64 code paths can be tested on an
+Apple Silicon Mac (for correctness: the timings mean nothing):
+
+```bash
+rustup target add x86_64-apple-darwin
+ROSETTA_ADVERTISE_AVX=1 cargo test --workspace --target x86_64-apple-darwin
+```
+
+Without the variable Rosetta reports no AVX, and the tests run the
+portable kernels only, without saying so.
+
+## Real models
+
+`crates/ertlm/examples/logits.rs` compares ErtLM's logits for a prompt with
+llama.cpp's, written by `tools/llama_logits.cpp` (built against a llama.cpp
+checkout; see its header). It reports, per position, whether the most likely
+token agrees, the largest difference, and the KL divergence. The summary
+gives the count of matches, mean and worst KL separately for prompt and
+decode. A malformed reference or non-finite vector fails the comparison.
+
+The comparator reads one reference row at a time. By default it processes
+the entire prompt in one pass, retaining the output for every position.
+Set `ERTLM_LOGITS_CHUNK=256` to retain at most 256 output rows and exercise
+the KV cache across passes. This uses fixed chunks and a final remainder,
+so a short tail may run separately even when the CLI would merge it.
+To isolate the effects of activation quantization, write a second reference
+from the CPU with full-precision activations. Use exactly the same `ids.txt`
+and GGUF for the run under test. `--write` requires a new filename and uses
+the current device and chunk size. The comparator rejects incomplete files.
+Use the external reference as well, since implementations sharing code can
+share an error.
+
+```sh
+ERTLM_DEVICE=cpu ERTLM_EXACT=1 logits --write model.gguf exact.bin
+ERTLM_DEVICE=metal ERTLM_METAL_F16=1 ERTLM_PREFILL_ONLY=1 logits model.gguf exact.bin
+```
+
+For saved runs, `--compare` streams both files one row at a time.
+Keep the same token IDs and their order. The header checks counts and
+vocabulary width and cannot detect a change to a same-length prompt.
+Use chunks of one to measure single-token CPU activation rounding.
+
+```sh
+ERTLM_DEVICE=cpu ERTLM_CPU_Q16=1 ERTLM_LOGITS_CHUNK=1 logits --write model.gguf q16.bin
+logits --compare exact.bin q16.bin
+```
+
+Next-token accuracy and mean negative log likelihood use the actual ID
+following each input position. The last prediction has no target. The
+perplexity is the exponential of mean negative log likelihood in nats.
+These scores compare predictions with the text, while top-1 agreement
+and KL compare the two engines over every position. A smaller KL does
+not imply better task accuracy.
+
+Omit `ERTLM_PREFILL_ONLY` to compare decode as well.
+Use `ERTLM_LOGITS_THREADS` to select the CPU worker count explicitly.
+For example, to check a small Qwen3.5 model on Apple Silicon, set
+`ERTLM_DEVICE=metal ERTLM_LOGITS_CHUNK=1024 ERTLM_LOGITS_THREADS=8`.
+
+Use `ERTLM_GPU_KEEP_MIB=16` to compare the CLI's `--gpu-keep-mib 16`
+policy or `ERTLM_GPU_FULL=1` to keep every 16-bit matrix. Measured with
+Qwen3.5 0.8B (BF16, Q8_0) and Qwen3.6 27B (Q4_K_M), CPU and GPU: the top token
+agrees at every position, and the KL divergence stays below 1e-2. The
+remaining difference is probably mostly the rounding of activations, which
+both do differently (llama.cpp per 256 values for K-quants, ErtLM per 32);
+with BF16 weights, where neither rounds weights, it is below 1e-3.
+
+Measured again on 2026-12-23, after the kernels changed (AVX2 on a Ryzen 9
+5900XT, HIP, and CUDA through ZLUDA), with the code before and after against
+one reference (llama.cpp at `6e57182`), 50 positions of plain text, token
+by token and as one prompt; the worst KL divergence over the positions:
+
+| Model | Device | Before | After |
+|---|---|---|---|
+| Qwen3.5 0.8B Q8_0 | CPU | 2.5e-3, 4.2e-3 | 2.8e-3, 3.7e-3 |
+| | CPU, `--exact` | 2.4e-3, 2.4e-3 | 2.4e-3, 2.4e-3 |
+| | HIP | 2.4e-3, 2.4e-3 | 2.4e-3, 2.4e-3 |
+| | CUDA (ZLUDA) | | 2.4e-3, 2.4e-3 |
+| Qwen3.6 27B Q4_K_M | CPU | 4.6e-3, 5.0e-3 | 4.5e-3, 4.5e-3 |
+| | CPU, `--exact` | 3.6e-3, 3.6e-3 | 3.6e-3, 3.6e-3 |
+| | HIP | 4.2e-3, 3.6e-3 | 4.5e-3, 3.6e-3 |
+| | CUDA (ZLUDA) | | 4.6e-3, 3.6e-3 |
+
+With the 27B model the top token agrees at every position; with the small
+one a single position, a near tie (KL 1e-3 to 2e-3), has another top token
+in some of the configurations, before and after alike.
+
+A position can be much less stable than that, which is worth knowing
+before reading a difference as a fault. In a prompt in chat format, at the
+token `assistant` after `<|im_start|>`, the small model's two candidates
+(a line break and `<think>`) are close: ErtLM with f32 activations (the
+exact CPU kernels and both GPUs) differs from llama.cpp by a KL of 0.19
+there and names the other token, and with 8-bit activations by 2.5e-3 to
+7e-2 depending on the pass. llama.cpp rounds the activations of a product
+with Q8_0 weights to 8 bits per 32 values, as ErtLM's CPU does, so those two
+agree best. The code before the changes gives the same figures.
+
+## Problems found in llama.cpp
+
+Problems of the reference itself, met while making test data. The test
+models are shaped around them; keep that in mind before changing a test
+model's sizes.
+
+### The cache constructor hangs when a model's head size equals its indexer key size
+
+- Seen with llama.cpp at commit `6e57182` (2026-12-19), DeepSeek V4 and V4.1
+  (`deepseek4`, `deepseek41`, which use the DSV4 cache), on the CPU.
+- Symptom: `llama_init_from_model` never returns; the process runs at 100%
+  of one core after logging `llama_kv_cache: size = 0.00 MiB (256 cells,
+  0 layers, ...)` for the non-window cache.
+- Cause, in `llama_kv_cache::llama_kv_cache` (`src/llama-kv-cache.cpp`, near
+  line 318): when `model.lid_k_hdmd()` and `hparams.n_embd_head_k_full ==
+  hparams.indexer_head_size`, the key rotation is enabled with `n_rot_k = 64`
+  and grown by `while (n_embd_head_k_all % (2*n_rot_k) == 0) n_rot_k *= 2;`.
+  For the DSV4 cache's non-window part every layer is filtered out, so
+  `n_embd_head_k_all` stays 0; `0 % x == 0` always holds, the loop doubles
+  `n_rot_k` until the `int` overflows (undefined behaviour) and in practice
+  never ends. The other branch of the same setup requires
+  `n_embd_head_k_all > 0`; this one does not.
+- Real models are not affected: DeepSeek V4 Flash has heads of 512 values
+  and indexer keys of 128.
+- How the tests avoid it: the small models of `crates/ertlm/tests/deepseek4.rs`
+  and `deepseek41.rs` have heads of 32 values (`Shape::HEAD_DIM`) and indexer
+  keys of 64 (`Shape::INDEXER_DIM`), so the condition is false. Any sizes
+  that differ avoid it; equal sizes make making the reference
+  (`tools/llama_logits.cpp`) hang. ErtLM itself has no such constraint.
+
+### Ties in top-k choices
+
+Not a bug, but a difference to know: llama.cpp's `ggml_top_k` orders equal
+scores as `std::partial_sort` happens to, and ErtLM keeps the earlier
+blocks. DeepSeek V4's indexer weights can be negative, so blocks can score
+exactly 0; with few indexer heads such ties at the edge of the kept blocks
+are frequent. The DeepSeek test models use 16 indexer heads
+(`Shape::INDEXER_HEADS`) so that a block scores 0 only when all 16 products
+are negative, which makes these ties rare enough not to occur in the tests.
+
+## Benchmarks
+
+`cargo bench -p ertlm` runs `crates/ertlm/benches`: `kernels` (unpacking and
+dot products per type, one thread), `tokenizer` (encoding and decoding on a
+synthetic vocabulary) and `model` (prompt and generation of a synthetic
+`qwen35` model). The harness (`benches/support`) has no dependencies and is
+set by environment variables:
+
+| Variable | Default | |
+|---|---|---|
+| `ERTLM_BENCH_TIME` | `1` | Seconds each case is measured for |
+| `ERTLM_BENCH_FORMAT` | `table` | `table`, or `json` (one object per line) |
+| `ERTLM_BENCH_ONLY` | | Only the cases whose `group/case` contains this |
+| `ERTLM_BENCH_DEVICE` | `cpu` | The device of the model benchmarks |
+
+`crates/ertlm/examples/kernels.rs` and `matmul.rs` measure the kernels on a
+real model's tensors instead, and `ertlm bench MODEL` a whole model.
+
+The kernel suite also measures packed products against unpacking plus a dot
+product, four distinct rows against multiple tokens (using all results),
+and tiled versus materialized attention over 32,768 half-precision cache
+rows. The model suite has a synthetic CPU expert workload with unequal
+token counts. The work unit of that case is routed expert-token pairs,
+not generated model tokens.
+
+Use `ERTLM_BENCH_ONLY=experts cargo bench -p ertlm --bench model` to isolate
+the scheduler and `ERTLM_BENCH_ONLY=attention cargo bench -p ertlm --bench kernels`
+to isolate the attention kernel.
+
+### CPU kernel measurements (2026-12-22)
+
+The original commit (`933c9f5`) and the optimized build were benchmarked
+separately on the same macOS AArch64 environment, Rust 1.100.1, ten CPU
+threads. Both use the synthetic 8-layer, hidden-size-1024 model of
+`benches/model.rs`. Each benchmark used `ERTLM_BENCH_TIME=1` and reports
+the median after warm-up.
+
+| Quantization | Workload | Original (tok/s) | Optimized (tok/s) | Speedup |
+|---|---|---:|---:|---:|
+| Q8_0 | 128-token prompt | 245.43 | 1962.40 | 8.00x |
+| Q8_0 | Generation | 127.39 | 325.22 | 2.55x |
+| Q4_0 | 128-token prompt | 247.18 | 1739.96 | 7.04x |
+| Q4_0 | Generation | 91.14 | 368.31 | 4.04x |
+
+For the uneven eight-expert workload (120 routed expert-token pairs),
+the unweighted scheduler in the already SIMD-optimized build took
+23.359 ms, and the final weighted scheduler took 11.051 ms (2.11x).
+For 32,768 visible positions with head dimension 128, the materialized
+attention reference took 2.636 ms and the tiled kernel 1.277 ms (2.06x).
+The latter uses a fixed 64-row tile per head rather than a score vector of
+32,768 floats, not counting the cache itself. Neither timing is an
+end-to-end model token rate.
+
+The IQ4_XS packed kernel processed 32.77 billion weight elements per
+second, compared to 4.68 billion for unpacking and then using the
+optimized dot product (a 4096-column row, one thread).
+
+These are synthetic CPU results, not measurements of real GGUF models,
+discrete GPUs, power consumption or process-wide peak RSS. CPU kernels
+also serve the host side of GPU inference, but its performance must be
+measured on the actual device. The Metal feature compiled in this
+environment; the hardware-required test could not run because no Metal
+device was accessible. The x86-64 target was compile-checked, not timed.
+
+### End-to-end measurements (2026-12-24)
+
+`ertlm bench` (a fixed pseudo-random prompt, greedy generation), release
+builds, the code at `93a0d64` against the code after the changes to the
+kernels, the sampler, the engine's steps and the GPU's memory handling,
+built and run on the same machine in alternating rounds. Each figure is
+the range of two rounds; tokens per second, prompt and generation.
+
+Apple M5, Qwen3.5 0.8B Q8_0, `--context 8192`:
+
+| Device | Prompt tokens | Prompt before | Prompt after | Generation before | Generation after |
+|---|---:|---:|---:|---:|---:|
+| CPU | 512 | 451-453 | 490-500 | 71.6-74.2 | 90.7-91.2 |
+| CPU | 2048 | 386-391 | 452-458 | 68.5-69.2 | 84.9-85.6 |
+| Metal | 512 | 732-746 | 821-825 | 40.3-40.4 | 90.5-90.6 |
+| Metal | 2048 | 587-589 | 744-746 | 38.6-38.8 | 84.7-85.7 |
+| Metal | 4096 | 441-443 | 622-628 | 36.8-36.9 | 70.2-80.5 |
+
+(With Metal, generation was slower than on the CPU before: every product
+of a single token went to the GPU and back. Batches of fewer than 16
+tokens now stay on the CPU.)
+
+Ryzen 9 5900XT and Radeon RX 9060 XT 16 GB (HIP, ROCm 7.2; CUDA through
+ZLUDA v7-preview.25 on the same card):
+
+| Model | Device | Prompt tokens | Prompt before | Prompt after | Generation before | Generation after |
+|---|---|---:|---:|---:|---:|---:|
+| Qwen3.5 0.8B Q8_0 | CPU | 512 | 225-234 | 298 | 35.3-35.4 | 40.6-41.3 |
+| | CPU | 2048 | 218-219 | 274-277 | 30.7 | 37.6-37.9 |
+| | HIP | 512 | 7798-7890 | 7785-7841 | 186-199 | 202-204 |
+| | HIP | 8192 | 11922-11939 | 11807-11823 | 193.4-193.6 | 196.4-197.1 |
+| | CUDA (ZLUDA) | 512 | 1114-1146 | 4088-4106 | 204.7-204.8 | 207.4-208.0 |
+| Qwen3.6 27B Q4_K_M | CPU | 64 | 7.9-8.4 | 10.2-10.5 | 2.05 | 2.39-2.43 |
+| | HIP | 2048 | 229-241 | 298-299 | 5.66-5.67 | 5.93-5.95 |
+| | CUDA (ZLUDA) | 2048 | 145-146 | 202 | 5.65-5.70 | 5.91-5.98 |
+| Qwen4 35B A3B (UD-Q8_K_XL) | HIP | 8192 | 2021 | 2150-2165 | 52.6-53.7 | 56.7-57.1 |
+| | CUDA (ZLUDA) | 8192 | 932-986 | 1060-1061 | 54.1-54.3 | 57.7-58.1 |
+
+Read with these in mind:
+
+- The one figure that went down: the small model's prompt on HIP, by 1%
+  at 8192 tokens. A step now runs on a worker thread of the CPU pool
+  (which is what makes single-token steps faster), and the first use of
+  that thread's allocator costs page faults in the copy of the recurrent
+  states at the end of the prompt (0.55 instead of 0.33 ms per call, 36
+  calls, by `--gpu-profile`). It is a cost of the first request of a
+  process.
+- The first run of a large model after another large one reads the file
+  from disk again (the two do not fit the page cache together), and its
+  prompt time measures the disk: Qwen4's first round before the change
+  gave 554 tokens per second for that reason and is left out.
+- The 27B model does not fit the GPU's memory whole (16.8 GB of weights,
+  16 GB of memory): the matrices left in RAM are multiplied on the CPU in
+  both builds, which bounds its speed on the GPU.
+
+### Prefill and decode evaluation (2026-12-24)
+
+Release builds of `fe36f9f` and the working tree, Rust 1.100.1. Each figure
+is the median of three alternating processes per build. The OS page cache
+was allowed to warm naturally. Each ErtLM run used the same synthetic
+token sequence, greedy selection, `--prefix-cache 0 --draft 0`, and the
+default prefill chunk. Decode counts transitions after the first token.
+
+| Model and device | Prompt / output tokens | Prefill before → after | Decode before → after |
+|---|---:|---:|---:|
+| Qwen3.5 0.8B Q8_0, Apple M5 CPU | 512 / 96 | 487.9 → 499.7 | 85.99 → 88.41 |
+| Qwen3.5 0.8B Q8_0, Apple M5 CPU | 2048 / 96 | 435.7 → 473.8 | 84.59 → 87.15 |
+| Qwen3.5 0.8B Q8_0, Apple M5 Metal | 512 / 96 | 838.8 → 914.4 | 89.09 → 91.43 |
+| Qwen3.5 0.8B Q8_0, Apple M5 Metal | 2048 / 96 | 734.2 → 821.5 | 82.46 → 86.45 |
+| Qwen4 35B UD-Q8_K_XL, RX 9060 XT HIP | 2048 / 128 | 1567.6 → 1915.7 | 41.91 → 42.08 |
+| Qwen4 35B UD-Q8_K_XL, RX 9060 XT HIP | 8192 / 128 | 2343.7 → 2382.8 | 41.15 → 41.56 |
+
+Rates are tokens per second. The Mac used a 4096-token context. The HIP
+workstation used a Ryzen 9 5900XT, 64 GB RAM, a 16 GB RX 9060 XT, and a
+16384-token context. The 2048-token HIP prefill ranges were 1530.7–1572.1
+and 1902.7–1921.6 tok/s. At 8192 tokens the first baseline run measured
+1959.7 tok/s. The next two and all three candidate runs were within 2% of
+2344 tok/s. The candidate immediately before batching pinned transfers
+measured 1582.7 and 2344.8 tok/s at the two prompt lengths. Batching one
+layer's DMA copies into a single submission accounted for most of the
+2048-token improvement.
+
+On the desktop, Qwen3.5 0.8B Q8_0 with 2048 prompt tokens on the x86-64
+CPU improved from 276.6 to 297.3 tok/s prefill and 37.82 to 38.00 tok/s
+decode. With 512 prompt tokens and CUDA through ZLUDA, the same model
+measured 4442.3 to 4450.6 tok/s prefill and 206.86 to 207.14 tok/s decode.
+These figures are medians of three invocations per build, with 96 output
+tokens and a 4096-token context. The CUDA build also ran Qwen4 35B on ZLUDA
+at 1179.7 tok/s prefill and 79.47 tok/s decode on the synthetic 2048-token
+prompt with `--draft 0 --lookup-draft 3`, accepting all 89 checked guesses
+in that run.
+
+The Mac CPU profile placed the quantized dot product and Gated DeltaNet
+among the hottest frames. The CPU changes preserve the order of the
+recurrence's arithmetic and remove copies and separate passes over its
+state. An AArch64 i8mm experiment passed the quantized arithmetic tests
+but fell from 444.7 to 423.1 tok/s at 2048 tokens and was discarded. A
+64-token Metal tensor tile also passed the reference tests and was
+slower than the existing 32-token tile. The measured chunk sweep on
+Metal gave 820, 830, 900 and 836 tok/s for 256, 512, 1024 and 2048 tokens
+per chunk, with one warmup and three measured runs per setting.
+
+On this Mac, InferSSD 261222.730 processed the same Qwen3.5 checkpoint
+and 512/2048-token sequences at 2602/2628 tok/s and decoded at 104/106
+tok/s after adjusting the denominator to the same 95 decode transitions.
+Its Metal backend used full layer offload and flash attention. Its server
+reported zero cached prompt tokens in every measured sample. In that
+comparison ErtLM ran the recurrence and attention on the CPU. Current
+Metal builds can offload [eligible blocks](architecture.md#metal-projections).
+[InferSSD release](https://github.com/wici-ai/inferssd/releases/tag/261222.730)
+
+The Strata 0.2.40 update feed selects engine 0.1.89 for the Qwen4 GGUF
+and gfx1200 combination, and 0.1.91 for the Flash-Next geometry. The
+Qwen4 engine used a trunk pack derived from the same GGUF, the same PLE
+shard, the stock expert profile, its default `fp16` KV, and `--spec 2`
+with its built-in suffix lookup. Its packer rounded 222 dense tensors to
+BF16. Median prefill/decode rates across three processes were 1111/62.0
+tok/s at 2048 tokens and 1416/62.1 tok/s at 8192 tokens, as reported by
+Strata. Strata counts one fewer prompt token in prefill and reports all
+128 output tokens in its decode rate. This compares the available precision
+and cache policies of both engines on the same machine. Basalt 0.11.0
+requires Blackwell for its NVFP4 kernels, so neither test machine can
+supply a corresponding result.
+[Strata 0.2.40](https://github.com/Niko1221/Strata/releases/tag/v0.2.40)
+[Basalt 0.11.0](https://github.com/jesdga95/basalt/releases/tag/v0.11.0)
+
+The Qwen4 HIP sweep crossed MTP limits of 0 and 1 with prompt lookup
+limits of 0, 1, 3 and 7. Every configuration ran twice on a loaded model
+with prefix reuse off. The first and second runs can have different expert
+residency. Both ran for 128 output tokens.
+
+| `--draft` | `--lookup-draft` | Synthetic 2048-token prompt, decode tok/s | 131-token prose prompt, decode tok/s |
+|---:|---:|---:|---:|
+| 0 | 0 | 41.8 / 47.2 | 36.1 / 41.0 |
+| 0 | 1 | 63.1 / 78.6 | 40.6 / 40.7 |
+| 0 | 3 | 80.2 / 111.5 | 40.3 / 41.5 |
+| 0 | 7 | 94.5 / 135.4 | 49.5 / 36.9 |
+| 1 | 0 | 58.2 / 71.9 | 40.1 / 42.8 |
+| 1 | 1 | 62.3 / 79.0 | 44.4 / 45.9 |
+| 1 | 3 | 80.7 / 114.2 | 42.9 / 35.7 |
+| 1 | 7 | 93.5 / 135.6 | 48.0 / 44.4 |
+
+The synthetic completion had long runs of the same token. With lookup up
+to seven tokens and MTP disabled, both runs accepted all 103 candidates.
+On the prose case with the same settings, the first run accepted 67
+candidates and the second accepted zero. Lookup remains opt-in. The
+separate synthetic fixture test compares generated output with and without
+lookup under greedy selection and seeded sampling.
+
+At 8192 prompt tokens, three repetitions with `--draft 0 --lookup-draft 7`
+on one loaded Qwen4 HIP model measured 2336/96.6, 2762/118.7 and
+2777/123.0 tok/s for prefill/decode. Each verified all 104 candidates.
+With a 65536-token context, a 32768-token prompt and 32 output tokens
+completed on both KV formats. Single runs measured 2294/27.7 tok/s for
+f16 and 2646/31.5 tok/s for Q8 KV, with drafting disabled in both.
+
+The 50-position Qwen3.5 0.8B Q8_0 plain-text reference from llama.cpp
+`6e57182` gave identical reports for the before and after ErtLM builds on
+Apple M5. The largest KL divergence versus the reference was 0.00232 on
+CPU and 0.00235 on Metal. CPU agreed on 49 of 50 top tokens for both passes.
+Metal agreed on 49 of 50 in decode and 50 of 50 in prefill. The changed
+Gated DeltaNet path also passed the direct f64 architecture tests and the
+tests for continuing from a snapshot or rewinding a speculative pass.
+On eight short English and Japanese chat prompts covering arithmetic,
+lookup and comparison, the same model generated identical text before
+and after on Metal. A strict answer-prefix check passed five cases in
+both builds. One other response gave the correct fact in a full sentence.
+
+A separate 30-position Qwen4 35B UD-Q8_K_XL prompt, scored against the
+same llama.cpp revision, produced identical reports before and after on
+HIP with default weight placement. Disabling GPU weight compaction with
+`--gpu-full-weights` reduced the logit divergence on this prompt. It also
+changed the top token at additional decode positions.
+
+| Qwen4 configuration | Decode median / max KL | Prefill median / max KL | Top-1 match, decode / prefill |
+|---|---:|---:|---:|
+| HIP default, before and after | 0.0301 / 0.193 | 0.0333 / 0.162 | 27 / 29 of 30 |
+| HIP full weights | 0.0100 / 0.0588 | 0.00859 / 0.0785 | 25 / 29 of 30 |
+| CUDA through ZLUDA, default | 0.0334 / 0.190 | 0.0315 / 0.138 | 28 / 28 of 30 |
+
+The full-weight configuration ran the synthetic 2048-token test at
+1546/33.1 tok/s prefill/decode. Preserving 16-bit matrices of up to 1, 2
+and 8 Mi elements produced 1462/39.0, 1635/38.6 and 1592/35.6 tok/s,
+respectively, in single runs after a weight reload. The 2 and 8 Mi element
+thresholds lowered max decode KL to 0.0829 and 0.0684 on the reference
+prompt. All three thresholds gave up prefill and decode speed compared
+with default compaction, so the default placement policy is retained.
+
+These logits and the short chat checks measure numeric agreement and
+limited output parity. A comparison of task accuracy across runtimes
+requires a broader prompt set and controlled model conversions.
+
+## Audits
+
+Besides the tests, changes are audited by reading: candidate problems are
+collected, numbered, and each verified (by tracing the code, running it, or
+the specifications) before it is fixed, and the fixes come with tests
+of what was wrong.
+
+### Apple Silicon and ROCm comparison
+
+The release build used Qwen3.5-0.8B Q8_0, a 512-token prompt, a 512-token
+prefill chunk, 128 generated tokens, and a 1024-token context. Prefix
+caching and speculative decoding were disabled. The values include the
+first prompt's pipeline setup and all host operations.
+
+| Device | Prompt (tok/s) | Generation (tok/s) |
+|---|---:|---:|
+| Apple M5, CPU | 56.7 | 23.65 |
+| Apple M5, Metal | 419.9 | 36.13 |
+| Radeon RX 9060 XT, ROCm | 10330.5 | 207.60 |
+
+The Metal path uses synchronous submissions around CPU attention and
+recurrent state. ROCm keeps those operations and their tensors on the GPU
+for this model. These figures describe end-to-end performance on two
+different machines. CUDA was built and linked for SM80 without an NVIDIA
+GPU available for timing.
+
+With an independent llama.cpp CPU reference for Qwen3.5-0.8B Q8_0, Metal
+matched the top token at all 33 positions both when fed one token at a time
+and when run as a single prompt. Its worst KL divergence was 0.0135, and
+the exact ErtLM CPU run's was 0.0136.
+
+The Metal test compares quantized products and fused SwiGLU with ggml
+reference arithmetic on Apple hardware. Run it with
+`ERTLM_REQUIRE_METAL=1 cargo test -p ertlm-gpu --features metal --test metal`
+to require hardware access.
+
+
+The NemoChonk tests compare synthetic Nano- and Flash-style logits with
+llama.cpp. The published Nano and Flash GGUF headers also supplied their
+actual Tekken vocabularies for a direct token-ID comparison. The cases
+included right-aligned numeric groups, Unicode and bracketed control text.

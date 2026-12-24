@@ -1,0 +1,14 @@
+[package]
+name = "ertlm-quant"
+description = "The ggml tensor element types: block codecs and CPU dot products"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+keywords = ["ggml","quantization","gguf","simd","llm"]
+categories = ["encoding","science"]
+
+[dependencies]
+half.workspace = true

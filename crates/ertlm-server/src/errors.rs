@@ -1,0 +1,183 @@
+use serde_json::{Value, json};
+use soyokaze::{JSONResponse, Response};
+
+use ertlm::EngineError;
+
+/// Which API a request came through; errors are shaped the way that API's
+/// clients expect.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Dialect {
+    ErtLM,
+    OpenAI,
+    Anthropic,
+}
+
+/// A failed request: an HTTP status, a machine-readable kind, and a message.
+#[derive(Clone, Debug)]
+pub struct APIError {
+    pub status: u16,
+    pub kind: APIErrorKind,
+    pub message: String,
+    /// For a 405: the methods the path does take (its `Allow` field).
+    pub allow: Option<&'static str>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum APIErrorKind {
+    InvalidRequest,
+    Authentication,
+    /// The request is not one this server answers (see [`APIError::forbidden`]).
+    Forbidden,
+    NotFound,
+    MethodNotAllowed,
+    /// The request's body did not arrive in the time it has.
+    Timeout,
+    TooLarge,
+    /// Too many generations are running or waiting.
+    Overloaded,
+    Internal,
+    /// The server is closing and no longer answers.
+    Unavailable,
+}
+
+impl APIErrorKind {
+    /// The OpenAI `error.type`.
+    pub fn openai(self) -> &'static str {
+        match self {
+            APIErrorKind::InvalidRequest
+            | APIErrorKind::MethodNotAllowed
+            | APIErrorKind::Timeout
+            | APIErrorKind::TooLarge => "invalid_request_error",
+            APIErrorKind::Authentication => "authentication_error",
+            APIErrorKind::Forbidden => "permission_error",
+            APIErrorKind::NotFound => "not_found_error",
+            APIErrorKind::Overloaded => "rate_limit_exceeded",
+            APIErrorKind::Internal | APIErrorKind::Unavailable => "server_error",
+        }
+    }
+
+    /// The Anthropic `error.type`.
+    pub fn anthropic(self) -> &'static str {
+        match self {
+            APIErrorKind::InvalidRequest | APIErrorKind::MethodNotAllowed | APIErrorKind::Timeout => {
+                "invalid_request_error"
+            }
+            APIErrorKind::Authentication => "authentication_error",
+            APIErrorKind::Forbidden => "permission_error",
+            APIErrorKind::NotFound => "not_found_error",
+            APIErrorKind::TooLarge => "request_too_large",
+            APIErrorKind::Overloaded => "overloaded_error",
+            APIErrorKind::Internal | APIErrorKind::Unavailable => "api_error",
+        }
+    }
+
+    /// ErtLM's own `error.kind`.
+    pub fn ertlm(self) -> &'static str {
+        match self {
+            APIErrorKind::InvalidRequest => "invalid_request",
+            APIErrorKind::Authentication => "authentication",
+            APIErrorKind::Forbidden => "forbidden",
+            APIErrorKind::NotFound => "not_found",
+            APIErrorKind::MethodNotAllowed => "method_not_allowed",
+            APIErrorKind::Timeout => "timeout",
+            APIErrorKind::TooLarge => "too_large",
+            APIErrorKind::Overloaded => "overloaded",
+            APIErrorKind::Internal => "internal",
+            APIErrorKind::Unavailable => "unavailable",
+        }
+    }
+}
+
+impl APIError {
+    fn new(status: u16, kind: APIErrorKind, message: impl Into<String>) -> APIError {
+        APIError { status, kind, message: message.into(), allow: None }
+    }
+
+    pub fn invalid(message: impl Into<String>) -> APIError {
+        APIError::new(400, APIErrorKind::InvalidRequest, message)
+    }
+
+    pub fn not_found(message: impl Into<String>) -> APIError {
+        APIError::new(404, APIErrorKind::NotFound, message)
+    }
+
+    /// 405 for a path that takes `allow` (`"GET, HEAD"`, `"POST"`).
+    pub fn method_not_allowed(allow: &'static str) -> APIError {
+        APIError { allow: Some(allow), ..APIError::new(405, APIErrorKind::MethodNotAllowed, "method not allowed") }
+    }
+
+    pub fn unauthorized() -> APIError {
+        APIError::new(401, APIErrorKind::Authentication, "a valid API key is required")
+    }
+
+    /// 403: a request a server without API keys does not answer, because a
+    /// web page may have made a browser send it.
+    pub fn forbidden(message: impl Into<String>) -> APIError {
+        APIError::new(403, APIErrorKind::Forbidden, message)
+    }
+
+    /// 408: the request's body did not arrive within `seconds`.
+    pub fn timeout(seconds: f64) -> APIError {
+        APIError::new(408, APIErrorKind::Timeout, format!("the request body did not arrive within {seconds} seconds"))
+    }
+
+    pub fn too_large(limit: usize) -> APIError {
+        APIError::new(413, APIErrorKind::TooLarge, format!("the request body exceeds {limit} bytes"))
+    }
+
+    /// 429; [`APIError::response`] makes it Anthropic's 529 for that API.
+    pub fn overloaded() -> APIError {
+        APIError::new(429, APIErrorKind::Overloaded, "too many requests are running or waiting; try again later")
+    }
+
+    pub fn internal(message: impl Into<String>) -> APIError {
+        APIError::new(500, APIErrorKind::Internal, message)
+    }
+
+    /// 503 for a generation stopped before its end because the server is
+    /// closing: part of an answer is not the answer.
+    pub fn unavailable() -> APIError {
+        APIError::new(503, APIErrorKind::Unavailable, "the generation was stopped: the server is closing")
+    }
+
+    /// The error body in `dialect`'s shape.
+    pub fn body(&self, dialect: Dialect) -> Value {
+        match dialect {
+            Dialect::OpenAI => json!({
+                "error": {"message": self.message, "type": self.kind.openai(), "param": null, "code": null}
+            }),
+            Dialect::Anthropic => json!({
+                "type": "error",
+                "error": {"type": self.kind.anthropic(), "message": self.message}
+            }),
+            Dialect::ErtLM => json!({"error": {"kind": self.kind.ertlm(), "message": self.message}}),
+        }
+    }
+
+    pub fn response(&self, dialect: Dialect) -> Response {
+        let mut response: Response = JSONResponse::new(self.body(dialect).to_string());
+        response.status_code = match (self.kind, dialect) {
+            (APIErrorKind::Overloaded, Dialect::Anthropic) => 529,
+            _ => self.status,
+        };
+        // RFC 9110 requires both: how to authenticate with a 401 (section
+        // 15.5.2), and what the resource takes with a 405 (section 15.5.6).
+        if self.status == 401 {
+            response = response.with_header("www-authenticate", "Bearer");
+        }
+        if let Some(allow) = self.allow {
+            response = response.with_header("allow", allow);
+        }
+        response
+    }
+}
+
+impl From<EngineError> for APIError {
+    fn from(e: EngineError) -> APIError {
+        match e {
+            EngineError::Request(m) => APIError::invalid(m),
+            EngineError::Chat(e) => APIError::invalid(e.to_string()),
+            other => APIError::internal(other.to_string()),
+        }
+    }
+}

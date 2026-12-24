@@ -1,0 +1,25 @@
+[package]
+name = "ertlm-server"
+description = "ErtLM's HTTP API server: ErtLM REST, OpenAI-compatible and Anthropic-compatible APIs"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+keywords = ["llm","openai","anthropic","api","inference"]
+categories = ["web-programming::http-server"]
+
+[dependencies]
+ertlm.workspace = true
+ertlm-chat.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+soyokaze.workspace = true
+tokio = { workspace = true, features = ["io-util"] }
+
+[dev-dependencies]
+ertlm-gguf.workspace = true
+ertlm-quant.workspace = true
+ertlm-tokenizer.workspace = true
+tokio = { workspace = true, features = ["io-util", "net", "test-util"] }

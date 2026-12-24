@@ -1,0 +1,21 @@
+[package]
+name = "ertlm-chat"
+description = "Chat formats: conversations into prompts, generated text into messages"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+keywords = ["llm","chat-template","jinja","tool-calling","qwen"]
+categories = ["text-processing"]
+
+[dependencies]
+ertlm-tokenizer.workspace = true
+minijinja.workspace = true
+minijinja-contrib.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

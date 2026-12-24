@@ -1,0 +1,9 @@
+# Rust
+target/
+
+# Python
+__pycache__/
+.venv/
+
+# macOS
+.DS_Store

@@ -1,0 +1,15 @@
+[package]
+name = "ertlm-gguf"
+description = "GGUF files: a bounds-checked memory-mapped reader and a writer"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+keywords = ["gguf","ggml","llm","model","file-format"]
+categories = ["parser-implementations","encoding"]
+
+[dependencies]
+ertlm-quant.workspace = true
+memmap2.workspace = true

@@ -1,0 +1,32 @@
+[package]
+name = "ertlm-cli"
+description = "The ertlm command: run, chat with, serve and benchmark models"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+keywords = ["llm","inference","gguf","cli","openai"]
+categories = ["command-line-utilities","science"]
+
+[[bin]]
+name = "ertlm"
+path = "src/main.rs"
+# The library publishes the ertlm rustdoc path. The command is documented in docs/cli.md.
+doc = false
+
+[features]
+# GPU backends (see the ertlm crate).
+hip = ["ertlm/hip"]
+cuda = ["ertlm/cuda"]
+metal = ["ertlm/metal"]
+
+[dependencies]
+ertlm.workspace = true
+ertlm-chat.workspace = true
+ertlm-server.workspace = true
+clap.workspace = true
+tokio.workspace = true
+soyokaze.workspace = true
+serde_json.workspace = true

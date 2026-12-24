@@ -1,0 +1,44 @@
+[package]
+name = "ertlm"
+description = "ErtLM: an efficient runtime for large language models on consumer hardware"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+keywords = ["llm","inference","gguf","qwen","gpu"]
+categories = ["science"]
+
+[dependencies]
+ertlm-gguf.workspace = true
+ertlm-quant.workspace = true
+ertlm-tokenizer.workspace = true
+ertlm-chat.workspace = true
+half.workspace = true
+rayon.workspace = true
+serde.workspace = true
+ertlm-gpu = { workspace = true, optional = true }
+
+[dev-dependencies]
+ertlm-gguf.workspace = true
+ertlm-quant.workspace = true
+
+[features]
+# The discrete GPU backend requires either HIP or CUDA. Metal uses shared memory.
+gpu = ["dep:ertlm-gpu"]
+hip = ["gpu", "ertlm-gpu/hip"]
+cuda = ["gpu", "ertlm-gpu/cuda"]
+metal = ["dep:ertlm-gpu", "ertlm-gpu/metal"]
+
+[[bench]]
+name = "kernels"
+harness = false
+
+[[bench]]
+name = "tokenizer"
+harness = false
+
+[[bench]]
+name = "model"
+harness = false

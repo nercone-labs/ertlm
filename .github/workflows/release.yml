@@ -1,0 +1,79 @@
+name: Release
+
+# A pushed vX.Y.Z tag (or a published GitHub release): the tests in the
+# release profile, then nercone-dev/workflows' release.yml (docs/release.md
+# there): the version is written into Cargo.toml, the `ertlm` command is
+# built for Linux and macOS (CPU backend; GPU builds depend on the user's
+# ROCm or CUDA and are built from source), the crates are published to
+# crates.io, and the archives are attached to the GitHub release. The
+# benchmarks run last. .docs/ci.md describes the process.
+
+on:
+  push:
+    tags: ["v*"]
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.release.tag_name || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    name: Plan
+    runs-on: ubuntu-latest
+    outputs:
+      skip: ${{ steps.release.outputs.skip }}
+    steps:
+      - id: release
+        uses: nercone-dev/workflows/actions/release@main
+
+  test:
+    name: Test
+    needs: plan
+    if: needs.plan.outputs.skip != 'true'
+    permissions:
+      contents: read
+      security-events: write
+    uses: ./.github/workflows/test.yml
+    with:
+      profile: release
+
+  release:
+    name: Release
+    needs: test
+    permissions:
+      contents: write
+    uses: nercone-dev/workflows/.github/workflows/release.yml@main
+    with:
+      platforms: linux-x86_64 linux-aarch64 macos-x86_64 macos-aarch64
+
+      version: true
+      version-files: Cargo.toml
+
+      build-rust: true
+      # hip and cuda exclude each other; release binaries are CPU builds.
+      rust-features: ""
+      rust-build-args: -p ertlm-cli
+      rust-artifacts: target/release/ertlm
+      build-rust-docs: true
+      publish-rust: true
+      rust-publish-args: --workspace
+
+      package: true
+      package-layout: |
+        bin/ rust/ertlm
+        docs/ repo/docs/*.md
+        README.md repo/README.md
+        LICENSE.md repo/LICENSE
+
+      bench: true
+      bench-rust: true
+      bench-env: |
+        ERTLM_BENCH_FORMAT=json
+        ERTLM_BENCH_TIME=0.5
+    secrets:
+      CRATES_IO_API_TOKEN: ${{ secrets.CRATES_IO_API_TOKEN }}
