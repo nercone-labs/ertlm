@@ -1092,14 +1092,11 @@ fn bad_metadata_is_refused() {
 #[cfg(feature = "gpu")]
 #[test]
 fn gpu_logits_match_the_reference() {
-    match ertlm::GPUBackend::devices() {
-        Ok(d) if !d.is_empty() => {}
-        _ => {
-            assert!(std::env::var_os("ERTLM_REQUIRE_GPU").is_none(), "a GPU was required but could not be opened");
-            eprintln!("no GPU: skipping");
-            return;
-        }
-    }
+    let Some(info) = ertlm::GPUBackend::devices().into_iter().next() else {
+        assert!(std::env::var_os("ERTLM_REQUIRE_GPU").is_none(), "a GPU was required but none was found");
+        eprintln!("no GPU: skipping");
+        return;
+    };
     let placements: [(&str, usize, Option<usize>, bool); 4] = [
         ("on the GPU", Device::DEFAULT_GPU_RESERVE, None, false),
         ("two experts per layer on the GPU", Device::DEFAULT_GPU_RESERVE, Some(2), false),
@@ -1108,7 +1105,8 @@ fn gpu_logits_match_the_reference() {
     ];
     for (placement, reserve, limit, pin) in placements {
         for matrix_type in [GGMLType::F32, GGMLType::Q8_0] {
-            let backend = ertlm::GPUBackend::open(0, CPUKernels::new(2).exact(true), reserve).unwrap();
+            let backend =
+                ertlm::GPUBackend::open(&info, CPUKernels::new(2).exact(true), reserve, Default::default()).unwrap();
             let backend = backend.with_expert_limit(limit).with_pinned_experts(Some(pin));
             let device: Device = Device::GPU(Arc::new(backend));
             let reference: Reference = Reference::random(5);
@@ -1415,108 +1413,14 @@ fn greedy_reductions_keep_the_same_verified_prefix() {
     };
     check(&Loaded::cpu());
     #[cfg(feature = "gpu")]
-    if ertlm::GPUBackend::devices().is_ok_and(|d| !d.is_empty()) {
-        let gpu = ertlm::GPUBackend::open(0, CPUKernels::new(2).exact(true), Device::DEFAULT_GPU_RESERVE).unwrap();
+    if let Some(info) = ertlm::GPUBackend::devices().first() {
+        let gpu = ertlm::GPUBackend::open(
+            info,
+            CPUKernels::new(2).exact(true),
+            Device::DEFAULT_GPU_RESERVE,
+            Default::default(),
+        )
+        .unwrap();
         check(&Device::GPU(Arc::new(gpu)));
-    }
-}
-
-/// A cache refill can move any one of these jobs to or from a CPU
-/// worker. Both the row products and the gated nonlinearity must agree.
-#[cfg(all(feature = "gpu", target_arch = "x86_64"))]
-#[test]
-fn short_q8_experts_match_the_avx2_host() {
-    use ertlm_gpu::{ExpertJob, ExpertShape, GPU};
-    let dot = ertlm_quant::Dot::default();
-    if !dot.features().avx2_fma {
-        return;
-    }
-    if !matches!(GPU::devices(), Ok(d) if !d.is_empty()) {
-        assert!(std::env::var_os("ERTLM_REQUIRE_GPU").is_none(), "a GPU was required");
-        return;
-    }
-    let gpu = GPU::open(0).unwrap();
-    let q8 = GGMLType::Q8_0.id();
-    let mut seed = 0x9955ba73u32;
-    let mut next = || {
-        seed ^= seed << 13;
-        seed ^= seed >> 17;
-        seed ^= seed << 5;
-        seed
-    };
-    for (hidden, ff) in [(96usize, 160usize), (512, 256)] {
-        let shape = ExpertShape { hidden, ff, gate_type: q8, down_type: q8 };
-        let [a, b, c] = std::array::from_fn(|_| {
-            // The block format only guarantees two-byte alignment.
-            let mut raw = vec![0; 2 + hidden * ff / 32 * 34];
-            for block in raw[2..].as_chunks_mut::<34>().0 {
-                block[..2].copy_from_slice(&half::f16::from_f32(0.00034 * ((next() % 7 + 1) as f32)).to_le_bytes());
-                for v in &mut block[2..] {
-                    *v = next() as u8;
-                }
-            }
-            raw
-        });
-        let gate = gpu.upload(&a).unwrap();
-        let up = gpu.upload(&b).unwrap();
-        let down = gpu.upload(&c).unwrap();
-        let features: Vec<f32> = (0..8 * hidden).map(|_| (next() as i32 as f32) * 2.0f32.powi(-30)).collect();
-        let x = gpu.upload_f32(&features).unwrap();
-        let product = |w: &[u8], row: &[f32]| -> Vec<f32> {
-            w[2..]
-                .chunks_exact(row.len() / 32 * 34)
-                .map(|bytes| {
-                    let mut result = [0.];
-                    dot.q8_0_products(bytes, row, &mut result);
-                    result[0]
-                })
-                .collect()
-        };
-        let rows = [6, 3, 0, 7, 5, 2, 4, 1];
-        let slots = [5, 0, 7, 6, 2, 1, 3, 4];
-        for limit in [None, Some(0.5f32)] {
-            let reference: Vec<_> = rows
-                .iter()
-                .map(|t| {
-                    let input = &features[t * hidden..][..hidden];
-                    let mut g = product(&a, input);
-                    let u = product(&b, input);
-                    if let Some(l) = limit {
-                        ertlm::Ops::swiglu_limited(&mut g, &u, l);
-                    } else {
-                        ertlm::Ops::swiglu(&mut g, &u);
-                    }
-                    product(&c, &g)
-                })
-                .collect();
-            for n in [1, 2, 3, 4, 5, 8] {
-                let job = ExpertJob {
-                    gate: &gate,
-                    up: &up,
-                    down: &down,
-                    offsets: [2; 3],
-                    rows: &rows[..n],
-                    targets: &slots[..n],
-                };
-                let mut out = gpu.upload_f32(&vec![f32::NAN; hidden * 8 + 1]).unwrap();
-                gpu.moe_experts(shape, &[job], &x, 8, limit, &mut out, 8).unwrap();
-                let result = out.download_f32(hidden * 8 + 1).unwrap();
-                assert!(result[8 * hidden].is_nan());
-                for (i, &slot) in slots.iter().enumerate() {
-                    let row = &result[slot * hidden..][..hidden];
-                    if i >= n {
-                        assert!(row.iter().all(|v| v.is_nan()));
-                        continue;
-                    }
-                    for (j, (v, r)) in row.iter().zip(&reference[i]).enumerate() {
-                        assert_eq!(
-                            v.to_bits(),
-                            r.to_bits(),
-                            "hidden={hidden} n={n} slot={slot} element={j}, {v} != {r}"
-                        );
-                    }
-                }
-            }
-        }
     }
 }

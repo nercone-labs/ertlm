@@ -25,8 +25,6 @@ use crate::weights::Matrix;
 /// The CPU [`Backend`]: weights stay memory-mapped, tensors are `Vec<f32>`.
 pub struct CPUBackend {
     kernels: CPUKernels,
-    #[cfg(all(feature = "metal", target_os = "macos", target_arch = "aarch64"))]
-    metal: Option<std::sync::Mutex<crate::metal::MetalProjections>>,
 }
 
 /// Keys and values of every position, f16, `width` values per position, in
@@ -46,13 +44,6 @@ pub struct CPUKVCache {
 pub struct CPURecurrentState {
     conv: Vec<f32>,
     state: Vec<f32>,
-}
-
-#[cfg(all(feature = "metal", target_os = "macos", target_arch = "aarch64"))]
-impl CPURecurrentState {
-    pub(crate) fn parts(&mut self) -> (&mut [f32], &mut [f32]) {
-        (&mut self.conv, &mut self.state)
-    }
 }
 
 impl CPUKVCache {
@@ -88,24 +79,6 @@ impl CPUKVCache {
         allocate: impl FnMut(usize, &[f16]) -> Result<Arc<Vec<f16>>, EngineError>,
     ) -> Result<(), EngineError> {
         self.append(keys, values, allocate, |dst, values| dst.convert_from_f32_slice(values))
-    }
-
-    #[cfg(all(feature = "metal", target_os = "macos", target_arch = "aarch64"))]
-    pub(crate) fn half_pages(&self) -> Option<Vec<(&[u16], &[u16])>> {
-        let mut pages = Vec::new();
-        pages.try_reserve_exact(self.keys.len()).ok()?;
-        for (i, (k, v)) in self.keys.iter().zip(&self.values).enumerate() {
-            let len = (self.length - i * Self::PAGE).min(Self::PAGE) * self.width;
-            pages.push((k[..len].reinterpret_cast(), v[..len].reinterpret_cast()));
-        }
-        Some(pages)
-    }
-
-    #[cfg(all(feature = "metal", target_os = "macos", target_arch = "aarch64"))]
-    pub(crate) fn push_bits(&mut self, kv: &[u16]) -> Result<(), EngineError> {
-        use half::slice::HalfBitsSliceExt;
-        let (keys, values) = kv.split_at(kv.len() / 2);
-        self.append(keys, values, crate::pages::page, |dst, values| dst.copy_from_slice(values.reinterpret_cast()))
     }
 
     fn append<S>(
@@ -156,44 +129,7 @@ impl CPUKVCache {
 
 impl CPUBackend {
     pub fn new(kernels: CPUKernels) -> CPUBackend {
-        CPUBackend {
-            kernels,
-            #[cfg(all(feature = "metal", target_os = "macos", target_arch = "aarch64"))]
-            metal: None,
-        }
-    }
-
-    /// Accelerate matrix products using Metal on Apple Silicon.
-    #[cfg(all(feature = "metal", target_os = "macos", target_arch = "aarch64"))]
-    pub fn with_metal(self, reserve: usize) -> Result<Self, EngineError> {
-        self.with_metal_tiles(reserve, false)
-    }
-
-    #[cfg(all(feature = "metal", target_os = "macos", target_arch = "aarch64"))]
-    pub(crate) fn with_metal_tiles(mut self, reserve: usize, half_tiles: bool) -> Result<Self, EngineError> {
-        self.metal = Some(std::sync::Mutex::new(crate::metal::MetalProjections::open(
-            reserve,
-            half_tiles && !self.kernels.is_exact(),
-        )?));
-        Ok(self)
-    }
-
-    #[cfg(all(feature = "metal", target_os = "macos", target_arch = "aarch64"))]
-    pub(crate) fn metal_tensor_room(&self) -> usize {
-        self.metal.as_ref().map_or(0, |q| q.lock().unwrap_or_else(|e| e.into_inner()).tensor_room())
-    }
-
-    /// Which products Metal computes (after [`CPUBackend::with_metal`]):
-    /// those of at least `tokens` tokens whose matrices' bytes times the
-    /// tokens are at least `work`; see
-    /// [`crate::backend::GPUOptions::metal_tokens`].
-    #[cfg(all(feature = "metal", target_os = "macos", target_arch = "aarch64"))]
-    pub fn with_metal_dispatch(mut self, tokens: usize, work: usize) -> Self {
-        self.metal = self.metal.map(|metal| {
-            let metal = metal.into_inner().unwrap_or_else(|poisoned| poisoned.into_inner());
-            std::sync::Mutex::new(metal.with_dispatch(tokens, work))
-        });
-        self
+        CPUBackend { kernels }
     }
 
     fn check(condition: bool, what: &str) -> Result<(), EngineError> {
@@ -254,10 +190,6 @@ impl Backend for CPUBackend {
     type Selection = PositionLists;
 
     fn name(&self) -> String {
-        #[cfg(all(feature = "metal", target_os = "macos", target_arch = "aarch64"))]
-        if self.metal.is_some() {
-            return format!("metal ({} CPU threads)", self.kernels.threads());
-        }
         format!("cpu ({} threads)", self.kernels.threads())
     }
 
@@ -304,16 +236,6 @@ impl Backend for CPUBackend {
                 && products.iter().all(|(w, out)| w.columns == columns && w.rows.checked_mul(n) == Some(out.len())),
             "matrix product sizes",
         )?;
-        // Which products the GPU computed. The lock is held for those
-        // only: the CPU's products run without it. (A panic while it was
-        // held leaves the queue in no known state: the CPU computes all.)
-        #[cfg(all(feature = "metal", target_os = "macos", target_arch = "aarch64"))]
-        let done: Vec<bool> = match self.metal.as_ref().map(|metal| metal.lock()) {
-            Some(Ok(mut metal)) => metal.matmuls(x, n, products),
-            _ => Vec::new(),
-        };
-        #[cfg(not(all(feature = "metal", target_os = "macos", target_arch = "aarch64")))]
-        let done: Vec<bool> = Vec::new();
         let input: MatmulInput<'_> = self.kernels.input(x, n, columns);
         let apply = |(w, out): &mut (&Matrix, &mut Vec<f32>)| {
             #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -326,7 +248,6 @@ impl Backend for CPUBackend {
         if self.kernels.threads() > 1
             && products.len() >= 2
             && columns >= 512
-            && !done.iter().any(|v| *v)
             && (n == 1 || (!self.kernels.is_exact() && products.iter().all(|(w, _)| blas::worker_panels(w, n))))
         {
             // The products share their input but own disjoint outputs.
@@ -334,11 +255,7 @@ impl Backend for CPUBackend {
             self.kernels.install(|| products.par_iter_mut().for_each(apply));
             return Ok(());
         }
-        for (i, product) in products.iter_mut().enumerate() {
-            if done.get(i) != Some(&true) {
-                apply(product);
-            }
-        }
+        products.iter_mut().for_each(apply);
         Ok(())
     }
 
@@ -535,38 +452,6 @@ impl Backend for CPUBackend {
             None => Ops::swiglu(gate, up),
         }
         Ok(())
-    }
-
-    #[cfg(all(feature = "metal", target_os = "macos", target_arch = "aarch64"))]
-    fn dense_swiglu(
-        &self,
-        x: &Vec<f32>,
-        n: usize,
-        [gate, up, down]: [&Matrix; 3],
-        width: usize,
-        limit: Option<f32>,
-        out: &mut Vec<f32>,
-    ) -> Result<(), EngineError> {
-        Self::check(
-            gate.rows == width
-                && up.rows == width
-                && up.columns == gate.columns
-                && down.columns == width
-                && gate.columns.checked_mul(n) == Some(x.len())
-                && down.rows.checked_mul(n) == Some(out.len()),
-            "SwiGLU projection sizes",
-        )?;
-        if let Some(Ok(mut metal)) = self.metal.as_ref().map(|metal| metal.lock())
-            && metal.swiglu(x, n, [gate, up, down], limit, out)
-        {
-            return Ok(());
-        }
-        let length: usize = n.checked_mul(width).ok_or_else(|| EngineError::Invalid("SwiGLU output size".into()))?;
-        let mut g: Vec<f32> = self.output(length)?;
-        let mut u: Vec<f32> = self.output(length)?;
-        self.matmuls(x, n, &mut [(gate, &mut g), (up, &mut u)])?;
-        self.swiglu(&mut g, &u, limit)?;
-        self.matmuls(&g, n, &mut [(down, out)])
     }
 
     fn stream_mix(
@@ -925,104 +810,6 @@ impl Backend for CPUBackend {
         })
     }
 
-    #[cfg(all(feature = "metal", target_os = "macos", target_arch = "aarch64"))]
-    fn try_attention_project(
-        &self,
-        x: &Vec<f32>,
-        layer: crate::backend::AttentionBlock<'_, Self>,
-        cache: &mut CPUKVCache,
-        out: &mut Vec<f32>,
-    ) -> Result<bool, EngineError> {
-        let s = layer.shape;
-        if self.kernels.is_exact()
-            || s.head_dim != 256
-            || s.n < 16
-            || (layer.rope.dimensions, layer.rope.offset, layer.rope.interleaved) != (64, 0, false)
-        {
-            return Ok(false);
-        }
-        let Some(Ok(mut metal)) = self.metal.as_ref().map(|m| m.lock()) else {
-            return Ok(false);
-        };
-        let [q, k, v, o] = layer.matrices;
-        let [gate, up, down] = layer.block.ffn;
-        let width = layer.block.input_norm.len();
-        Self::check(
-            cache.width > 0
-                && s.start == cache.len()
-                && s.start.checked_add(s.n).is_some()
-                && s.kv_heads.checked_mul(s.head_dim) == Some(cache.width)
-                && s.heads > 0
-                && s.heads.is_multiple_of(s.kv_heads)
-                && s.heads.checked_mul(s.head_dim) == Some(o.columns)
-                && o.columns.checked_mul(2) == Some(q.rows)
-                && k.rows == cache.width
-                && v.rows == cache.width
-                && [q, k, v, gate, up].iter().all(|m| m.columns == width)
-                && o.rows == width
-                && gate.rows == up.rows
-                && down.columns == gate.rows
-                && down.rows == width
-                && width.checked_mul(s.n) == Some(x.len())
-                && out.len() == x.len(),
-            "attention block shape",
-        )?;
-        metal.attention_project(x, layer, cache, out)
-    }
-
-    #[cfg(all(feature = "metal", target_os = "macos", target_arch = "aarch64"))]
-    fn delta_span(&self, n: usize) -> usize {
-        if self.metal.is_some() && !self.kernels.is_exact() && n >= 16 { 3 } else { 1 }
-    }
-
-    #[cfg(all(feature = "metal", target_os = "macos", target_arch = "aarch64"))]
-    fn try_delta_group(
-        &self,
-        x: &Vec<f32>,
-        n: usize,
-        steps: &mut [crate::backend::DeltaPass<'_, Self>],
-        out: &mut Vec<f32>,
-    ) -> Result<bool, EngineError> {
-        if n == 0 || self.kernels.is_exact() || !(1..=3).contains(&steps.len()) {
-            return Ok(false);
-        }
-        let Some(Ok(mut metal)) = self.metal.as_ref().map(|m| m.lock()) else {
-            return Ok(false);
-        };
-        for step in steps.iter() {
-            let weights = step.weights;
-            let block = step.block.as_ref();
-            let s = weights.shape;
-            if (s.key_dim, s.value_dim, s.conv_kernel) != (128, 128, 4) {
-                return Ok(false);
-            }
-            s.check()?;
-            let input = [&weights.qkv, &weights.gate, &weights.alpha, &weights.beta];
-            Self::check(
-                weights.hidden.checked_mul(n) == Some(x.len())
-                    && x.len() == out.len()
-                    && input.iter().all(|m| m.columns == weights.hidden)
-                    && weights.output.columns == s.value_heads * s.value_dim
-                    && weights.output.rows == weights.hidden,
-                "Gated DeltaNet projection sizes",
-            )?;
-            if let Some(block) = block {
-                let [gate, up, down] = block.ffn;
-                Self::check(
-                    block.input_norm.len() == weights.hidden
-                        && block.post_norm.len() == weights.hidden
-                        && gate.columns == weights.hidden
-                        && up.columns == weights.hidden
-                        && gate.rows == up.rows
-                        && down.columns == gate.rows
-                        && down.rows == weights.hidden,
-                    "Gated DeltaNet block sizes",
-                )?;
-            }
-        }
-        Ok(metal.delta_project(x, n, steps, out))
-    }
-
     fn delta_net(
         &self,
         input: DeltaNetInput<'_, CPUBackend>,
@@ -1159,30 +946,6 @@ mod cache_tests {
         assert_eq!(cache.key(page + 1)[0].to_f32(), 4.0);
         assert_eq!(cache.value(page * 2)[0].to_f32(), 5.0);
         assert_eq!(fork.key(page + 5)[0].to_f32(), 7.0);
-    }
-
-    #[cfg(all(feature = "metal", target_os = "macos", target_arch = "aarch64"))]
-    #[test]
-    fn metal_sees_only_the_committed_prefix_and_returns_half_bits_without_rounding() {
-        let b = CPUBackend::new(CPUKernels::new(1));
-        let mut cache = b.kv_cache(2).unwrap();
-        let page = CPUKVCache::PAGE;
-        cache.push(&vec![2.0; page * 4], &vec![3.0; page * 4]).unwrap();
-        let mut fork = b.fork_kv_cache(&cache).unwrap();
-        b.truncate_kv_cache(&mut fork, 2 * page - 1).unwrap();
-        let pages = fork.half_pages().unwrap();
-        assert_eq!(pages.len(), 2);
-        assert_eq!(pages[0].0.len(), 2 * page);
-        assert_eq!(pages[1].0.len(), 2 * page - 2);
-        assert_eq!(pages[1].1.len(), 2 * page - 2);
-        let bits = [0x8000, 1, 0x8001, 0x3c00, 0x4001, 0x7bff, 0x1234, 0x4321];
-        fork.push_bits(&bits).unwrap();
-        let pages = fork.half_pages().unwrap();
-        assert_eq!(&pages[1].0[2 * page - 2..], &bits[..2]);
-        assert_eq!(pages[2].0, &bits[2..4]);
-        assert_eq!(&pages[1].1[2 * page - 2..], &bits[4..6]);
-        assert_eq!(pages[2].1, &bits[6..]);
-        assert_eq!(cache.value(2 * page - 1)[0].to_f32(), 3.0);
     }
 
     #[test]

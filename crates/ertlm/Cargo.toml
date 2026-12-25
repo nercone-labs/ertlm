@@ -25,11 +25,14 @@ ertlm-gguf.workspace = true
 ertlm-quant.workspace = true
 
 [features]
-# The discrete GPU backend requires either HIP or CUDA. Metal uses shared memory.
+default = ["vulkan", "cuda", "hip", "metal"]
+# The GPU backend, through any of the interfaces below. Each looks for its
+# driver when the program runs. None needs an SDK to build.
 gpu = ["dep:ertlm-gpu"]
-hip = ["gpu", "ertlm-gpu/hip"]
+vulkan = ["gpu", "ertlm-gpu/vulkan"]
 cuda = ["gpu", "ertlm-gpu/cuda"]
-metal = ["dep:ertlm-gpu", "ertlm-gpu/metal"]
+hip = ["gpu", "ertlm-gpu/hip"]
+metal = ["gpu", "ertlm-gpu/metal"]
 
 [[bench]]
 name = "kernels"

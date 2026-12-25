@@ -601,6 +601,12 @@ async fn a_401_says_how_to_authenticate_and_a_405_which_methods_the_path_takes()
         let allow: &str = fields.get("allow").unwrap_or_else(|| panic!("{path}: a 405 carries Allow"));
         assert!(allow.split(',').any(|listed| listed.trim() == takes), "{path}: {allow}");
     }
+    // RFC 9110 section 9.1: a method the server does not recognize SHOULD be
+    // answered 501, wherever it is sent. Methods are case-sensitive.
+    for (method, path) in [("PROPFIND", "/v1/models"), ("get", "/api/v1/health"), ("QUERY", "/v1/chat/completions")] {
+        let (status, _, _) = Fixture::ask(&server, method.parse().unwrap(), path, &key, None).await;
+        assert_eq!(status, 501, "{method} {path}");
+    }
 }
 
 #[tokio::test]

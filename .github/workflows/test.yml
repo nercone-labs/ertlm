@@ -2,8 +2,8 @@ name: Test
 
 # The Build, then formatting, clippy, tests and the MSRV check through nercone-dev/workflows
 # (docs/test.md there), plus cargo-deny and CodeQL. The tests need no model
-# files and no GPU: they build small models of their own, and the GPU tests
-# skip themselves on a machine without one.
+# files and no GPU: they build small models of their own, and the GPU kernels
+# are tested on the processor (Mibri's CPU backend).
 
 on:
   push:
@@ -40,9 +40,6 @@ jobs:
       platforms: linux-x86_64 linux-aarch64 macos-aarch64
       build-rust: true
       rust-profiles: ${{ inputs.profile || 'dev' }}
-      # As in the test job. The GPU features are built by the gpu and metal
-      # jobs, on top of this (.docs/ci.md).
-      rust-features: ""
 
   test:
     name: Test
@@ -61,16 +58,15 @@ jobs:
       test-rust-deny: true
       test-codeql: true
       codeql-languages: rust
-      # Not --all-features: hip and cuda exclude each other, and without
-      # a GPU feature ertlm-gpu builds no kernels.
-      rust-features: ""
-      rust-msrv-args: --workspace --all-targets --locked
+      # The default --all-features: every GPU interface, and the feature cpu of
+      # ertlm-gpu, with which the kernels' tests run on the processor.
+      rust-target-checks: |
+        linux-x86_64 aarch64-linux-android --workspace
+        linux-x86_64 x86_64-unknown-freebsd --workspace
 
-  # The GPU backends, built (and their tests run, which skip without a GPU)
-  # with Ubuntu's HIP and CUDA compilers. Runners have no GPU, so the kernels
-  # are compiled for one fixed architecture each.
-  gpu:
-    name: GPU builds
+  # Without the GPU backend, and with one interface alone.
+  features:
+    name: Feature sets
     needs: build
     if: ${{ !cancelled() && !contains(needs.*.result, 'failure') }}
     uses: nercone-dev/workflows/.github/workflows/test.yml@main
@@ -80,22 +76,5 @@ jobs:
       test-rust: false
       test-rust-features: true
       rust-feature-sets: |
-        --features ertlm-cli/hip
-        --features ertlm-cli/cuda
-      apt-packages: hipcc libamdhip64-dev nvidia-cuda-toolkit
-      environment-variables: |
-        ERTLM_HIP_ARCH=gfx1100
-        ERTLM_CUDA_ARCH=sm_80
-
-
-  metal:
-    name: Metal build
-    needs: build
-    if: ${{ !cancelled() && !contains(needs.*.result, 'failure') }}
-    uses: nercone-dev/workflows/.github/workflows/test.yml@main
-    with:
-      platforms: macos-aarch64
-      rust-profile: ${{ inputs.profile || 'dev' }}
-      test-rust: false
-      test-rust-features: true
-      rust-feature-sets: --features ertlm-cli/metal
+        --no-default-features
+        --no-default-features --features ertlm-cli/vulkan

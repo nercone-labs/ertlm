@@ -10,9 +10,11 @@ running big open-weight models on consumer hardware.
   ErtLM's own REST API, an OpenAI-compatible API (chat completions,
   completions, models) and an Anthropic-compatible API (messages, token
   counting), with streaming, tool calls and reasoning.
-- Runs on the CPU and on GPUs: AMD through HIP and NVIDIA through CUDA, from
-  one kernel source, and Apple Silicon through Metal. An architecture is
-  written against a shared backend interface. The device is chosen at load time.
+- Runs on the CPU and on GPUs, through Vulkan, CUDA, HIP (ROCm) or Metal. The
+  GPU kernels are one source, written in Rust with
+  [Mibri](https://github.com/nercone-dev/mibri); one binary serves every GPU
+  and needs no SDK to build. An architecture is written against a shared
+  backend interface. The device is chosen at load time.
 - Reads every ggml quantization type, decoding them bit for bit like ggml.
   Short CPU products can use integer SIMD with 8-bit or 16-bit activations.
   Larger batches can share f32 panels across projections on x86-64 and use
@@ -43,36 +45,33 @@ running big open-weight models on consumer hardware.
 
 ## Performance
 
-The earlier long-context measurements below used a Ryzen 9 5900XT
-(64 GB DDR4-3200) with an RX 9060 XT (16 GB).
-Qwen4 35B A3B UD-Q8_K_XL (58 GiB, most experts in RAM), on the GPU, defaults
-unless noted, tokens per second:
+Measured on a Ryzen 9 5900XT (64 GB DDR4-3200) with an RX 9060 XT (16 GB)
+through Vulkan. Qwen4 35B A3B UD-Q8_K_XL (58 GiB, most experts in RAM),
+defaults, tokens per second:
 
 | Prompt length | Prompt | Generation (200 tokens) |
 |---|---|---|
-| 2K | 1483 | 57 |
-| 8K | 2225 | 59 |
-| 32K | 2518 | 55 |
-| 64K | 2460 | 41 |
-| 128K | 2045 | 45 |
-| 256K | 2084 | 36 |
-| 1M (`--kv-cache q8`) | 1021 | 15.5 (64 tokens) |
+| 2K | 1282 | 93 |
+| 8K | 1280 | 84 |
+| 32K | 1351 | 84 |
+| 64K | 1489 | 69 |
+| 128K | 1240 | 45 |
+| 256K | 1229 | 33 |
 
-The synthetic prompt yielded repetitive text with a high acceptance rate
-for draft tokens. Ordinary prose in that run reached about 40 tokens per
-second, or 44 over 1600 tokens. Throughput also depends on which experts
+The synthetic prompt yields repetitive text with a high acceptance rate for
+draft tokens, so ordinary prose is slower. Throughput also depends on which experts
 are already in VRAM and whether the first steps pay for compilation and
 allocation. Use `bench --tokens-file` for a fixed workload of your own.
 
-See [.docs/architecture.md](.docs/architecture.md) for the method and more.
+See [.docs/testing.md](.docs/testing.md#benchmarks) for the method and more.
 
 ## Requirements
 
-- Linux / macOS (x86_64, AArch64)
-- Rust 1.95+
-- AMD GPUs use ROCm (`hipcc`). NVIDIA GPUs use the CUDA toolkit (`nvcc`).
-- Apple Silicon uses macOS and Xcode or the Command Line Tools for building
-  the Metal bridge. The kernels are compiled by the Metal driver at run time.
+- Linux, macOS, FreeBSD or Android (x86_64, AArch64)
+- Rust 1.98+
+- For a GPU, only its driver: Vulkan 1.3, CUDA, ROCm 6 or later (HIP), or
+  macOS (Metal). FreeBSD and Android use Vulkan. For these two, only the build
+  is checked so far.
 
 ## Installation
 
@@ -80,21 +79,14 @@ See [.docs/architecture.md](.docs/architecture.md) for the method and more.
 cargo install ertlm-cli
 ```
 
-With a GPU backend:
+GPU support is included and looks for drivers when the program runs. For a
+build without it:
 
 ```bash
-cargo install ertlm-cli --features hip
+cargo install ertlm-cli --no-default-features
 ```
 
-```bash
-cargo install ertlm-cli --features cuda
-```
-
-```bash
-cargo install ertlm-cli --features metal
-```
-
-Select Metal with `--device metal`. See [Metal options](docs/cli.md#metal-on-apple-silicon)
+Select a GPU with `--device gpu`. See [Choosing a device](docs/cli.md#choosing-a-device)
 and [NemoChonk GGUF support](docs/cli.md#mistral-5-nano-and-flash-preview).
 
 ## Usage

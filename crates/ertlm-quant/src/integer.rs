@@ -837,8 +837,8 @@ impl IntegerDot {
         })
     }
 
-    // SDOT is available in Rust's intrinsics from 1.98. Use the architectural
-    // instruction on 1.95 as well, without raising the minimum Rust version.
+    // The architectural SDOT instruction, written when Rust versions without
+    // its intrinsic (stable from 1.98) were supported.
     #[cfg(target_arch = "aarch64")]
     #[target_feature(enable = "neon,dotprod")]
     #[inline]

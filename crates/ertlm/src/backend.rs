@@ -1,3 +1,4 @@
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use crate::cpu::CPUBackend;
@@ -7,7 +8,7 @@ use crate::latent::{LatentCache, LatentParams};
 use crate::moe::{ExpertMatrices, Routing};
 use crate::weights::Matrix;
 
-/// Where a model's arithmetic runs: the CPU, or a GPU through HIP or CUDA.
+/// Where a model's arithmetic runs: the CPU, or a GPU.
 ///
 /// An architecture is written once against this trait. Every operation works
 /// on `n` tokens at once (row-major, one row per token) and on the backend's
@@ -30,7 +31,7 @@ pub trait Backend: Send + Sync + 'static {
     /// [`Backend::select_blocks`]).
     type Selection: Send;
 
-    /// A short name for messages ("cpu", "hip:0", …).
+    /// A short name for messages ("cpu", "vulkan:0", …).
     fn name(&self) -> String;
 
     /// The CPU's workers, for the work every backend does on the host.
@@ -122,19 +123,6 @@ pub trait Backend: Send + Sync + 'static {
 
     /// `x[t] *= s[t]`: each of the `s.len()` rows of `x` scaled by its own value.
     fn scale_rows(&self, x: &mut Self::Tensor, s: &Self::Tensor) -> Result<(), EngineError>;
-
-    /// Try the two projections before a hyper-connection mix, scaling both
-    /// by the reciprocal of the stream count and applying SiLU to the first.
-    /// Return false without touching either output when unavailable.
-    fn try_hyper_down(
-        &self,
-        _normed: &Self::Tensor,
-        _n: usize,
-        _streams: usize,
-        _products: [(&Self::Weight, &mut Self::Tensor); 2],
-    ) -> Result<bool, EngineError> {
-        Ok(false)
-    }
 
     /// The input of a block in a hyper-connected residual of `streams`
     /// streams: `out[t] = mean_s(normed[t, s] * sigmoid(gate[t, s]))` for the
@@ -476,62 +464,6 @@ pub trait Backend: Send + Sync + 'static {
 
     fn recurrent_state(&self, shape: &DeltaNetShape) -> Result<Self::RecurrentState, EngineError>;
 
-    /// Try the complete gated attention block on a committed prompt.
-    /// On false the cache and output are unchanged.
-    fn try_attention_project(
-        &self,
-        _x: &Self::Tensor,
-        _layer: AttentionBlock<'_, Self>,
-        _cache: &mut Self::KVCache,
-        _out: &mut Self::Tensor,
-    ) -> Result<bool, EngineError>
-    where
-        Self: Sized,
-    {
-        Ok(false)
-    }
-
-    /// Optionally fuse the input projections, recurrent step, and output
-    /// projection of a committed prompt. With a block, take the unnormalized
-    /// input, apply both norms, dense SwiGLU and both residual additions
-    /// using the same epsilon as the mixer. Return false with the history,
-    /// state and output unchanged to use the individual operations.
-    fn try_delta_project(
-        &self,
-        x: &Self::Tensor,
-        n: usize,
-        weights: &DeltaNetWeights<Self>,
-        block: Option<DenseBlock<'_, Self>>,
-        state: &mut Self::RecurrentState,
-        out: &mut Self::Tensor,
-    ) -> Result<bool, EngineError>
-    where
-        Self: Sized,
-    {
-        self.try_delta_group(x, n, &mut [DeltaPass { weights, block, state }], out)
-    }
-
-    /// Maximum number of consecutive recurrent layers worth submitting
-    /// together in one pass over a committed prompt.
-    fn delta_span(&self, _n: usize) -> usize {
-        1
-    }
-
-    /// Run matching layers as one transaction. A refusal leaves every
-    /// state untouched so that the caller can submit one layer at a time.
-    fn try_delta_group(
-        &self,
-        _x: &Self::Tensor,
-        _n: usize,
-        _steps: &mut [DeltaPass<'_, Self>],
-        _out: &mut Self::Tensor,
-    ) -> Result<bool, EngineError>
-    where
-        Self: Sized,
-    {
-        Ok(false)
-    }
-
     /// For a two-token verification pass, optionally run both tokens and
     /// return the recurrent state after just the first. Returning None
     /// leaves all buffers untouched so the caller can use normal replay.
@@ -607,7 +539,7 @@ pub enum Device {
 }
 
 /// How a GPU places and stores weights.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct GPUOptions {
     /// Bytes of GPU memory kept free for caches and work buffers when
     /// placing weights.
@@ -626,7 +558,7 @@ pub struct GPUOptions {
     /// 15 GB/s of copying them through staging memory, and no CPU time.
     /// Pinned memory cannot be swapped or reclaimed while the model is
     /// loaded. `None` pins when what stays unpinned is at least 16 GiB and a
-    /// quarter of the RAM (Linux only).
+    /// quarter of the RAM (never on Apple's systems).
     pub pin_experts: Option<bool>,
     /// Tokens from which a product of a matrix left in RAM (no room on the
     /// GPU) is computed on the GPU, the matrix copied there for it; fewer
@@ -656,18 +588,11 @@ pub struct GPUOptions {
     /// the memory of the temporaries beyond that (within the same half of
     /// their room as the key/value cache).
     pub prefill_tokens: usize,
-    /// Metal: tokens from which a batch of matrix products may run on the
-    /// GPU; batches of fewer run on the CPU. A batch is one submission that
-    /// the CPU waits for, which takes about as long as the CPU's own
-    /// product of a megabyte of weights by a few tokens, and the GPU's
-    /// kernels for fewer than 16 tokens are slower than the CPU's.
-    pub metal_tokens: usize,
-    /// Enable f16 input tiles for Q8_0, Q4_K, Q5_K and Q6_K on Metal 4. Off by default.
-    pub metal_f16: bool,
-    /// Metal: the least work for which a batch runs on the GPU, as the
-    /// bytes of its matrices times its tokens; batches of less run on the
-    /// CPU.
-    pub metal_work: usize,
+    /// The most bytes of the GPU's memory to take. `None` takes what is free.
+    pub memory: Option<usize>,
+    /// A directory for the kernels compiled for HIP, so that later runs need
+    /// not compile them again. `None` writes nothing.
+    pub cache: Option<PathBuf>,
 }
 
 /// How key/value caches store keys and values.
@@ -704,33 +629,70 @@ impl Default for GPUOptions {
             kv_floor: Device::DEFAULT_KV_FLOOR,
             kv_positions: Device::DEFAULT_KV_POSITIONS,
             prefill_tokens: Device::RESERVE_TOKENS,
-            metal_tokens: Device::DEFAULT_METAL_TOKENS,
-            metal_f16: false,
-            metal_work: Device::DEFAULT_METAL_WORK,
+            memory: None,
+            cache: None,
         }
     }
 }
 
-/// Which device to run on, as a user names it: `cpu`, `gpu` (the first GPU)
-/// or `gpu:N`, or the default Apple Silicon device (`metal`).
+/// What a GPU is reached through.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GPUInterface {
+    Vulkan,
+    CUDA,
+    HIP,
+    Metal,
+}
+
+impl GPUInterface {
+    pub const ALL: [GPUInterface; 4] =
+        [GPUInterface::Vulkan, GPUInterface::CUDA, GPUInterface::HIP, GPUInterface::Metal];
+
+    /// Its name in lower case, as users write it.
+    pub const fn name(self) -> &'static str {
+        match self {
+            GPUInterface::Vulkan => "vulkan",
+            GPUInterface::CUDA => "cuda",
+            GPUInterface::HIP => "hip",
+            GPUInterface::Metal => "metal",
+        }
+    }
+}
+
+/// Which device to run on, as a user names it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DeviceChoice {
+    /// `cpu`
     CPU,
+    /// `gpu`, the best GPU, or `gpu:N`, number N of all: the same card
+    /// counts once for each interface that reaches it.
     GPU(usize),
-    Metal,
+    /// `vulkan`, `cuda`, `hip` or `metal`, the best GPU through that
+    /// interface, or `vulkan:N` and so on.
+    Interface(GPUInterface, usize),
 }
 
 impl DeviceChoice {
     pub fn parse(text: &str) -> Result<DeviceChoice, String> {
-        match text {
-            "cpu" => Ok(DeviceChoice::CPU),
-            "metal" => Ok(DeviceChoice::Metal),
-            "gpu" => Ok(DeviceChoice::GPU(0)),
-            _ => match text.strip_prefix("gpu:").map(str::parse::<usize>) {
-                Some(Ok(n)) => Ok(DeviceChoice::GPU(n)),
-                _ => Err(format!("unknown device {text:?} (cpu, gpu, gpu:N or metal)")),
-            },
+        let unknown = || format!("unknown device {text:?} (cpu, gpu, vulkan, cuda, hip or metal; :N for number N)");
+        let (name, number) = match text.split_once(':') {
+            Some((name, number)) => (name, Some(number.parse::<usize>().map_err(|_| unknown())?)),
+            None => (text, None),
+        };
+        match (name, number) {
+            ("cpu", None) => Ok(DeviceChoice::CPU),
+            ("gpu", number) => Ok(DeviceChoice::GPU(number.unwrap_or(0))),
+            (name, number) => GPUInterface::ALL
+                .into_iter()
+                .find(|interface| interface.name() == name)
+                .map(|interface| DeviceChoice::Interface(interface, number.unwrap_or(0)))
+                .ok_or_else(unknown),
         }
+    }
+
+    /// Whether it is a GPU.
+    pub fn is_gpu(self) -> bool {
+        self != DeviceChoice::CPU
     }
 }
 
@@ -738,8 +700,8 @@ impl std::fmt::Display for DeviceChoice {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             DeviceChoice::CPU => write!(f, "cpu"),
-            DeviceChoice::Metal => write!(f, "metal"),
             DeviceChoice::GPU(n) => write!(f, "gpu:{n}"),
+            DeviceChoice::Interface(interface, n) => write!(f, "{}:{n}", interface.name()),
         }
     }
 }
@@ -779,22 +741,6 @@ impl Device {
     /// (the engine plans its context length instead).
     pub const DEFAULT_KV_POSITIONS: usize = 32768;
 
-    /// Tokens from which Metal computes a batch of products by default
-    /// (see [`GPUOptions::metal_tokens`]): from 16 its kernels work on
-    /// tiles of 32 tokens. Measured on an Apple M5 with Q8_0 matrices of
-    /// Qwen3.5 0.8B: one token took the GPU 0.24-0.33 ms against the CPU's
-    /// 0.02-0.04 ms (0.56-6.7 MB matrices), and 2 to 12 tokens 0.2-0.9 ms
-    /// against 0.04-0.46 ms.
-    pub const DEFAULT_METAL_TOKENS: usize = 16;
-
-    /// The work from which Metal computes a batch by default (see
-    /// [`GPUOptions::metal_work`]). Measured as above, from 16 tokens the
-    /// GPU was the faster one from about 70 MB of matrix times tokens
-    /// (2.2 MB by 32 tokens: 0.29 ms against 0.30 ms; 3.9 MB by 16: 0.35
-    /// against 0.31; 6.7 MB by 16: 0.43 against 0.51; 0.56 MB by 256:
-    /// 0.35 against 0.62).
-    pub const DEFAULT_METAL_WORK: usize = 64 << 20;
-
     /// Open the chosen device; the CPU uses `kernels` (a GPU too, for the
     /// weights it does not hold), and a GPU places weights as `gpu` says.
     pub fn open_with(
@@ -810,45 +756,54 @@ impl Device {
                 Ok(Device::CPU(Arc::new(CPUBackend::new(kernels))))
             }
             #[cfg(feature = "gpu")]
-            DeviceChoice::GPU(n) => Ok(Device::GPU(Arc::new(
-                crate::gpu::GPUBackend::open(n, kernels, gpu.reserve)?
-                    .with_compact_weights(gpu.compact_weights)
-                    .with_keep_bytes(gpu.keep_bytes)
-                    .with_pinned_experts(gpu.pin_experts)
-                    .with_copy_tokens(gpu.copy_tokens)
-                    .with_profile(gpu.profile)
-                    .with_kv_cache(
-                        match gpu.kv_type {
-                            KVCacheType::F16 => ertlm_gpu::KVType::F16,
-                            KVCacheType::Q8 => ertlm_gpu::KVType::Q8,
-                        },
-                        gpu.kv_floor,
-                    )
-                    .with_kv_positions(gpu.kv_positions)
-                    .with_prefill_tokens(gpu.prefill_tokens),
+            choice => Ok(Device::GPU(Arc::new(
+                crate::gpu::GPUBackend::open(
+                    &Device::gpu(choice)?,
+                    kernels,
+                    gpu.reserve,
+                    ertlm_gpu::GPUSettings { memory: gpu.memory, cache: gpu.cache },
+                )?
+                .with_compact_weights(gpu.compact_weights)
+                .with_keep_bytes(gpu.keep_bytes)
+                .with_pinned_experts(gpu.pin_experts)
+                .with_copy_tokens(gpu.copy_tokens)
+                .with_profile(gpu.profile)
+                .with_kv_cache(
+                    match gpu.kv_type {
+                        KVCacheType::F16 => ertlm_gpu::KVType::F16,
+                        KVCacheType::Q8 => ertlm_gpu::KVType::Q8,
+                    },
+                    gpu.kv_floor,
+                )
+                .with_kv_positions(gpu.kv_positions)
+                .with_prefill_tokens(gpu.prefill_tokens),
             ))),
-            #[cfg(all(not(feature = "gpu"), feature = "metal", target_os = "macos", target_arch = "aarch64"))]
-            DeviceChoice::GPU(0) => Device::open_with(DeviceChoice::Metal, kernels, gpu),
-            #[cfg(all(feature = "metal", target_os = "macos", target_arch = "aarch64"))]
-            DeviceChoice::Metal => {
-                if gpu.kv_type != KVCacheType::F16 {
-                    return Err(EngineError::Unsupported("Metal keeps key/value caches as f16 only".into()));
-                }
-                Ok(Device::CPU(Arc::new(
-                    CPUBackend::new(kernels)
-                        .with_metal_tiles(gpu.reserve, gpu.metal_f16)?
-                        .with_metal_dispatch(gpu.metal_tokens, gpu.metal_work),
-                )))
-            }
-            #[cfg(not(all(feature = "metal", target_os = "macos", target_arch = "aarch64")))]
-            DeviceChoice::Metal => Err(EngineError::Unsupported(
-                "Metal needs Apple Silicon macOS and a build with --features metal".into(),
-            )),
             #[cfg(not(feature = "gpu"))]
-            DeviceChoice::GPU(_) => Err(EngineError::Unsupported(
-                "GPU unavailable (build with --features hip, cuda or metal and choose a valid device)".into(),
-            )),
+            _ => Err(EngineError::Unsupported("this build has no GPU support (the feature `gpu`)".into())),
         }
+    }
+
+    /// The GPU of a choice.
+    #[cfg(feature = "gpu")]
+    fn gpu(choice: DeviceChoice) -> Result<ertlm_gpu::DeviceInfo, EngineError> {
+        use ertlm_gpu::BackendKind;
+        let devices = crate::gpu::GPUBackend::devices();
+        let (index, wanted) = match choice {
+            DeviceChoice::Interface(GPUInterface::Vulkan, n) => (n, Some(BackendKind::Vulkan)),
+            DeviceChoice::Interface(GPUInterface::CUDA, n) => (n, Some(BackendKind::CUDA)),
+            DeviceChoice::Interface(GPUInterface::HIP, n) => (n, Some(BackendKind::HIP)),
+            DeviceChoice::Interface(GPUInterface::Metal, n) => (n, Some(BackendKind::Metal)),
+            DeviceChoice::GPU(n) => (n, None),
+            DeviceChoice::CPU => return Err(EngineError::Unsupported("the CPU is not a GPU".into())),
+        };
+        let fits = |d: &&ertlm_gpu::DeviceInfo| wanted.is_none_or(|backend| d.backend == backend);
+        if let Some(info) = devices.iter().filter(fits).nth(index) {
+            return Ok(info.clone());
+        }
+        let found: Vec<String> =
+            devices.iter().map(|d| format!("{} ({})", d.name, d.backend.to_string().to_lowercase())).collect();
+        let found = if found.is_empty() { "none".to_string() } else { found.join(", ") };
+        Err(EngineError::Unsupported(format!("there is no device {choice}; GPUs with a driver here: {found}")))
     }
 
     /// The backend's name for messages.
@@ -1089,33 +1044,6 @@ pub struct DeltaNetWeights<B: Backend> {
     pub conv: B::Tensor,
     pub norm: B::Tensor,
     pub output: B::Weight,
-}
-
-/// The two norms and feed-forward weights around a mixer.
-pub struct DenseBlock<'a, B: Backend> {
-    pub input_norm: &'a B::Tensor,
-    pub post_norm: &'a B::Tensor,
-    /// Gate, up and down. No clipping.
-    pub ffn: [&'a B::Weight; 3],
-}
-
-/// A projected recurrent layer and the state whose update it owns.
-pub struct DeltaPass<'a, B: Backend> {
-    pub weights: &'a DeltaNetWeights<B>,
-    pub block: Option<DenseBlock<'a, B>>,
-    pub state: &'a mut B::RecurrentState,
-}
-
-/// The projections and normalization of a dense gated attention layer.
-pub struct AttentionBlock<'a, B: Backend> {
-    pub shape: AttentionShape,
-    pub eps: f32,
-    pub rope: &'a Rope,
-    pub query_norm: &'a B::Tensor,
-    pub key_norm: &'a B::Tensor,
-    /// Query and gate, key, value, then the output projection.
-    pub matrices: [&'a B::Weight; 4],
-    pub block: DenseBlock<'a, B>,
 }
 
 /// The inputs of [`Backend::delta_net`] for `n` tokens.

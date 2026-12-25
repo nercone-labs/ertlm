@@ -16,8 +16,7 @@ use std::sync::Arc;
 
 use super::delta::DeltaUndo;
 use crate::backend::{
-    AttentionBlock, AttentionInput, AttentionShape, Backend, DeltaNetShape, DeltaNetWeights, DenseBlock,
-    GateActivation, HeadLayout,
+    AttentionInput, AttentionShape, Backend, DeltaNetShape, DeltaNetWeights, GateActivation, HeadLayout,
 };
 use crate::errors::EngineError;
 use crate::kernels::{Rope, Yarn};
@@ -75,22 +74,6 @@ struct Layer<B: Backend> {
     ffn_gate: B::Weight,
     ffn_up: B::Weight,
     ffn_down: B::Weight,
-}
-
-impl<B: Backend> Layer<B> {
-    fn block(&self) -> DenseBlock<'_, B> {
-        DenseBlock {
-            input_norm: &self.input_norm,
-            post_norm: &self.post_norm,
-            ffn: [&self.ffn_gate, &self.ffn_up, &self.ffn_down],
-        }
-    }
-    fn recurrent<'a>(&'a self, state: &'a mut LayerState<B>) -> Option<crate::backend::DeltaPass<'a, B>> {
-        let (Mixer::DeltaNet(weights), LayerState::DeltaNet(state)) = (&self.mixer, state) else {
-            return None;
-        };
-        Some(crate::backend::DeltaPass { weights, state, block: Some(self.block()) })
-    }
 }
 
 /// A loaded `qwen35` model on a backend.
@@ -568,58 +551,7 @@ impl<B: Backend> Qwen35Sequence<B> {
         // finish consuming those rows before the next projection writes.
         let mut normed = b.output(n * h)?;
         let mut projected = b.output(n * h)?;
-        let span = if record { 1 } else { b.delta_span(n) };
-        let mut next = 0;
-        for (i, layer) in m.layers.iter().enumerate() {
-            if i < next {
-                continue;
-            }
-            if span > 1 && matches!(layer.mixer, Mixer::DeltaNet(_)) {
-                let mut group: Vec<_> = m.layers[i..]
-                    .iter()
-                    .zip(&mut self.states[i..])
-                    .take(span)
-                    .map_while(|(l, s)| l.recurrent(s))
-                    .collect();
-                if group.len() > 1 && b.try_delta_group(&x, n, &mut group, &mut projected)? {
-                    next = i + group.len();
-                    std::mem::swap(&mut x, &mut projected);
-                    continue;
-                }
-            }
-            let state = &mut self.states[i];
-            if undo.is_none() {
-                let block = layer.block();
-                let done = match (&layer.mixer, &mut *state) {
-                    (Mixer::DeltaNet(w), LayerState::DeltaNet(recurrent)) => {
-                        b.try_delta_project(&x, n, w, Some(block), recurrent, &mut projected)?
-                    }
-                    (Mixer::Attention(w), LayerState::Attention(cache)) => {
-                        let shape = AttentionShape {
-                            n,
-                            start: self.length,
-                            heads: c.heads,
-                            kv_heads: c.kv_heads,
-                            head_dim: c.head_dim,
-                        };
-                        let attention = AttentionBlock {
-                            shape,
-                            eps: c.eps,
-                            rope: &m.rope,
-                            query_norm: &w.query_norm,
-                            key_norm: &w.key_norm,
-                            matrices: [&w.query_gate, &w.key, &w.value, &w.output],
-                            block,
-                        };
-                        b.try_attention_project(&x, attention, cache, &mut projected)?
-                    }
-                    _ => unreachable!("every layer's state matches its mixer"),
-                };
-                if done {
-                    std::mem::swap(&mut x, &mut projected);
-                    continue;
-                }
-            }
+        for (i, (layer, state)) in m.layers.iter().zip(&mut self.states).enumerate() {
             b.rms_norm(&x, &layer.input_norm, c.eps, &mut normed)?;
             match (&layer.mixer, state) {
                 (Mixer::Attention(w), LayerState::Attention(cache)) => {

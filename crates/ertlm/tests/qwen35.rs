@@ -715,14 +715,6 @@ fn gpu_verified_prefixes_keep_the_causal_state() {
     verify_prefixes(&model, 2e-4);
 }
 
-#[cfg(all(feature = "metal", target_os = "macos", target_arch = "aarch64"))]
-#[test]
-fn metal_verified_prefixes_keep_the_causal_state() {
-    let Some(device) = OnMetal::device(1, 0) else { return };
-    let model = Loaded::model_on(&HFModel::random(113).to_gguf(GGMLType::F32), "metal-rewind", &device);
-    verify_prefixes(&model, 2e-4);
-}
-
 #[test]
 fn capacity_and_vocabulary_are_enforced() {
     let hf: HFModel = HFModel::random(4);
@@ -742,16 +734,15 @@ struct OnGPU;
 #[cfg(feature = "gpu")]
 impl OnGPU {
     fn device() -> Option<Device> {
-        match ertlm::GPUBackend::devices() {
-            Ok(d) if !d.is_empty() => Some(Device::GPU(Arc::new(
-                ertlm::GPUBackend::open(0, CPUKernels::new(2), Device::DEFAULT_GPU_RESERVE).unwrap(),
-            ))),
-            _ => {
-                assert!(std::env::var_os("ERTLM_REQUIRE_GPU").is_none(), "a GPU was required but could not be opened");
-                eprintln!("no GPU: skipping");
-                None
-            }
-        }
+        let Some(info) = ertlm::GPUBackend::devices().into_iter().next() else {
+            assert!(std::env::var_os("ERTLM_REQUIRE_GPU").is_none(), "a GPU was required but none was found");
+            eprintln!("no GPU: skipping");
+            return None;
+        };
+        let backend =
+            ertlm::GPUBackend::open(&info, CPUKernels::new(2), Device::DEFAULT_GPU_RESERVE, Default::default())
+                .unwrap();
+        Some(Device::GPU(Arc::new(backend)))
     }
 }
 
@@ -841,90 +832,6 @@ fn snapshot_continues_independently(model: &Arc<dyn Model>, tokens: &[u32], capa
         let difference: f32 = one.iter().zip(&all[t]).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
         assert!(difference < 1e-3, "window position {t}: logits differ by {difference}");
     }
-}
-
-/// The same checks through Metal, when this build has it and the machine too.
-#[cfg(all(feature = "metal", target_os = "macos", target_arch = "aarch64"))]
-struct OnMetal;
-
-#[cfg(all(feature = "metal", target_os = "macos", target_arch = "aarch64"))]
-impl OnMetal {
-    /// Metal taking the batches of at least `tokens` tokens and `work` bytes
-    /// of matrix times tokens (see `GPUOptions::metal_tokens`), or `None`
-    /// where there is no Metal (unless `ERTLM_REQUIRE_METAL` says there
-    /// must be).
-    fn device(tokens: usize, work: usize) -> Option<Device> {
-        let options: ertlm::GPUOptions =
-            ertlm::GPUOptions { metal_tokens: tokens, metal_work: work, ..ertlm::GPUOptions::default() };
-        match Device::open_with(ertlm::DeviceChoice::Metal, CPUKernels::new(2), options) {
-            Ok(device) => Some(device),
-            Err(ertlm::EngineError::Device(error))
-                if error.starts_with("Metal requires") && std::env::var_os("ERTLM_REQUIRE_METAL").is_none() =>
-            {
-                eprintln!("{error}; skipping");
-                None
-            }
-            Err(error) => panic!("{error}"),
-        }
-    }
-}
-
-#[cfg(all(feature = "metal", target_os = "macos", target_arch = "aarch64"))]
-#[test]
-fn metal_logits_match_the_reference() {
-    // Every product on the GPU, whatever its size.
-    let Some(device) = OnMetal::device(1, 0) else { return };
-    for matrix_type in [GGMLType::F32, GGMLType::Q8_0] {
-        let hf: HFModel = HFModel::random(5);
-        let model: Arc<dyn Model> = Loaded::model_on(&hf.to_gguf(matrix_type), "metal", &device);
-        let tolerance: f64 = if matrix_type == GGMLType::F32 { 1e-3 } else { 0.05 };
-        let long: Vec<u32> = TOKENS.iter().cycle().take(40).copied().collect();
-        // One token at a time, a few at once, and many: each has its own
-        // kernels on the GPU.
-        for split in [1, 5, 40] {
-            let mut sequence: Box<dyn Sequence> = Arc::clone(&model).new_sequence(64).unwrap();
-            let mut states: Vec<HFState> = hf.new_state();
-            let mut position: usize = 0;
-            for chunk in long.chunks(split) {
-                let mut expected: Vec<f64> = Vec::new();
-                for token in chunk {
-                    expected = hf.step(&mut states, *token as usize, position);
-                    position += 1;
-                }
-                let got: Vec<f32> = sequence.forward(chunk).unwrap();
-                let scale: f64 = expected.iter().map(|v| v.abs()).fold(1.0, f64::max);
-                let difference: f64 = Loaded::max_difference(&got, &expected);
-                assert!(
-                    difference < tolerance * scale,
-                    "{matrix_type}, {split} at once, position {position}: logits differ by {difference}"
-                );
-            }
-        }
-    }
-}
-
-#[cfg(all(feature = "metal", target_os = "macos", target_arch = "aarch64"))]
-#[test]
-fn metal_leaves_to_the_cpu_what_its_options_say() {
-    let hf: HFModel = HFModel::random(8);
-    let bytes: Vec<u8> = hf.to_gguf(GGMLType::Q8_0);
-    let long: Vec<u32> = TOKENS.iter().cycle().take(40).copied().collect();
-    let logits = |model: Arc<dyn Model>| -> Vec<f32> { model.new_sequence(64).unwrap().forward(&long).unwrap() };
-    let cpu: Vec<f32> = logits(Loaded::model(&bytes, "metal-cpu"));
-    // No batch has that many tokens, or that much work: every product is
-    // the CPU's, and so is every bit of the result.
-    for (tokens, work) in [(usize::MAX, 0), (1, usize::MAX), (41, 0)] {
-        let Some(device) = OnMetal::device(tokens, work) else { return };
-        assert_eq!(logits(Loaded::model_on(&bytes, "metal-none", &device)), cpu, "{tokens} tokens, {work} bytes");
-    }
-    // With the GPU computing, the same model within its arithmetic's
-    // difference (f32 activations where the CPU rounds them to 8 bits).
-    let Some(device) = OnMetal::device(1, 0) else { return };
-    let gpu: Vec<f32> = logits(Loaded::model_on(&bytes, "metal-all", &device));
-    assert_ne!(gpu, cpu, "the GPU computed nothing");
-    let scale: f32 = cpu.iter().map(|v| v.abs()).fold(1.0, f32::max);
-    let difference: f32 = gpu.iter().zip(&cpu).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
-    assert!(difference < 0.05 * scale, "logits differ by {difference}");
 }
 
 /// What a model file can declare that no arithmetic can follow.

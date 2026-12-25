@@ -840,18 +840,13 @@ impl<B: Backend> Qwen4ExpModel<B> {
         match &w.inject {
             Some(weight) => {
                 let mut weights: B::Tensor = b.output(n * streams)?;
-                if !b.try_hyper_down(normed, n, streams, [(&w.down, &mut low), (weight, &mut weights)])? {
-                    b.matmuls(normed, n, &mut [(&w.down, &mut low), (weight, &mut weights)])?;
-                    b.activate(&mut weights, scale, Activation::Identity)?;
-                    b.activate(&mut low, scale, Activation::SiLU)?;
-                }
+                b.matmuls(normed, n, &mut [(&w.down, &mut low), (weight, &mut weights)])?;
+                b.activate(&mut weights, scale, Activation::Identity)?;
                 inject = Some(weights);
             }
-            None => {
-                b.matmuls(normed, n, &mut [(&w.down, &mut low)])?;
-                b.activate(&mut low, scale, Activation::SiLU)?;
-            }
+            None => b.matmuls(normed, n, &mut [(&w.down, &mut low)])?,
         }
+        b.activate(&mut low, scale, Activation::SiLU)?;
         let mut mixed: B::Tensor = b.output(n * c.hidden)?;
         b.hyper_up_mix(&low, &w.up, normed, n, streams, c.hidden, &mut mixed)?;
         Ok((mixed, inject))

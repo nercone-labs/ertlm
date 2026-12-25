@@ -1,23 +1,34 @@
-//! ErtLM's GPU kernels for HIP (AMD), CUDA (NVIDIA) and Metal (Apple Silicon).
+//! ErtLM's GPU kernels and a safe interface to them.
 //!
-//! HIP and CUDA use the same compiled kernel source and the safe `GPU`
-//! interface. Metal provides a command queue for shared-memory projections.
-//! The backends share GGML weight block decoders.
+//! The kernels are written once, in Rust, with [Mibri](https://github.com/nercone-dev/mibri),
+//! which compiles them for the device when the program runs: through Vulkan,
+//! CUDA, HIP (ROCm) or Metal. [`GPU`] queues operations on one device; it
+//! checks every size before a kernel sees it.
 
-#[cfg(any(feature = "hip", feature = "cuda"))]
+mod attention;
+mod blocks;
+mod delta;
+mod error;
+mod experts;
+mod gpu;
+mod index;
 mod kv;
-#[cfg(any(feature = "hip", feature = "cuda"))]
-mod platform;
+mod memory;
+mod products;
+mod rows;
+mod tensors;
 
-#[cfg(any(feature = "hip", feature = "cuda"))]
-pub use kv::{AttentionShape, BlockSelection, IndexRope, KVType, Page, PagePool, PagedIndexer, PagedKV};
-#[cfg(any(feature = "hip", feature = "cuda"))]
-pub use platform::{
-    DeltaNetArguments, DeviceBuffer, DeviceRoutes, ExpertGating, ExpertJob, ExpertLists, ExpertRouting, ExpertShape,
-    ExpertWeights, GPU, GPUError, GPUEvent, HeadsLayout, HeadsNorm, HeadsRope, NgramArguments, PinnedBuffer,
-    PinnedSource, Reclaim, Registration, RowIndices, RowScales,
+pub use attention::AttentionShape;
+pub use blocks::BlockFormat;
+pub use delta::{DeltaNetArguments, NgramArguments};
+pub use error::GPUError;
+pub use experts::{
+    DeviceRoutes, ExpertGating, ExpertJob, ExpertLists, ExpertRouting, ExpertShape, ExpertWeights, RowIndices,
 };
-
-/// Metal compute kernels for Apple Silicon.
-#[cfg(all(feature = "metal", target_os = "macos", target_arch = "aarch64"))]
-pub mod metal;
+pub use gpu::{GPU, GPUSettings};
+pub use index::{BlockSelection, PagedIndexer};
+pub use kv::{KVType, Page, PagePool, PagedKV};
+pub use memory::{DeviceBuffer, GPUEvent, PinnedBuffer, PinnedSource, Reclaim, Registration, SharedBuffer};
+pub use mibri::{BackendKind, DeviceInfo, DeviceKind, MemoryStatus};
+pub use products::Product;
+pub use tensors::{Activation, HeadsLayout, HeadsNorm, Rotation};

@@ -62,6 +62,13 @@ impl Matrix {
         (self.split.files()[self.file].bytes(), self.range.clone())
     }
 
+    /// What keeps the file mapped, for a GPU to hold while it reads the
+    /// matrix in place.
+    #[cfg(feature = "gpu")]
+    pub(crate) fn owner(&self) -> Arc<dyn std::any::Any + Send + Sync> {
+        Arc::clone(&self.split) as Arc<dyn std::any::Any + Send + Sync>
+    }
+
     /// The bytes of row `i`.
     pub fn row(&self, i: usize) -> &[u8] {
         &self.bytes()[i * self.row_bytes..(i + 1) * self.row_bytes]

@@ -58,9 +58,9 @@ Changed:
 | Offline conversion (trunk GGUF, MTP runtime directories, `.strata` packs) | GGUF read in place; merged tensors (`attn_qkv_gate`, `ssm_beta_alpha`) are views | No second copy of a 100 GB file, no format to keep compatible. |
 | Python HTTP server talking to the engine through a pipe | Server in the same process (Rust, soyokaze) | No tokenization round trip, no second process to supervise, true cancellation. |
 | ~2,650 `STRATA_*` environment variables, per-card defaults | A typed `EngineConfig`; defaults derived from measured hardware properties | Behaviour must be predictable and every value configurable in one place. |
-| Static expert-frequency profile file plus adaptation | Online frequency counting from the first token; optional saved profile only when asked | Works for any model and any workload without a preparation step. |
+| Static expert-frequency profile file plus adaptation | Online frequency counting from the first token; no saved profile | Works for any model and any workload without a preparation step. |
 | CPU expert kernels decode a weight block once *per token* | Decode a block once, apply it to every token that picked the expert | Verify windows and prefill put several tokens on one expert; Strata loses half its CPU throughput there on AVX2. |
-| Decode reaches 35–40% of the bandwidth bound (many small kernels) | Fused kernels per sub-layer and a captured graph per window size | Launch latency, not bandwidth, is what limits a 3B-active model. |
+| Decode reaches 35–40% of the bandwidth bound (many small kernels) | Fused kernels per sub-layer, submitted in batches | Launch latency, not bandwidth, is what limits a 3B-active model. |
 
 ## Workspace
 
@@ -71,7 +71,7 @@ crates/
   ertlm-tokenizer/   byte-level BPE tokenizers
   ertlm-chat/        chat messages: prompt formats and output parsers
   ertlm/             the engine library
-  ertlm-gpu/         GPU kernels for HIP and CUDA (one source) and their runtime
+  ertlm-gpu/         GPU kernels, one source for Vulkan, CUDA, HIP and Metal, and their runtime
   ertlm-server/      HTTP API: ErtLM REST, OpenAI-compatible, Anthropic-compatible
   ertlm-cli/         the `ertlm` command
 ```
@@ -104,12 +104,11 @@ small tensors (norm weights, biases, convolution taps) are decoded to `f32` at
 load. A merged GGUF tensor (`attn_qkv_gate`) is split by row views, without
 copying.
 
-The design the components converge to as architectures are added:
-`ModelSpec` is built from GGUF metadata by an architecture module
-(`ertlm::architectures::{qwen35, qwen4exp, deepseek4}`). An architecture module
-does exactly two things: it reads the metadata keys of its architecture into a
-`ModelSpec`, and it maps tensor names to the weights of each component. It
-contains no arithmetic.
+The design the components are meant to converge to, which does not exist yet:
+a `ModelSpec` built from GGUF metadata by an architecture module, which would
+do exactly two things: read the metadata keys of its architecture into the
+`ModelSpec`, and map tensor names to the weights of each component. It would
+contain no arithmetic.
 
 A model is a stack of layers; each layer is a **mixer** and a **feed-forward**,
 joined by a **residual**:
@@ -121,8 +120,8 @@ joined by a **residual**:
 | Residual | `Plain` (pre-norm), `GatedHyperConnection` (Qwen4), `ManifoldHyperConnection` (DeepSeek mHC) |
 | Extras | `NgramEmbedding` (Qwen4 n-gram/PLE table, DeepSeek Engram), `MTP` heads |
 
-The components are written once and shared. A new architecture is a new mapping,
-not a new engine.
+The components would be written once and shared. A new architecture would be a
+new mapping, not a new engine.
 
 ### Placement
 
@@ -154,18 +153,16 @@ What exists today (`GPUBackend`):
   omitting the lookup-only embedding table and any unused trailing layers.
   A tied embedding counts once. Placing the output first reduces the risk
   of needing a large contiguous allocation after all other weights.
-  When the estimated spill exceeds 2% and is at most 20% of the large
-  Q4_K, Q5_K and Q6_K matrices, a matrix-core device can split their rows.
-  The split leaves the reserve intact. The first rows stay on the device.
-  During one-token generation the backend reads back one shared input,
-  launches the resident products together, then computes the remaining
-  rows on CPU while the GPU is busy. The output already has the correct
-  stride for a single token. Batches of 2 to 63 use two partial outputs
-  and copy columns. From 64 tokens the matrix kernel can read both
-  allocations in place. Failure to acquire scratch falls back to the
-  complete memory-mapped matrix. Setting `--gpu-copy-tokens 1` disables
-  this row split. No placement state is shared across model loads.
-- For a product of fewer than `GPUBackend::COPY_TOKENS` (16) tokens the CPU
+  When the estimated spill exceeds 2% and is at most a third of the large
+  Q4_K, Q5_K and Q6_K matrices, their rows are split. The split leaves the
+  reserve intact. The first rows stay on the device. The backend reads the
+  shared input back, launches the resident rows together, hands them to
+  the device (`GPU::start`: work is submitted in batches, and an unfinished
+  batch would leave the GPU idle meanwhile), then computes the remaining
+  rows on the CPU. From `--gpu-copy-tokens` on they are copied to the
+  device instead. Setting `--gpu-copy-tokens 1` disables this row split. No
+  placement state is shared across model loads.
+- For a product of fewer than `Device::DEFAULT_COPY_TOKENS` (16) tokens the CPU
   multiplies it, reading the activations back for it: it reads the matrix
   from RAM faster than the bus copies it. For more tokens the matrix is
   copied to the GPU for the call and multiplied there: the CPU computes far
@@ -256,207 +253,14 @@ parameter (Qwen3.5 uses SiLU, Qwen4 a sigmoid).
 The engine provides these execution paths:
 
 - `cpu`: weights stay memory-mapped; see "CPU kernels" below.
-- `gpu` (features `hip` or `cuda`): `crates/ertlm-gpu`, see "GPU kernels" below.
-- Metal (feature `metal`): GPU projections share the host backend's tensors,
-  attention and recurrent state on Apple Silicon.
+- a GPU (features `vulkan`, `cuda`, `hip` and `metal`, all on by default):
+  `crates/ertlm-gpu`, see "GPU kernels" below. One backend serves every
+  interface. `qwen35` and `qwen4exp` run on it as a whole. The attention of
+  DeepSeek, and all of NemoChonk but its dense projections, run on the CPU.
 
 Considered and set aside: an operation-level graph (ggml's approach), which
 is more general but needs a graph compiler to be fast; and one engine per
 device (Strata's), which duplicates every architecture.
-
-### Metal projections
-
-Apple Silicon can read the GGUF map directly through shared Metal buffers.
-Registration rounds each view to the operating system's page boundaries and
-holds the mapping's owner until Metal releases the buffer. The sum of
-registered bytes is bounded by Metal's recommended working set with the
-user's reserve subtracted. A matrix that cannot be registered (no room left,
-or Metal refuses) stays on the CPU and is not asked for again.
-On macOS 15 and newer, each successful mapping can own a Metal residency
-set. The mapping asks for residency at registration. During inference,
-including CPU decoding, the engine renews hints at most once every 400 ms. Releasing the mapping ends
-the request before releasing the buffer. An unsupported or refused hint
-does not affect execution. See [Metal residency sets](https://developer.apple.com/documentation/Metal/simplifying-gpu-resource-management-with-residency-sets)
-and [InferSSD's Metal device](https://github.com/wici-ai/inferssd/blob/main/engine/ggml/src/ggml-metal/ggml-metal-device.m).
-
-A single-token kernel reduces each output row in one SIMD group. Prompt
-matrix products share decoded weights over tiles of inputs. On Apple family
-10 and newer the default Metal 4 path uses inline f32 tensors with Metal Performance
-Primitives. For Q8_0, a lane reads four adjacent values, their common
-block scale and four aligned inputs. Q8_0 widths are whole 32-value
-blocks. The SIMD-group matrix path also runs on earlier Apple Silicon
-and is used when the Metal 4 source cannot compile. Both submit products with
-the same activation in one command buffer. A dense SwiGLU block can encode
-all three projections and the activation in the same buffer, with its
-intermediate values kept on the GPU. CPU consumers wait once for the batch.
-GGML block layouts and decoders are shared with HIP and CUDA.
-
-For Q8_0, Q4_K, Q5_K and Q6_K, large Metal 4 products read the
-activations from device memory, stage only the decoded weights and
-store each output tile directly in its final location. A full tile
-covers 32 weight rows and 128 tokens at depth 128. Each lane decodes
-16 values at a time. For Q4_K and Q5_K it reads both groups that share
-a byte. The 128-token Q8_0 and Q6_K half-input kernels use two SIMD
-groups, the other 128-token kernels use four. All accumulate in f32.
-
-The input and output views of a partial tile expose only the remaining
-tokens. MPP bounds the last load and store, including when the next
-projection immediately follows this one. Reuse the 128-token kernel
-above 64 remaining tokens with f16 inputs or 96 with f32 inputs.
-Otherwise try 64-token tiles and a final 32-token tile. Q8_0 projections
-of up to 192 tokens can use a deeper 64-token tile with only 16 rows.
-A depth is eligible only if it divides the column count. See the
-[Metal Performance Primitives programming guide](https://developer.apple.com/download/files/Metal-Performance-Primitives-Programming-Guide.pdf).
-
-The f16 path narrows each activation once for all the projections in a
-submission. A barrier separates the readers of the first input from the
-conversion of the activated gate for a fused down projection. This bounds
-the extra space to two bytes per element of the larger input. A smaller
-kernel covers irregular shapes, strides beyond MPP's signed index range,
-unsupported pipelines and the case where the temporary allocation is
-unavailable. Each product binds its own input and offset, including any
-tail.
-
-An atomic flag is reset before each eligible half-input submission.
-A lane sets it if an input cannot be represented within the finite half
-range. The queue checks the flag after completion, before publishing any
-results, and can repeat the batch once with half inputs disabled. This covers
-all the products sharing the input, including the intermediate of a SwiGLU.
-An unavailable half pipeline leaves the f32 path usable.
-
-A committed Gated DeltaNet prompt with 128-wide heads and four convolution
-taps can share one submission across all five projections. The usual
-dispatch thresholds apply, including the default floor of 16 tokens.
-When all eight projections fit, the submission also computes the two
-RMS normalizations, both residual additions and the feed-forward block. The convolution reads the three previous rows followed
-by the projected inputs. Each group of eight lanes holds a pair of
-value columns across the entire token loop. Decay, gate, state and
-normalization use f32 even when projections use half inputs.
-
-After the first projections, the now unused input buffer holds the
-recurrence output. The final projection can reuse the temporary QKV
-buffer. The queue copies neither history nor state back until the final
-projection and range checks succeed. A retry always starts from the
-original CPU state, even after overflow only at the last down projection.
-One- and two-token batches retain the untouched tail of the old history.
-The gate's norm vector is float4-aligned even for odd head counts. Tentative windows use separate projections so that
-rewind retains the inputs to replay.
-
-Up to three consecutive Qwen3.5 recurrent blocks with the same dimensions
-can share one Metal submission. A barrier makes each residual available
-to the next block. Sliding the QKV write range left by three rows for
-each block leaves both the previous outputs and the next convolution
-histories intact, even for a batch shorter than three. Each extra block
-gets a separate parameter and state buffer capped at 32 MiB. A group
-outside the budget falls back to individual blocks. The host publishes
-the final output and all states together after the last block succeeds.
-Any half-range failure replays the entire group in f32.
-
-For a committed Qwen3.5 attention block on Metal 4, seven projections,
-RMS normalizations, rotation, grouped attention and the residual adds
-share one submission. This covers heads of 256 channels with a 64-channel
-NEOX rotation. The host supplies the same trigonometric coefficients it
-uses for any other block, including YaRN. Each threadgroup visits the
-visible KV prefix of sixteen queries in tiles of 128 positions. Both
-products use MPP with f32 queries, probabilities and accumulators and
-f16 keys and values. A running maximum and sum implement the causal
-softmax. The gate reads the original projection. There is no full
-sequence-by-sequence score matrix. See [FlashAttention](https://arxiv.org/abs/2205.14135)
-and [BaseRT](https://arxiv.org/html/2607.19438v1).
-
-The shared CPU pages remain authoritative. A submission copies only their
-visible prefix and zeroes padding beyond the incoming rows. The new half
-bits return after the last projection succeeds. On overflow, the whole
-layer can retry from the original prefix. A non-finite key or value after
-retry rejects the result, since multiplying a masked value by zero would
-still propagate a NaN. The KV staging buffer is limited to 64 MiB per
-queue. Larger contexts, unsupported shapes, missing projections and
-tentative windows use the ordinary attention path.
-
-Which products go to the GPU. A batch is one command buffer that the CPU
-waits for, and the wait costs 0.2 to 0.3 ms whatever the work: for a single
-token that is ten times the CPU's own product. Measured on an Apple M5 (10
-threads) with the Q8_0 matrices of Qwen3.5 0.8B, microseconds per product
-(median), CPU against Metal:
-
-| Matrix | 1 token | 4 | 12 | 16 | 32 | 64 | 256 |
-|---|---|---|---|---|---|---|---|
-| 0.56 MB | 25 / 249 | 49 / 211 | 63 / 242 | 69 / 255 | 105 / 270 | 223 / 275 | 622 / 352 |
-| 3.9 MB | 29 / 298 | 192 / 332 | 277 / 582 | 310 / 347 | 486 / 390 | 832 / 470 | 2724 / 1334 |
-| 6.7 MB | 39 / 330 | 316 / 413 | 460 / 896 | 512 / 427 | 803 / 446 | 1329 / 771 | 4591 / 2499 |
-| 270 MB | 2040 / 2575 | 9479 / 8864 | 15130 / 26112 | 17656 / 9017 | 28587 / 10372 | 52163 / 20250 | 182474 / 77849 |
-
-- Below 16 tokens the GPU's kernels (one SIMD group per row) lose at every
-  size; from 16 (tiles of 32 tokens) the GPU wins from about 70 MB of matrix
-  times tokens. So a batch goes to the GPU when it has at least
-  `GPUOptions::metal_tokens` tokens (16) and its matrices' bytes times its
-  tokens are at least `GPUOptions::metal_work` (64 MiB); the CPU computes
-  the rest (`--metal-tokens`, `--metal-work`). Matrices are registered only
-  for a batch that qualifies, so a model's small matrices never are.
-- Before this rule every registered matrix of 64 KiB or more went to the GPU
-  for any number of tokens, and generation ran at half the CPU's speed: with
-  a 2048-token prompt and 96 generated tokens, 41 tok/s against the CPU's
-  80; with the rule 84, and the prompt unchanged (590 tok/s against the
-  CPU's 395 before the attention kernels below changed, 722 against 440
-  after).
-- Considered and set aside: one rule by work alone (a 270 MB matrix at 2 to
-  4 tokens is the one case where the GPU's slow kernels still win, by 7 to
-  24%, and only because the CPU's product of a few tokens was slow then);
-  calibrating the thresholds at start (a slower, less predictable start for
-  a rule that the two options already let a user move); and submitting
-  without waiting (every product's result is read by CPU code next).
-- The CPU's products of a batch (matrices not registered) run after the GPU's
-  lock is released, not under it.
-- A larger prompt chunk helps the GPU: 4096-token prompts ran at 444 tok/s
-  with the default chunk of 256, 466 with 512 and 488 with 1024 (before the
-  attention change). The starting chunk on Metal is 1024 for `qwen35`
-  with up to 2 GiB of tensor data and 256 elsewhere. With Metal tensor
-  support and half inputs enabled, `qwen35` doubles that chunk through
-  16 GiB if the initial allowance covers the tensor bytes plus 4 GiB.
-  On an M5 with 32 GiB, doubling the chunk for a 1024-token Qwen3.6
-  27B Q4_K_M prompt improved throughput from 170 to 178 tokens/s and
-  increased the process peak footprint by about 135 MB (time -l).
-  An explicit chunk always takes precedence.
-- On Apple Silicon the CPU backend uses Accelerate for dense grouped
-  attention with at least 32 queries and 128 cached positions. At most
-  64 positions share one 256-position KV page per tile. Each row tracks
-  its own running maximum and softmax sum. Masking precedes the value
-  product. Any non-finite output triggers a full rerun with causal reads
-  so that invalid future values cannot contaminate earlier tokens.
-  Selected attention, exact mode and unsupported dimensions use the
-  original path. The fast path also works without Metal.
-
-What the GPU fails to compute, the CPU computes: a failed batch (a pipeline
-that cannot be made, no memory for the activations, a command that fails)
-writes nothing to its outputs, the CPU's kernels run the same products, and
-a warning goes to the standard error the first time. After three failures
-in a row the GPU is left unused. Before, such a failure ended the request.
-
-The bridge (`kernels/ertlm_metal.mm`) is compiled for the deployment target
-the Rust crate is linked for, as rustc reports it
-(`rustc --print deployment-target`: `MACOSX_DEPLOYMENT_TARGET`, raised to
-the oldest system the target has, or rustc's default), with unguarded uses
-of newer system interfaces as errors. clang's default target is the SDK's
-version, and compiled for that, every `@available` check is removed: the
-object called `setMathMode:` (macOS 15) without asking, and on an older
-system the exception would have ended the process. (Given the variable as
-it is, clang compiled for a system older than Apple silicon has, 10.13
-say, where rustc does not, and the build failed on interfaces newer than
-that.) `@available` calls into clang's runtime library, which rustc does
-not link by itself. A build without link-time optimisation links without
-it; the release build does not (`___isPlatformVersionAtLeast` undefined),
-so the build script adds the library where clang names one. An exception
-while commands are written ends the encoder before it is let go of: Metal
-ends the process for an encoder released without `endEncoding`. The kernels need Metal Shading Language
-3.0, so the device is refused with a message before macOS 13. Every entry
-point catches Objective-C exceptions and returns them as errors: one that
-unwinds into Rust ends the process. Results are copied from the shared
-output buffer straight into the callers' slices, only after the whole batch
-has run.
-
-[BaseRT's M5 study](https://arxiv.org/abs/2607.19438) motivates distinct
-prefill and decode kernels. The measurements in [Testing](testing.md)
-record end-to-end throughput, including the host operations.
 
 ### NemoChonk Preview
 
@@ -550,9 +354,8 @@ unpackers and the SIMD dot product. Older CPUs continue to
 use the portable implementation. Floating-point products use NEON on
 AArch64 when available.
 
-The dot-product intrinsic only stabilized in Rust 1.98; the one architectural
-SDOT instruction is expressed using register-only inline assembly to retain
-Rust 1.95 compatibility. It is dispatched only with the detected CPU feature.
+The one architectural SDOT instruction is register-only inline assembly, from
+when Rust versions before its intrinsic (1.98) were supported. It is dispatched only with the detected CPU feature.
 The AVX2 path likewise intersects requested features with actual CPU support.
 The AVX2/FMA projection kernel packs groups of six tokens in panels of
 256 columns for Q8_0, Q4_K, Q5_K and Q6_K prompts of 16 to 1024 tokens.
@@ -666,7 +469,7 @@ measurements on discrete GPUs.
 On multithreaded Apple Silicon CPUs, Accelerate SGEMM writes each
 panel into columns of the final tensor using the full row stride.
 The CPU backend accepts 128 to 32768 inputs and 128 to 1048576
-outputs, including products left on the host by Metal.
+outputs.
 
 - For Q8_0, Q4_K, Q5_K and Q6_K, each worker decodes and consumes
   a panel of up to 4096 input columns using at most 2 MiB of reusable
@@ -718,7 +521,7 @@ time), which with the buffer's zeroing was two thirds of the kernel. Per
 cache row, heads of 64, 128 and 256 values: 46, 55 and 66 ns before, 13,
 16 and 27 ns now (Apple M5, one thread). With Qwen3.5 0.8B the CPU's
 prompt went from 395 to 440 tok/s at 2048 tokens and from 316 to 403 at
-4096; through Metal from 607 to 722 and from 444 to 620. A CPU without
+4096. A CPU without
 either instruction converts through the buffer as before.
 
 During dense gated attention, groups of four or six query heads can
@@ -745,522 +548,208 @@ before changing the cache.
 
 ### GPU kernels
 
-The dense placement plan can keep Q8_0 in 16-row tiles on RDNA 4
-and SM80+ with matrix instructions. This requires whole 64-row and
-256-column groups. Each tile holds biased codes in groups of eight
-and then the original block scales raised by ten binary exponents.
-The power-of-two factor normalizes even the smallest half subnormal.
-A magnitude at or above 0.5 would risk overflow on a code of -128.
-Any such scale, infinity or NaN restores the entire matrix in GGUF
-order. Packing uses at most 32 MiB of host scratch. Device storage
-has the same size in either layout. Host matrices, copies and routed
-expert slots keep GGUF order.
+`crates/ertlm-gpu` holds every GPU kernel, written once in Rust with
+[Mibri](https://github.com/nercone-dev/mibri), and a safe interface to them.
+Mibri compiles a kernel for the device when the program first runs it:
+SPIR-V for Vulkan, PTX for CUDA, a code object for HIP, MSL for Metal. No SDK
+is needed to build, one binary serves every GPU, and Vulkan brings Android,
+FreeBSD and Intel GPUs.
 
-Up to eight tokens use the original f32 partial sums and reduction order.
-Longer products normalize each input row by a power of two, pack it
-into native half fragments and accumulate in f32. The output scale
-undoes both factors. A launch covers 32 to 128 tokens per group on
-RDNA 4 and 8 to 64 with CUDA MMA, depending on the product dimensions.
-If the input scratch is unavailable, groups of up to eight tokens
-use the vector kernel. Untiled Q8_0 retains the original dispatch.
-See [AMD's RDNA 4 WMMA layout](https://gpuopen.com/learn/using_matrix_core_amd_rdna4/)
-and [NVIDIA's PTX instruction set](https://docs.nvidia.com/cuda/archive/12.9.1/hopper-tuning-guide/pdf/ptx_isa_8.8.pdf#page=496).
+Before, the kernels were three sources: one for HIP and CUDA, one for Metal,
+and for Metal a second path through Metal 4's tensors, about 14000 lines with
+their bridges. Every architecture had fused Metal paths of its own in the
+engine, since Metal ran only matrix products beside the CPU. Now one backend
+(`ertlm::gpu`) runs every operation it has on every device.
 
-For four hyper-connection streams with Q8_0 weights and 160 to 256
-columns, HIP and CUDA can compute up to four tokens per launch. A warp
-uses eight lanes for each stream, shares the existing short matrix-vector
-reduction, then gathers all four gates for the same hidden coordinate.
-This saves the gate tensor and a second kernel launch. Larger prompt
-batches still use the tiled kernel when supported.
+| Module | What it holds |
+|---|---|
+| `gpu.rs` | the device, the queue of work, batches |
+| `memory.rs` | buffers, the pool of temporaries, the arena of weights, imports, copies |
+| `blocks.rs` | decoding of ggml's block formats |
+| `products.rs` | matrix products |
+| `experts.rs` | routing and routed experts |
+| `kv.rs`, `attention.rs` | paged caches and attention |
+| `index.rs` | block selection of sparse attention |
+| `delta.rs` | Gated DeltaNet, n-gram embedding |
+| `tensors.rs`, `rows.rs` | elementwise operations, norms, streams, heads |
 
-`crates/ertlm-gpu/kernels/ertlm_gpu.cu` is one source for HIP and CUDA; a
-dozen macros map the runtime calls and warp shuffles. `build.rs` compiles it
-with hipcc or nvcc for `ERTLM_HIP_ARCH` / `ERTLM_CUDA_ARCH` (default: the
-GPUs of the building machine, falling back to a list of common architectures
-where there is none; nvcc builds for one default architecture instead of
-failing when it finds no GPU, so for CUDA the presence of a GPU is checked
-with `nvidia-smi` first).
-The Rust side (`ertlm_gpu::GPU`, `DeviceBuffer`) owns device memory and checks
-every buffer before a launch: its size, and that it belongs to the context
-the operation runs on (a buffer of another GPU, or of another context of the
-same GPU whose stream does not order it, is refused; routes and the expert
-lists made of them are buffers too). Sizes that the kernels hold in an `int`
-are checked to fit one, the products the C side derives from the arguments
-included (the channels and grids of the n-gram and Gated DeltaNet calls),
-and a size that no memory holds is refused by every kind of allocation
-(`alloc_persistent` rounded a size near the largest up to zero and returned
-a buffer said to hold it).
+The interface is safe: every operation checks the sizes, offsets and owners
+of its buffers before a kernel sees them. Inside, kernels reach weights by
+address, which Mibri cannot check, so those checks are what keeps them in
+bounds. Kernels that read much run without Mibri's own bounds checks
+(`Language::unchecked`) for the same reason: an index that depends on data
+must be limited in the kernel, and rows, tokens or heads that do not exist
+must not be read, not even to throw the value away.
 
-The host launches the kernels of the matrix instructions only if the code
-the device runs has them. Their bodies are compiled for the architectures
-with the instructions alone (`ERTLM_MMA_SM80`, `ERTLM_WMMA_GFX12`), while a
-device also runs code built for an older one: a build for `sm_75` loaded on
-an 8.x card, a stale object after the card was changed. A kernel without
-its body does nothing and reports nothing, so its output stayed
-uninitialized. `ertlm_gpu_create` runs a one-thread kernel that writes 1
-under the same conditions and clears `mma`/`wmma` unless it reads the 1
-back. `build.rs` takes a variable set to nothing as not set (passed on,
-nvcc compiled for its own default architecture) and emits PTX for the
-newest architecture of a list wherever it stands in it.
+#### Which device
 
-- Matrix–vector (up to 8 tokens): one warp per row; lanes take runs of eight
-  consecutive values, so neighbouring lanes read neighbouring bytes; each type
-  has a `decode8` that reads its block's scales once per run.
-- Matrix–matrix (more tokens): 128 × 128 output tiles, weights decoded into
-  shared memory 32 columns at a time, 8 × 8 results per thread, f32
-  arithmetic. hipBLAS/cuBLAS were set aside for now: they need the weights
-  dequantized to f16 first and add a dependency (hipBLAS headers are not even
-  installed on the reference machine).
-  On RDNA 4, products run on the matrix cores in 128-row × 64-token tiles.
-  - Untiled Q8_0 weights (including matrices compacted to Q8_0) use
-    int8 WMMA, as llama.cpp's MMQ does.
-    - The activations are quantized once per product (`quantize_rows_kernel`:
-      int8 with an f32 scale per 32 values, the CPU's default 8-bit
-      activations).
-    - The weights' int8 values go to shared memory as they are, and each 32
-      columns' int32 products are scaled by both scales.
-    - Products of one input with several matrices (`ertlm_gpu_matmuls`) run
-      in one launch over all their row tiles, with the input quantized once.
-      Qwen4's hyper-connection mixing (matrices of 256 and 4 rows over 8192
-      columns) went from 2.4 to 1.2 ms per 2048 tokens. Before, it was 40%
-      of all product time: the 4-row matrix cost a whole 128-row tile and a
-      quantization of its own.
-    - Splitting the columns of such few-row products into parts added up
-      afterwards (split-K) was measured no faster at any shape tried, and
-      slower for small ones, so it was removed.
-  - Other types decode to f16 in shared memory.
+`GPU::devices` lists what Mibri finds, without software renderers (llvmpipe),
+which are slower than ErtLM's own CPU backend. The same card appears once
+for each interface that reaches it, Vulkan before HIP and CUDA: on the
+RX 9060 XT prompts run faster through Vulkan, and its driver compiles a
+kernel in 1 to 10 ms where HIP takes 0.2 to 1.5 s. `--device hip` and so on
+name an interface, and `--gpu-cache` keeps what HIP compiled.
 
-  Measured on the reference machine, Q8_0 4096 × 2048 by 8192 tokens:
-  - 20 TFLOPS with int8. Quantizing the activations once instead of in
-    every tile gave the last 15%.
-  - 17 TFLOPS with f16 decoding.
+Two things favour HIP on that card, and are not in ErtLM's hands. Its
+firmware raises the clocks sooner: work that comes and goes, as while the CPU
+computes the layers that do not fit, ran at 1.8 GHz through Vulkan and at
+3.3 through HIP. And one operation with waiting for it takes 25
+microseconds, against 45 through Vulkan (15 of them to submit), which counts
+where the CPU and the GPU take turns for every token.
 
-  The int8 kernel is limited by scaling the products: per 32 columns, a
-  16 × 16 tile takes 2 WMMAs and 24 vector instructions. Larger tiles and
-  double buffering are the next step.
-  Two attempts were set aside:
-  - Loading the next step into registers while computing (f16) was no
-    faster.
-  - Rounding the activations once per row instead of per 32 values would
-    halve the scaling work, but LLM activations have outlier dimensions.
+#### The queue
 
-  On Qwen4 35B, the prompt's KL divergence from llama.cpp (worst 7.0e-2 over
-  75 positions, the top token agreeing at 71) is no larger than that of the
-  decode path, which keeps f32 activations (8.4e-2, also 71).
-- Attention reads keys and values from paged caches (see Caches) and has two
-  kernels. Both keep an online softmax in the log2 domain (`exp2`, with
-  scores pre-multiplied by `log2 e / sqrt(D)`), so no score buffer grows with
-  the context. Both also split the positions across blocks when there are too
-  few blocks for the GPU (4 per compute unit): each split writes `(o, max,
-  sum)` partials, which a combine kernel merges (flash-decoding).
-  - Few tokens (decoding, drafts), or no matrix cores: one block per (split,
-    key/value head with up to 8 of its query heads, token). Each warp takes
-    every eighth position and reads the whole key and value row in one
-    16-byte load per lane; all the query heads of the key/value head share
-    that row. At the end the warps merge their softmax states in a fixed
-    order. An `atomicAdd` merge made outputs differ between runs in the last
-    bits, which broke the exact snapshot tests.
-    256K positions of 4 key/value heads of 256 (f16) take 4.9 ms, about
-    220 GB/s of the cache. The first version (a warp per position, one thread
-    per query head doing the softmax) reached 105 GB/s.
-  - Many tokens on RDNA 4 (WMMA, head sizes 128 and 256): a block takes
-    `128 / group` consecutive tokens and every query head of one key/value
-    head, 128 rows in all. Each 16-position tile of keys and values is staged
-    in shared memory as f16 (values transposed) and serves all 128 rows.
-    Scores are computed transposed (`S' = K Q'`), so the probabilities are
-    already the second operand of `O' += V' P'`.
-    For D = 256 two waves share a row group, each holding half the
-    dimensions, and add their partial scores in shared memory. With one wave
-    holding all 256, queries and outputs took 192 registers and spilled (256
-    VGPRs, 128 bytes of scratch per lane), and the kernel ran at under
-    2 TFLOPS. It now runs at about 11 TFLOPS: 2048 tokens over 10K positions
-    of 16/2 heads of 256 take 28.7 ms.
-    With a block selection, the selected blocks become a bit mask per token,
-    and a tile that no token of the block needs is skipped.
-  - A sparse selection goes to the first kernel even for many tokens, which
-    reads only each token's own blocks. The switch is made when the selected
-    positions are under a quarter of those visible. Qwen4 keeps 512 blocks of
-    4 positions per token. A 16-position tile then spans four blocks, and
-    across the block's 16 tokens nearly every tile is needed, so the matrix
-    kernel does the work of dense attention.
-    Measured (16/2 heads of 256, 2048 tokens):
-    - The first kernel takes 36 ms at any context.
-    - The matrix kernel takes 33 ms at 8K positions and 204 ms at 256K.
+Handing work to a device costs more than most operations take, so
+operations are collected and submitted together (`GPU::BATCH`), sooner when
+the device has nothing to do (`GPU::EAGER`). Whoever computes on the host
+beside the GPU must call `GPU::start` first: without it the last few
+operations wait until something reads a result, and host and GPU work in
+turn. Copies that run beside the kernels go to a second queue; work that
+uses what they write waits for their fence.
 
-    Considered: a block-gathering matrix kernel, which would need the
-    selections of a block's tokens to overlap far more than they do.
-    The kernel and its dispatch must not sit inside the device-only
-    `ERTLM_WMMA_GFX12` macro: hipcc also compiles the file for the host,
-    where that macro is undefined, so a guarded dispatch silently never runs
-    (this happened, and prefill ran the decode kernel). Kernels guard only
-    their bodies; the host picks a path by `c->wmma`.
-- Gated DeltaNet: the recurrence runs one block per value head, the head's
-  state in registers (four threads per state column), tokens in sequence.
-- Memory is allocated plainly (`hipMalloc`/`cudaMalloc`). ROCm 7.2's
-  stream-ordered allocator was seen to crash, rather than fail, when memory
-  ran out. Frees wait in a list until the host has waited for the main
-  stream, which gives them the stream order.
-  - The kernels' own temporaries (`temporary_alloc`) are kept by size class
-    and reused, up to 1 GiB (`CACHE_BYTES`); the Rust side pools its
-    temporaries the same way. A freed temporary is kept for the next one of
-    its size at once (`ertlm_gpu_free`): its users were queued on the main
-    stream before the free, and the next one's will be queued after, so the
-    stream's order keeps them apart with no wait by the host. They used to
-    be kept only at the host's next wait for the stream, and a pass that
-    reads nothing back (experts routed on the GPU) made a new allocation
-    for every temporary, none coming back before its end.
-  - The frees that wait for the driver are taken from the list before the
-    host waits for the stream and freed after (`WaitingFrees`). Taken after
-    the wait, the list could hold a block that another thread freed during
-    it, whose work the wait did not cover. The kept blocks go the same way
-    when memory is given back.
-  - A buffer that a copy alongside the main stream writes
-    (`upload_behind`, `copy_behind`, `copy_registered_behind`) is outside
-    that order: dropped before the copy ran, its memory went to the next
-    allocation of its size and the copy then wrote over that buffer's
-    contents (reproduced on the reference GPU: the first try of
-    `memory_dropped_under_a_copy_alongside_is_not_written_by_it_later`).
-    When such a buffer is dropped, the main stream is now made to wait for
-    the copies queued so far (an event recorded on the copy stream), so the
-    work that gets the memory runs after them. (The event is recorded
-    without the lock that guards the copy stream's staging memory: an
-    upload holds that lock while it waits for a staging half to be free,
-    and a drop on another thread waited with it.) Waiting on the host instead
-    cost 3% of Qwen4 35B's generation (52.3 against 53.9 tok/s): the
-    buffers of experts copied for one call are dropped at every step.
-    Pinned host memory that a copy reads is freed only after the copies.
-  - Kept blocks do not count as free memory: they serve their own size
-    class only. Counting them let cache pages and margin checks see memory
-    that a different size could not get. On amdgpu, which moves memory to
-    the host rather than failing, nothing would then have given it back.
-  - A failed allocation, or one that does not fit the margin, gives the
-    kept blocks back first.
+#### Matrix products
 
-  Without the cache, every C-side temporary (quantized activations,
-  attention partials, indexer scores) cost a driver allocation. Qwen4's
-  hyper-connection products took 1.9 ms per 2048 tokens instead of 0.9 ms,
-  and with `--gpu-profile`, which synchronizes around every operation,
-  12 ms.
+- Up to 4 tokens (8 without matrix units): lanes of a subgroup share a row
+  of weights, a run of 32 values each, and every token's values are
+  multiplied with the unpacked run. 5 to 8 tokens this way spill registers,
+  so matrix units take over at 5.
+- More tokens: a workgroup unpacks 32 rows of weights into shared memory
+  once and multiplies them by up to 128 tokens (64 on Apple's smaller units).
+  Large units take 64 rows from 65 tokens on. On an RX 9060 XT, 5120 x 5120
+  Q4_K by 2048 tokens: 36 TFLOPS with 32 rows, 45 with 64.
+- Unpacked rows lie a few values further apart than they are long
+  (`Lines::apart`). Shared memory is made of banks that serve one lane at a
+  time, and with rows of a power of two all lanes ask the same bank: 20 instead
+  of 34 TFLOPS on that card, and a sixth less on an M5.
+- What is long and rarely needed must not be unrolled: the second computation
+  of overflowed elements, copied 64 times, made the kernel take 18 ms to build
+  instead of 4.
+- Matrix units take f16. A row of activations is divided by a power of two
+  that brings its largest magnitude into [2^13, 2^14), and weights are
+  multiplied by 64: nothing of either overflows in practice, and the
+  precision of small values is kept. A weight that does overflow gives an
+  infinite or undefined sum. That is seen, and the element is computed again
+  in f32.
+- F32 matrices (routers, the queries and keys of sparse selection) never go
+  through f16: a rounding could change which experts or blocks are chosen.
+- A block format is decoded by loading only words that hold some of its
+  bytes. A 34-byte Q8_0 block read as nine words touches the word after it
+  where the block starts two bytes past a word. That is easy to get wrong
+  and mostly harmless, until the last block of a buffer ends where the
+  device's mapping ends: Vulkan then loses the device. The test
+  `decoding_reads_nothing_beyond_the_last_block` places blocks before a page
+  that must not be read.
 
-Measured on the reference machine (RX 9060 XT, 16 GB), tokens per second:
+Set aside: 8-bit matrix units, which Mibri has. The blocks of 32 values have
+a scale each, so sums could only be taken over two or four steps of the units
+before they must leave them to be scaled. The former HIP kernels did so with the
+layout of the tiles in the registers, which is only known there, and were 8%
+slower for dense products than halves with the scales multiplied in. Metal 4's
+tensors are not in Mibri.
 
-| Model | Prompt (512 tokens) | Generation |
-|---|---|---|
-| Qwen3.5 0.8B Q8_0 | 1765 (now 4439) | 109 to 117 (now 191) |
-| Qwen3.6 27B Q4_K_M | 103 | 12.5 |
+#### Attention
 
-27B generation reads its 15.6 GB of weights at about 195 GB/s, about 60% of
-the card's bandwidth. That was measured with every weight on the GPU. With
-the default reserve (2.5 GiB), about 2.2 GB of the 27B's dense weights stay
-in RAM: a 2048-token prompt now runs at 283 tok/s (61, then 52.7, with the
-CPU multiplying them; 199.5 with them copied to the GPU and the decoding
-f16 kernel; 283 with the f16 products below), generation at 6.5 tokens/s.
-`--gpu-reserve 1.5` leaves less in RAM: 276 and 7.8 tokens/s; 1.0 runs out
-of memory in the prompt. CPU products during generation were the
-bottleneck in this measurement. The newer row
-placement described above overlaps these products without reducing the
-configured reserve.
+Both kernels keep a running softmax, so that nothing grows with the context,
+in powers of two (`exp2` is one instruction on most devices). The positions are split between
+workgroups when there are too few for the device, and `join_splits` merges
+them.
 
-Qwen4 35B A3B UD-Q8_K_XL (58 GiB, defaults; the context is the prompt plus
-the generated tokens; generation with one guessed token per step, whose
-speed varies with what is generated):
+- Few tokens: each subgroup takes every so-many-th position and reads a whole
+  key and value for all query heads that share it. Subgroups are merged in a
+  fixed order. An atomic sum made outputs differ between runs, which broke
+  exact snapshots. Weights are relative to the first score, which is replaced
+  only by one 2^64 times as likely: following the highest score took two
+  `exp2` and a rescaling of all sums for each position, more than half of the
+  time.
+- 16 tokens and more, with matrix units: a workgroup takes up to 128 query
+  rows of one key/value head, as many as its shared memory allows, since all
+  of them share what is read. The rows must be a multiple of the query heads
+  per key/value head (24 heads over 4 take 96): with 64 rows for every
+  shape, Qwen3.6 27B fell back to the first kernel, five times slower.
+  The sums of values stay in the matrix units, where they cannot be scaled.
+  So probabilities are taken relative to the row's first highest score, and
+  only when a score rises far above it are the sums put away in memory and
+  begun again.
+- With matrix units keys, values and queries pass through f16. Values beyond
+  65504 become infinite there, as they do in an f16 cache, and an infinite
+  value makes the sums of all tokens of its pass NaN, also of those before it.
+  Only broken inputs have such values.
+- 32 positions at a time instead of 16 halve the barriers, but were a quarter
+  slower.
+- A sparse selection with less than a quarter of the positions goes through
+  the list of blocks that any token of the workgroup chose.
 
-| Prompt | Prompt tok/s | Generation tok/s |
-|---|---|---|
-| 2K | 1480 | 52 |
-| 4K | 2173 | 51 |
-| 8K | 2094 | 50 |
-| 64K | 2007 | 39 |
-| 128K | 1663 | |
-| 256K | 1599 | 28 |
-| 1M (`--kv-cache q8`) | 512 (2047 s) | 17.5 |
+#### Gated DeltaNet
 
-Prompts of up to 2048 tokens copy every expert they use that is not in VRAM
-(about 165 of 256 per layer, 22 GB per pass) at about 25 GB/s over PCIe, so
-they are bound by the bus. Longer passes copy the same per pass, which is
-why the default pass grew from 2048 to 4096 tokens (8192-token prompts went
-from 1250 to 1560 tok/s, and 64K from 930 to 1275).
-- The routed experts leave room for the longer pass's extra temporaries
-  (`GPUOptions::prefill_tokens`): the chunk plus a merged tail, at most the
-  context.
-- The original prefetch experiment limited next-layer copies to passes
-  of up to 2304 tokens. The copy ring now permits any eligible pass.
-  The next layer can start copying once the current layer's copy is
-  complete: the rest of it would otherwise queue behind the next layer's
-  copy on the side stream (FIFO). 2048-token prompts went from 1192 to
-  1385 tok/s. For 4096-token passes it measured slower (1490 against
-  1636), though every copy was complete and none emptied the pools; the
-  cause was not found.
-- Rejected: two prefetch buffers kept and used in turn, so that a copy
-  waits only for the call that last read its buffer instead of all the
-  work queued (memory from the pool waits for that). 2048-token prompts
-  gained 2% (1420 tok/s), 4096-token ones lost 11% (1460 against 1632),
-  again with no pool emptied. Overlapping more copy with the computation
-  of long passes slows them; the cause needs a timeline profiler
-  (Fedora 45 packages no rocprofv3).
-  - Not the copies' interference: the MoE kernel for 4096 tokens took
-    11.58 ms alone and 12.20 ms beside a 300 MiB copy on the side stream
-    (`ERTLM_COPY_MIB` in `examples/moe.rs`). A 583 MiB copy alone takes
-    21.6 ms (28.3 GB/s).
-  - Not the host: it waits for the GPU about 80% of a prompt either way,
-    and starting the copies takes 0.08 s; with copies ahead at 4096
-    tokens, the waits grew by 0.7 s, so the GPU's main stream itself was
-    slower.
-  - Not the clocks: 3060 MHz with copies ahead or without, at 128 to
-    140 W under a 182 W limit.
-- Sparse block selections (Qwen4's QSA beyond about 32K positions) run on
-  the matrix kernel in list mode: `group_blocks_kernel` lists, for each
-  group of 16 tokens, the union of the blocks they chose (and their own
-  incomplete blocks), and the kernel goes through that list, 16 / block
-  blocks per tile, with each token's own mask. On a 40K prompt (rocprofv3
-  kernel times): attention 5.9 s against 9.0 s with the per-token split
-  kernel; all kernels 26.3 s against 29.6 s; 1296 against 1237 tok/s.
-  Neighbouring tokens choose different enough blocks that a group's union
-  is about five times one token's selection, so attention is still 22% of
-  the GPU's time there. With unrelated selections per token (the
-  `attention` example's hash), list mode is slower than the split kernel
-  (176 ms against about 66 ms per 4096 tokens at 64K): it pays off only
-  through the overlap real selections have.
-  - Neither the size of the group nor reading ahead changes much: 128,
-    64 and 32 rows per block took 5.42, 5.24 and 6.22 s on that prompt,
-    and reading the next tile's keys and values into registers while a
-    tile computes 6.04 s against 5.94.
-  - Nor the work around each tile: one wave per row group for head size
-    256 (no exchange of partial scores, one barrier less) took 6.10 s,
-    and that with 32 keys per step (half the barriers per key, twice the
-    reads in flight) 6.50 s. What bounds the list mode is not known yet;
-    rocprofv3's instruction and cache counters read 0 on this card
-    (only wave counts and GPU-busy work), so they cannot tell.
-  - A block per row group of 2 tokens (Strata's layout on gfx12: keys
-    straight into the matrix operands, values transposed by
-    `global_load_tr_b128`, so no shared memory for them;
-    `wmma_list_attention_kernel`) does 4.2 times fewer matrix products than
-    the 16-token union (2 tokens' union is 840 blocks at 40K, 1.6 times one
-    token's 512; 16 tokens' 3947) but reads 420 blocks of keys and values
-    per token against 250. It first measured slower (attention 6.4 to 7.0 s
-    against 5.4 on a 40K prompt). Measured again later on whole prompts,
-    after the barriers and loads around it changed, it is as fast at 8K and
-    faster from 32K on (Qwen4 35B, tok/s, 16 against 2 tokens per block):
-    8K 1805 / 1808, 32K 1675 / 1841, 64K 1544 / 1761, 128K 1326 / 1641,
-    256K 1179 / 1357. The 16-token union grows with the context (each
-    token's 512 blocks spread over more), so the list mode now takes 2
-    tokens per block wherever a token's heads tile the 16 rows. A q8 cache
-    did not help either kernel at 40K (its conversion cost more than the
-    bytes it saved).
-- The indexer's block scores run on the matrix cores in split f16
-  (x = high + low, three products per pair: close to f32, which the
-  selection needs; f16 alone picks other blocks where two scores are
-  close): 1214 to 596 ms on a 40K prompt; 64K prompts 1421 to 1501
-  tok/s, 256K 1119 to 1229.
-- The expert mover thread is joined when the GPU backend is dropped.
-  Before, it could free the GPU's context after `main` returned, while
-  the HIP runtime was being torn down: every run with a long prompt
-  (40K and more, where experts move) ended with SIGSEGV in `hipFree`
-  after printing its results.
-- Weights are read a whole Q8_0 block per thread (`QBlock`: eight 4-byte
-  words and a funnel shift, the same instructions for blocks that start
-  on a multiple of 4 or 2 past one), where that measured faster: the dense
-  products and the experts' gate/up (gate/up 276 to 192 ms per 4096-token
-  prompt). The experts' down matrices, whose rows are short, got slower
-  with it in a real pass (263 to 424 ms, not in the micro-benchmark:
-  each load instruction of a wave then covers 16 rows instead of 4), so
-  they keep runs of 8 values (`BLOCKS` in `mmq_tile`).
-- The prompt's embedding and n-gram rows are looked up on the CPU in
-  parallel, and the embedding crosses to the GPU once and is copied into
-  the streams there: 0.26 s of a 4096-token prompt before the first
-  layer (0.18 s of it the n-gram rows, looked up one token at a time)
-  became a few tens of milliseconds; 4096-token prompts went from 1660
-  to 1945 tok/s.
-- Each MoE layer still waits for the host: the router's logits come to
-  the CPU, which picks the routes and queues the experts. On an 8192-token
-  prompt that leaves the GPU idle 3.7 ms per layer (301 ms in all): 0.4 ms
-  copying the logits out, 1.35 ms of routing on the CPU, the rest until
-  the queued work starts. Routing on the GPU would remove it when every
-  expert of the layer is on the GPU (all resident or copied ahead).
-- A read under a condition (`if (in) value = load(...)`) is compiled as a
-  branch around the load followed by a wait for every read in flight
-  (`s_wait_loadcnt 0`), seen in the machine code: `QBlock::read`'s last two
-  bytes, read only for blocks 2 bytes past a multiple of 4, cost the dense
-  products and the experts 9% (1.81 to 1.64 ms for 4096 x 2048 by 4096
-  tokens, 6.3 to 5.8 ms for 2048 tokens of experts); they are now read
-  always (they are inside the block) and the value selected. Making the
-  remaining conditional reads of `mmq_tile` unconditional (a row of the
-  tile in place of rows past the end) was slower (1.72 ms): more reads.
-- Measured limits of the matrix cores on the reference card (a kernel of
-  independent matrix instructions on registers): 186 TOPS int8, 90 TFLOPS
-  f16 and bf16. hipBLASLt reaches 125 TOPS int8 and 58 TFLOPS f16 on a
-  4096 x 4096 x 2048 product (no block scales). `mmq_tile` is at 42 TOPS
-  for the same work: Q8_0's scale per 32 values costs three vector
-  instructions per result and block, which share the issue slots with the
-  matrix instructions; without them and the shared-memory reads its loop
-  runs at 100 TOPS.
-  - Set aside: the weights as f16 in shared memory (each block's values
-    times its scale, converted once per tile for all its tokens; the
-    activations as f16 rows with a power-of-2 scale per row so that none
-    overflows) and f16 matrix instructions. Without per-result scaling it
-    was 1.51 ms against 1.64 for the int8 kernel: 8%, for a second set of
-    kernels and a second quantization of the activations. Reading more
-    steps ahead, wider tiles per wave (64 x 32) and more tokens per block
-    were all slower.
-- Dropping `mmq_tile`'s per-block scaling alone (a wrong result, for
-  timing only) left a 4096 x 2048 by 2048 product at 1.33 ms against
-  1.28; dropping it together with the shared-memory reads more than
-  halves the time (above): the two together hold the matrix unit up. Reading the next step's
-  weights and activations into registers while a step computes (AHEAD)
-  took it to 1.12 ms (30.7 TFLOPS); the MoE kernels, the gate/up one
-  holding two matrices, got slower with it (6.95 to 7.7 ms for 2048
-  tokens), so they read straight into shared memory as before.
-- Profiling: rocprofv3 is not packaged for Fedora 45; it runs from AMD's
-  TheRock pip packages (ROCm 7.14) in a venv against the system's 7.2
-  runtime (`rocprofv3 --kernel-trace --stats -- ertlm bench ...`), with
-  about 10% overhead. A 4096-token Qwen4 prompt: 2.10 s of kernels in
-  2.45 s, so the GPU computes nearly all the time; dense products 25%
-  (about 30 TFLOPS on int8, some 15% of the matrix cores' peak), MoE
-  products 26%, the delta rule 12%, hyper-connections and norms 13%,
-  attention 6%, activation quantization 5%.
-- Downloads of up to 4 MiB (the router's logits) are written into the
-  pinned staging memory by a kernel (`copy_kernel`) where the platform
-  gives a device address for it, instead of by the copy engine, where they
-  waited for the expert uploads queued before them.
-- On HIP no copy goes through the copy engines (SDMA): every copy to or
-  from pinned memory is made by `copy_kernel` with 12 blocks (copy_pinned).
-  ROCm 7.2.1's ROCr (and its development branch, read on 2026-12-21)
-  reads one element past the end of a vector when HIP asks it for a free
-  SDMA engine while an engine's read pointer is in the last 7 bytes of its
-  8 MiB ring: `BlitSdma::PendingBytes` indexes `bytes_written_` with the
-  offset rounded up to 8 bytes, and the vector has one element per 8
-  bytes. HIP asks whenever a stream's copies have drained
-  (`DmaBlitManager::rocrCopyBuffer`), and no setting skips it. Fedora
-  builds ROCm with `_GLIBCXX_ASSERTIONS`, where the read aborts the
-  process: it did three times in one day of long prompts, each in an
-  expert copy of a prompt pass (`hipMemcpyAsync` from `prepare_experts`);
-  elsewhere it reads a stray word, which only steers the choice of engine.
-  Kernel copies were as fast as the copy engine at 12 blocks (prompt tok/s
-  against 1487 at 2K, 1958 at 8K, 2005 at 64K: 1494, 1941, 1966); more
-  blocks took the GPU from the products (64: 1263 and 1658), and four
-  reads in flight a thread were slower (1160, 1730). CUDA keeps the copy
-  engine, which has no such fault. Since kernels now read and write the
-  staging memory, which the host refills, HIP allocates it coherent
-  (`hipHostMallocCoherent`): memory HIP allocates by default may stay in
-  the GPU's caches between dispatches. No speed was lost (2K, 8K, 64K:
-  1500, 2003, 2015 tok/s). Only the staging memory: when all pinned memory was
-  allocated so, generation after a 1M prompt fell from 17.5 to 1.46 tok/s,
-  the GPU reading the indexer's keys (kept in pinned memory at that length)
-  uncached over PCIe on every step. A copy whose ends are equally misaligned copies
-  bytes to a 16-byte boundary, then 16 at a time, instead of byte by byte.
-- Pinned expert prefetch validates all source and destination ranges before
-  submission. One side-stream wait and one completion event cover the
-  entire layer's batch. A file slice crossing host registration boundaries
-  is still issued as separate transfers in address order. This amortizes
-  runtime calls and events while keeping the dependency on the last reader
-  of the copy slot.
-- The key/value floor stays as it was. Adding the extra temporaries to it
-  as well put more of a 64K cache in host memory (913 instead of 1274
-  tok/s), and passes of 4096 tokens ran at 64K and 256K without it.
+Few tokens run one after another with the state in registers. From 32 on,
+chunks of tokens are solved together (the chunkwise form of Yang et al.,
+"Gated Delta Networks", 2024), in two kernels:
 
-Strata (engine 0.1.83, its installed Qwen4 profile: the same UD-Q8_K_XL
-file, int8 key/value cache, 32768 cache cells kept in VRAM, a 512 MiB
-reserve, passes of 4096, two to three guessed tokens per step), measured
-on the same machine through its server (prompt lengths are Strata's
-token counts, chat template included):
+- `prepare_chunks` computes what depends on the tokens alone, the small
+  triangular systems, for all chunks at once.
+- `delta_by_chunk` carries the state through them. Its chunks must follow each
+  other and few workgroups have work, so what counts is how long one takes. A
+  workgroup is a single subgroup that holds half as many columns as it has
+  lanes, each lane some rows of all of them. Sums over the rows go through the
+  lanes by halves (`ChunkPlan::sums`): each lane ends up with the sum it needs,
+  for a fifth of what giving all sums to all lanes costs. There is no shared
+  memory and no barrier.
 
-| Prompt | Prompt tok/s | Generation tok/s |
-|---|---|---|
-| 4.8K | 1634 to 1923 | 44 to 54 |
-| 9.5K | 2413 to 2530 | 54 to 59 |
-| 19K | 2692 to 2752 | 52 to 57 |
-| 65K | 2748 | 46 |
-| 248K | 2431 | 45 |
+4096 tokens of 16 heads on the RX 9060 XT: 4.2 ms, against 7.8 with shared memory
+and one kernel, and 6.3 with the former one on matrix units. Two thirds of the gain
+came from reading without bounds checks, each of which made the next read wait. Chunks
+have 8 tokens, on Apple's GPUs 2: longer ones need more registers than an M5 has.
 
-So Strata reads prompts 1.2 to 2.2 times as fast; generation is about
-level at short contexts and faster at long ones. Strata's own log shows
-how it gets there:
-- Per 4096-token pass and layer, about 37 ms against ErtLM's 61.
-- Its prompt speed rises with length (more passes over the same copied
-  experts), where ErtLM's stays flat from 4K: ErtLM is bound by its
-  computation, not the copies.
-The gap is in the per-layer work of long passes. A kernel trace of an 8192-
-token prompt (4.03 s of kernels): the int8 products (dense and experts)
-44%, element-wise kernels (quantization, hyper-connection mixing and
-combining, norms) 25%, attention 13%, the delta rule 13%; at 64K, attention
-26% of 39 s. The element-wise kernels already run at 245 to 280 GB/s, near
-the card's bandwidth: only fusing them (a residual combined, normalized and
-quantized in one pass) would cut their traffic, by about a third, which
-needs a "prepared input" type in the Backend trait. The routed experts run
-at about 17 TOPS against the dense products' 37, partly because their
-tiles of 64 tokens are part-filled (4096 tokens x 8 / 256 experts: 128 per
-expert on average).
+#### Memory
 
-None of these ran out of memory. Before the changes recorded under Caches
-and Attention, the same 256K prompt ran at 213 tok/s. The model file fills
-most of the RAM, so the first run after another model reads experts from the
-SSD and is slower (623 instead of 930 tok/s at 64K).
+- Temporaries are pooled by size class; weights are cut from chunks of
+  256 MiB; experts lie in blocks that can be given up.
+- What is free on a card is what its driver says (`GPU::memory`), which knows
+  about other programs. `GPU::MARGIN` stays free. Past the card's memory
+  nothing fails: the driver moves buffers to the host, and kernels that read
+  them slow down several times. A limit (`--gpu-memory`) counts what every
+  `GPU` on the device allocated, dropped buffers until the work that uses them
+  is over. Where the device uses the host's memory only the limit counts: what
+  Metal recommends unless one is given.
+- With Vulkan, Mibri takes 64 MiB (`GPU::BLOCK`) from the driver at a time for
+  buffers of up to half of that, and a block goes back only when all of it is
+  free. So blocks of experts that are smaller are sized to fill one, and are
+  allocated in the opposite order of being given up.
+- Where the GPU uses the processor's memory, weights are read from the mapped
+  model file (`GPU::register`). Tensors that share a page are each imported
+  whole. Where the driver cannot import files, they are copied.
+- On cards, drivers may refuse to pin the pages of a file (Mesa's RADV takes
+  only anonymous memory). Experts are then copied ahead by a thread through
+  a few buffers of host memory (`GPU::stream_behind`), while the GPU works
+  on the layer before: as fast as from pinned pages (2048-token prompts on
+  Qwen4 35B: 1330 tok/s; 709 with staging memory meant for reading back,
+  which the host writes at a third of the speed).
+- Memory from the pool may still be used by queued work of the buffer that had
+  it before. The main queue orders that by itself; a copy on the second queue
+  waits for it (`DeviceBuffer::since`), whatever event the caller gives.
+- What this program holds of a device counts for every `GPU` opened on it, so a
+  target model leaves room for its draft.
+- Work that was handed to the device and failed is lost, and what depended on it
+  is not known: every later operation reports the failure.
+- A buffer dropped while a copy on the second queue still writes it goes
+  back to the pool, but the main queue waits for that copy first.
 
-CUDA builds share the source. They have not run on NVIDIA hardware; they
-run on the reference card through ZLUDA (v7-preview.25), which takes CUDA
-programs to HIP, and every test passes there. How:
-- ZLUDA ran CUDA 12.9's runtime; with 13.5's, `cudaGetDeviceCount` crashed.
-  NVIDIA's redistributable archives (`cuda_nvcc`, `cuda_cudart`,
-  `cuda_cccl`) unpacked into one directory need no installer.
-- nvcc 12.9 refuses host compilers newer than gcc 14 or clang 19; a
-  conda-forge gcc 14 served (`NVCC_APPEND_FLAGS="-ccbin .../g++"`).
-- `CUDA_PATH=<that directory> ERTLM_CUDA_ARCH=sm_86 cargo build --features
-  cuda`, run with `LD_LIBRARY_PATH=<zluda>:<cuda>/lib`. ZLUDA compiles the
-  PTX (sm_86 also embeds compute_86 PTX); it cannot run NVIDIA machine code.
-- Two faults that only CUDA builds have came to light: `delta_chunk_kernel`
-  declared 61 KB of shared memory, past the 48 KB CUDA allows statically
-  (HIP allows 64), and is now dynamic shared memory with the attribute
-  raised; two static helpers declared with C++ linkage were defined inside
-  the C interface's block, which gcc (nvcc's host compiler) refuses and
-  clang accepted.
-- The Q8_0 products (dense, and the experts' tiled kernels) have a CUDA
-  form of `mmq_tile` on the int8 matrix instructions (`mma.sync`
-  m16n8k32, compute capability 8.0 and later; `c->mma`), with the RDNA 4
-  form's tile, shared-memory layout, loading code and scaling. ZLUDA
-  translates that instruction, so the tests check it on the reference
-  card. Whether experts take the tiled kernels is asked per type
-  (`ertlm_gpu_tiled_experts`): on CUDA only Q8_0 has them.
-- The f16 products of many tokens (`mmh_gemm_kernel`, other weight types
-  than Q8_0) have a CUDA form on `mma.sync` m16n8k16 with the same tile,
-  loading and scaling: Qwen3.6 27B Q4_K_M through ZLUDA, 2048-token
-  prompt 79 to 174 tok/s.
-- List-mode attention (sparse selections, 2 tokens per block when a
-  token's heads fill 16 rows) has a CUDA form,
-  `mma_list_attention_kernel` (m16n8k16: the scores' result fragments are
-  P's first-operand fragments as they are; keys and values through shared
-  memory): Qwen4 35B through ZLUDA, 32K prompt 979 to 1021 tok/s. The test
-  of paged attention now also runs 8 query heads per key head, the case
-  list mode takes per row group (on HIP and CUDA), which it did not cover
-  before. The indexer's split-f16 scores have a CUDA form too,
-  `mma_index_scores_kernel` (m16n8k16; the same tiles, halves and order of
-  the three products as on gfx12): with it and the hyper-connection norm
-  fused into the combine, Qwen4 35B through ZLUDA, 8K prompt 1077 tok/s,
-  32K 1127 (from 1021). The 16-token kernel's dense mode (positions in
-  order, the selection covering every block, as up to 2048 positions) runs
-  on CUDA through the same `mma_list_attention_kernel` without a list, 16
-  rows a block instead of 128 (a CUDA kernel of 128 rows was not written):
-  2K prompt 828 to 972 tok/s, 8K 1053, 32K 1123.
-- Speeds through ZLUDA (not those of NVIDIA hardware): Qwen3.5 0.8B Q8_0,
-  512-token prompt 947 tok/s with the plain kernels, 1322 with the int8
-  ones, generation 208 (HIP: 4439 and 191); Qwen4 35B, 2048-token prompt
-  263, then 698 with the dense int8 products and 828 with the experts'
-  too, generation 35 (HIP: 1482 and 43).
-- One run of the whole test suite through ZLUDA ended with a segmentation
-  fault in the Qwen4 tests; eight runs since (three of the whole suite,
-  five of those tests) passed. Not explained.
-- A build for an architecture without the matrix instructions
-  (`ERTLM_CUDA_ARCH=sm_75`) run on the same card, which reports a
-  capability of 8 or more through ZLUDA: the probe of `ertlm_gpu_create`
-  turns the matrix kernels off and every kernel test passes. Before the
-  probe, 7 of the 17 kernel tests failed there with wrong results (dense
-  products, the hyper-connection mix, routed experts, paged attention and
-  the indexer): the launched kernels had no bodies.
-- The setup, for the next time it is needed (2026-12-23: nvcc 12.9.86
-  from `redistrib_12.9.1.json`, ZLUDA v7-preview.25, conda-forge
-  `gxx_linux-64` 14): unpack the three archives over one directory, then
-  `CUDA_PATH=<dir> NVCC_APPEND_FLAGS="-ccbin <gcc14>/bin/x86_64-conda-linux-gnu-g++"
-  ERTLM_CUDA_ARCH=sm_86 cargo test --features ertlm/cuda`, with
-  `LD_LIBRARY_PATH=<zluda>:<dir>/lib` for running.
+#### Where the CPU's and the GPU's results differ
+
+An expert may run on the CPU in one call and on the GPU in the next. Both
+round differently (8-bit activations on the CPU by default), so close
+decisions can depend on where experts were. The former kernels repeated the
+CPU's AVX2 order of additions for short Q8_0 products to avoid this. One
+source for every device cannot, and the guarantee held only for some sizes
+and types. `--exact` makes the CPU's side f32.
+
+#### Measurements behind the placement of experts
+
+These were made before the kernels were written with Mibri, on the RX 9060 XT
+through HIP (the code at commit 8a6f984, whose kernels the names in them
+refer to). What they decided is the engine's and still holds: what is
+copied when, what gives way to what, and how long passes are. The absolute
+speeds are those of the kernels of that time.
 
 Generation, and how to measure it. `ertlm bench` prompts with a fixed
 pseudo-random token sequence and decodes greedily; what it generates then
@@ -1284,109 +773,6 @@ experts (`cargo run --release --example experts`, one token, their pages
 mapped) read their weights at about 35 GB/s, near what the RAM gives, so
 they are not what to speed up either.
 
-Passes of 8192 prompt tokens instead of 4096 now fit in the default
-reserve: a 16K prompt ran at 1659 against 1527 tok/s, but a 64K one at
-1367 against 1561, so the default stays 4096.
-
-The chunked delta rule (`delta_chunk_kernel`, 12% of an 8K prompt's GPU
-time, 1 TFLOPS) is bound by its serial path from chunk to chunk, one block
-per value head (32 blocks): splitting each head's state columns between
-blocks (each recomputing the chunk's small matrices) took it from 506 to
-1394 ms; computing the parts that do not depend on the state for all
-chunks at once beforehand (as the chunked gated delta rule of the
-flash-linear-attention kernels does) to 494. What remains serial is the
-state's products (K S, Q S, the update), as scalar multiply-adds over
-shared memory. `delta_chunk_wmma_kernel` (gfx12, 128 x 128 heads) puts them
-on the matrix cores: each of 8 waves holds 16 columns of the state in the
-matrix result's layout, which on gfx12 is also the second operand's, so
-K S, Q S, d = tb (V - exp(g) K S), o = exp(g) Q S + p d and the update
-are all products within a wave, each with split f16 operands (three
-products, close to f32, as the state carries its rounding from chunk to
-chunk). 506 to 252 ms on an 8K prompt, 4.06 to 2.03 s on a 64K one; the
-test against the token-by-token kernel holds.
-
-That saving shows in the GPU's time (64K: 39.0 s of kernels before the
-2-token attention and this, 32.4 s after) more than in the prompts' (64K:
-1761 to about 1755 tok/s, 37.3 s): the GPU waits about 5 s of them. Not
-for the experts' copies (copying the next layer's ahead also for passes of
-4096 tokens, with its memory always there: 8K 1976 to 2000 tok/s, 64K 1912
-to 1856, so `AHEAD_TOKENS` stays 2304), and the
-host's work after each layer's routing wait is about 1.6 ms (routes 1.1 to
-1.7 ms for 4096 tokens, the rest 0.4), about 1 s in all. rocprofv3's trace
-inflates every wait for the host (9.5 ms per layer at 64K under it), so
-it cannot tell where the rest goes. HIP's own log (`AMD_LOG_LEVEL=3`)
-could: a 64K prompt made 4945 `hipMalloc` and 4945 `hipFree` calls. The C
-side keeps freed temporaries for reuse up to `CACHE_BYTES`, at that time
-256 MiB, which a 4096-token pass's temporaries of tens of megabytes each
-outgrew:
-they were freed and allocated again in every layer, and a free waits for
-the device while the host queues nothing. With 1 GiB (4 GiB measured the
-same): 4K 1938 to 2076 tok/s, 8K 1837 to 1977, 64K 1755 to 1913, 256K
-1357 to 1525; 2K unchanged (bound by copying the experts over the bus). At
-2K, leaving the experts the GPU does not hold to the cost-based share
-between the CPU and copies (no copy ahead below 4096 tokens) took 1482 to
-460 tok/s; a context of 4096 (less key/value room set aside, more
-experts in VRAM) 1489 to 1522; a reserve of 1.5 GiB 1033 (the pass's
-temporaries then push the experts' copies out).
-
-Dense prompt attention (`wmma_attention_kernel` without a mask, below the
-sparse selection's lengths) is 13% of an 8K prompt's GPU time at about 1
-TFLOPS: its thread trace shows barrier waits 29%, waits for global reads
-34%, for shared memory 12%, the matrix instructions 2.4%. Reading the next
-tile into registers while a tile computes, with barriers that order shared
-memory only, took it from 521 to 505 ms: a tile of 16 keys gives each wave
-16 matrix instructions between barriers, plus the exchange of the two
-waves' partial scores and the values' transposition into shared memory
-one f16 at a time. A kernel with more keys per tile (as flash-attention
-kernels take 64 or more) is what it needs. (Below about 4 times the
-selection's positions, Qwen4's attention is this kernel with the
-selection's mask, skipping the tiles no token of the block selected: at
-8K, with 2048 of 8192 positions selected per token, most of them.)
-- A first such kernel, set aside: 32 keys per step, two waves per row
-  group (each with all 256 query dimensions and half of the outputs', so
-  no partial scores to exchange; all of the outputs did not fit the 256
-  registers), keys and transposed values in shared memory, P through
-  shared memory into the first operand's layout. It was slower: 1182 ms
-  against 514 on an 8K prompt without skipping, 1607 with the same
-  skipping as the kernel above (whose check, per 32 positions for the
-  rows' 8 tokens, cost more than it saved). Its registers were at the
-  limit (256, some spilled), and the values' transposition and P's trip
-  through shared memory are per element.
-
-With the attention of 2 tokens per block (above), an 8-bit key/value
-cache: 128K 1677 against 1641 tok/s, 256K 1531 against 1357, generation
-8 to 12% faster.
-
-An 8-bit key/value cache (`--kv-cache q8`) on the same model: at 64K no
-faster (1575 against 1561 tok/s, generation 44 against 45), at 256K 4%
-faster (1298 against 1243) and generation 12% faster (47.0 against 42.1):
-attention there reads its keys and values at about 123 GB/s, from memory
-rather than the caches. The default stays f16, which keeps the keys and
-values as the model computes them; q8 is the user's choice of speed over
-that.
-
-#### Keeping short expert jobs consistent across the host and GPU
-
-An expert can switch between a cache slot, a streamed copy and host
-memory on successive calls. For short Q8_0 products of whole blocks,
-in groups of 16 output rows, the GPU assigns eight lanes to a row.
-It follows the AVX2 reduction and x86 activation polynomial. Each product
-in the polynomial rounds before the next addition, including on HIP.
-The gate, up and down projections remain in router order when the
-CPU contributes only some rows. One upload contains the weights, a
-one-based index for each host result and the host rows. Zero denotes a
-device row. The additional staging is limited to a quarter of the stream
-budget and at most 64 MiB. Larger batches retain the per-token host sum.
-
-With matrix cores and AVX2, up to eight short misses of at most four
-tokens each can run directly on the CPU. For longer jobs beyond the
-short kernel or compacted floating-point weights, pinned copies that
-fit a stream slot use the GPU representation. This removes two sources
-of cache-dependent variation. Different weight representations, fallback
-paths, architectures and long tiled products can still round differently.
-
-#### Earlier measurements of expert placement
-
 Generation's experts (measured on Qwen4 35B, two tokens a call, ordinary
 text at about 39 tok/s): 73.5% of the experts a layer uses are on the GPU;
 the rest, about 3.4 a layer (11.7 MB), are shared by share_misses between
@@ -1403,109 +789,6 @@ bandwidth from the misses that follow, which together cost what the
 right guesses save. Guessing the experts the previous step's layer used
 (the same layer, one token before) covers only 26% of the misses.
 
-Where the int8 product kernel waits (ATT thread trace of mmq_gemm_kernel,
-12288 x 2048 by 4096 tokens): 57% of its cycles in waits for memory reads,
-22% at barriers, the matrix instructions under 2%. Dropping the scales'
-multiplications (wrong results, to time them) made it slower (5.04 to
-6.87 ms): the conversions and scales are not what bounds it. The weights
-read ahead were waited for as soon as they were read, to join the block's
-unaligned words (v_alignbit) inside a branch around a conditional read;
-reading the raw words without a branch (blocks outside the matrix read
-from a valid one and zeroed) and joining them when stored moved the wait
-to the widening of the 16-bit scale and tail reads, at the same speed
-(5.07 ms). Reading those as 32-bit words would read 2 bytes past a
-matrix's last block, so it was left there.
-
-Blocks of 128 tokens for the dense int8 products of at least 1024 rows
-(mmq_gemm_kernel; 64 before, and still for fewer rows and for the
-experts' tiles): llama.cpp's int8 kernel, built for gfx1200, ran 4096 x
-14336 by 512 tokens at 46 TFLOPS against this kernel's 33.5 in blocks of
-64, and its blocks take up to 128 tokens. In blocks of 128: 12288 x 2048
-by 4096 tokens 5.04 to 4.55 ms, 8192 x 2048 3.43 to 3.10, 2048 x 4096
-1.99 to 1.77, 4096 x 2048 1.85 to 1.66, 4096 x 14336 by 512 1.80 to 1.57;
-260 x 8192 1.26 to 1.63 (three row tiles and half the token blocks leave
-the GPU idle), hence 64 for fewer rows. Prompts: 8K 2045 to 2065 tok/s,
-32K 2283 to 2342, 64K 2232 to 2290, 256K 1815 to 1850. (Measured with
-the page cache settled: with the 58 GiB model in 64 GiB of RAM, a build
-beforehand left kswapd re-reading it, and runs varied from 1599 to 2063 at
-8K.) A long pass waits for the expert copies only when it must give memory
-up: waiting at every layer's start made 8K 1985.
-
-The experts' tiles in 128 tokens too (set aside): the experts' example
-(256 Q8_0 experts of 2048 -> 512, top 8) at 4096 tokens 9.31 to 10.56
-ms, at 16384 35.8 to 34.5 (22 to 24 TFLOPS either way, half the dense
-products'): an expert of a pass has a few hundred tokens, and the larger
-tiles are mostly empty.
-
-The experts' int8 kernels read ahead (set aside): a thread trace of
-mmq_moe_gate_up_kernel put 57% of its time in waits for memory reads and
-11% at barriers; reading the next step ahead (AHEAD) left the example at
-9.20 ms for gate and up (from 9.31) and 9.19 with the down products too,
-16384 tokens 36.2 and 34.6 (from 35.8): no clear gain. (Gate and up read
-ahead since the rework below, where it gained 3%.)
-
-Two sets of the int8 kernel's shared memory used in turn (one barrier a
-step instead of two; set aside): 12288 x 2048 by 4096 tokens 5.04 to 5.46
-ms, 4096 x 2048 1.85 to 2.01 (twice the shared memory, fewer blocks on a
-compute unit).
-
-The int8 products' launch order (set aside): with the token tiles first
-(each row tile's weights reused by consecutive blocks, the activations
-read again per row tile) instead of the row tiles first, 12288 x 2048 by
-4096 tokens went from 5.04 to 6.71 ms, 260 x 8192 from 1.26 to 1.76 ms
-(weights cold, a new copy each call). The f16 path (mmh_gemm_kernel with
-its per-call conversion) ran the same shapes at 18.7 to 21.8 TFLOPS,
-against 35 to 41 for the int8 kernel.
-
-The experts' int8 kernels, reworked. A 16384-token prompt spent 1.9 s of
-its 8.4 in mmq_moe_gate_up_kernel and mmq_moe_down_kernel, and the down
-products, half the gate and up products' work, took the longer (about 5
-TFLOPS in the model). Thread traces put 80% of the down kernel's time in
-waits for memory reads and at barriers, the matrix instructions at 2%.
-Four changes, measured on the experts' example (256 Q8_0 experts of 2048
--> 512, top 8; at 16384 tokens gate and up 15.3 ms, down 18.65 before):
-- The results go to `store` through shared memory, 16 tokens at a time
-  (MMQShared: the bytes of the steps' weights and activations, free after
-  the last step, so no more shared memory): each wave used to store one
-  value per thread, 32 tokens' rows apart, a cache line per thread; now
-  neighbouring threads store neighbouring rows of one token. Down 18.65
-  to 13.73 ms; every mmq_tile kernel stores this way (dense 12288 x 2048
-  by 4096 4.55 to 4.48 ms).
-- The down products read their weights a whole Q8_0 block per item, as
-  the others do: 13.73 to 12.74 ms. (Runs of 8 values had measured faster
-  while the stores were scattered.)
-- The experts' grids put the row tiles first: the blocks of one tile of
-  tokens run together and read its activations from the cache, where
-  each row tile's blocks read them from memory again (16 times for the
-  down products' 2048 rows). Down 12.74 to 8.79 ms, gate and up
-  unchanged. (The dense products keep the token tiles second; see the
-  launch order below: there, each row tile's weights are the larger
-  input.) The tiles are taken in turn along the grid's second dimension,
-  so a list longer than GRID_Y_MAX still runs whole.
-- The compiler is held to registers that leave room for 8 waves a SIMD
-  for gate and up, 12 for down (MMQ_WAVES; AMD only): left to itself it
-  took 240 and 142 registers, 6 and 10 waves, and needed 126 and 95 with
-  nothing spilled. Gate and up 15.2 to 13.4 ms, down 8.94 to 7.99. Gate
-  and up then read the next step ahead (AHEAD): 13.4 to 13.0 ms.
-In all, 16384 tokens 35.6 to 22.9 ms (23 to 36 TFLOPS), 4096 9.24 to
-6.8, 2048 5.79 to 4.61, 1024 4.31 to 3.95. In the model, the two kernels
-took 1.15 s of a 16384-token prompt instead of 1.9, and prompts (page
-cache settled) ran at 8K 2223 tok/s (from 2065), 32K 2533 (from 2342),
-64K 2455 (from 2290); generation unchanged (2K, 200 tokens: 57.4). The
-README's table, measured again afterwards (one run each, prompt / 200
-tokens): 2K 1483 / 57, 8K 2225 / 59, 32K 2518 / 55, 64K 2460 / 41, 128K
-2045 / 45, 256K 1959 / 36, 1M (q8) 1021 / 15.5 over 64 tokens. The
-generation figures at 64K and 1M lie within the spread seen before these
-changes (1M 15.9 to 18.0), which touched only the prompts' kernels.
-Tried with these and set aside:
-- Steps of 128 columns for gate and up (twice the shared memory, fewer
-  blocks at once): 13.4 to 18.0 ms.
-- Reading ahead in the down products: no change (8.02 against 7.99 ms).
-- The same register bound for the dense products (10 and 14 waves): they
-  spilled, and 12288 x 2048 by 4096 went from 4.48 to 6.15 ms.
-- The hyper-connection mix (mmq_up_mix_kernel with 4 streams) is held to
-  4 waves by its 50 KB of shared memory, not by registers: left as is.
-
 Long prompt passes with memory the experts give up. Passes longer than
 4096 tokens ran faster on Qwen4 35B (with a reserve large enough for
 them: 8192 tokens and 4 GiB, 16384 and 6.5 GiB: 8K 2272 and 2270 tok/s,
@@ -1519,7 +802,7 @@ and longer passes take the rest from the experts while they run:
   (ExpertCache; four a layer), not from the weights' arena, so that a
   block can be freed whole. An allocation that does not fit calls a
   reclaimer (GPU::set_reclaim), which gives up blocks, one from each
-  layer in turn, the least used layers first (GPUExperts::give_up), plus
+  layer in turn (GPUExperts::give_up), plus
   2 GiB, since a pass that runs short again waits for the GPU at each
   allocation. Whole layers given up first ran at 1193 tok/s at 64K: a
   layer with no expert on the GPU copies all of them for each pass.
@@ -1533,8 +816,8 @@ and longer passes take the rest from the experts while they run:
 - Calls of up to 8 tokens (generation) take a given-up block again when
   there is room for it, after giving back what the passes left (the copy
   ring's buffers, large pooled temporaries; without that, 135 of 171
-  blocks came back and generation stayed at 52 tok/s instead of 59), and
-  fill all its slots at once (the counts choose the experts) rather than a
+  blocks came back and generation stayed at 52 tok/s instead of 59), one
+  block a call and layer, and fill all its slots at once (the counts choose the experts) rather than a
   few per rebalancing.
 - The length of each pass is the model's (Sequence::pass_tokens) unless
   `--prefill-chunk` is set: Qwen4 asks the backend for up to 16384 tokens
@@ -1555,164 +838,6 @@ needs a short call's routes; a 1M prompt had run out of memory); a refill
 could make other layers give theirs up with a reserve under the
 allocation margin (it now keeps the margin too); a move that failed part
 way counted as done.
-
-Compared with Strata through the same OpenAI-compatible API on the same
-machine (Strata 0.1.83 with the user's preset for this file: int8 cache,
-32768 cache positions in VRAM, a 512 MiB reserve, three guessed tokens;
-ErtLM with `--kv-cache q8 --gpu-kv-positions 32768` and its defaults
-otherwise; a 43-token request for a long essay, 512 tokens at temperature
-0, then 14.6K and 60K-token summaries):
-- Strata: essay 48.0 and 51.9 tok/s; prompts 2506 and 2650 tok/s, then
-  37 and 42 tok/s for the short answers.
-- ErtLM: essay 41.8 to 48.1; prompts 1986 to 2118 and 2150 to 2177; then
-  31 to 35. With ErtLM's default cache (f16, all 256K positions planned in
-  VRAM) the essay ran at 35 to 39, the experts having less room.
-- The short answers after a long prompt ran at 18 to 20 tok/s while a
-  given-up block came back one per call; taking every block back at the
-  first call of the answer and filling its slots at once made it 27 to
-  35. Then a long prompt right after such an answer found the layers busy
-  with those copies and could not take their memory (out of memory with a
-  1.5 GiB reserve): a long pass now waits for the copies asked for
-  (finish_moves, at most 10 s) before giving memory up.
-- Guessing more tokens with a probability gate (stop guessing at a guess
-  the prediction block gives less than 0.5, as Strata's `--spec-min-p`;
-  set aside): the essay at 42.9 to 46.9 tok/s with one guess, 39.3 to 44.9
-  with two, 37.8 to 41.9 with three. Each guess reads the output matrix
-  (540 MB) once, so a second guess costs about as much as it saves even
-  when it is kept. Over 600 tokens
-at 64K, generation ran at 56.3 tok/s against 59.1 with passes of 4096
-(the experts come back as the answer goes), and prompt and answer
-together took 40.4 s against 42.6.
-
-hipBLASLt on bf16 weights kept as they are (`--gpu-full-weights`, set
-aside): with the weights cold (a new copy each call, as in a pass over 41
-layers) and the activations rounded to bf16, 12288 x 2048 by 4096 tokens
-took 4.20 ms against the int8 kernel's 5.04, but 2048 x 4096 2.69 against
-1.99, 260 x 8192 1.72 against 1.26, 8192 x 256 0.85 against 0.82 (twice
-the bytes of Q8_0 to read; the 57 to 64 TFLOPS below were measured on one
-matrix the caches held). Prompts with it: 826, 1611, 1822 tok/s at 2K,
-8K, 64K, against 1500, 2003, 2015 with the default Q8_0 weights (the
-bf16 weights also leave less room for experts).
-
-hipBLASLt for the dense products (set aside): on the reference card
-(ROCm 7.2's hipBLASLt, f16 or bf16 operands, f32 sums) Qwen4 35B's dense
-shapes by 4096 tokens ran at 57 to 64 TFLOPS against the int8 kernel's 33
-to 41, and 28 to 30 against 14 to 18 on the narrow ones (260 x 8192, 8192 x
-256); its per-row alpha (a vector on the device) works on gfx1200 at the
-same speed. Used as Strata does, each weight decoded into f16 rows (a power
-of 2 per row) right before its product and the activations into f16 (one
-power of 2, from their largest magnitude), it lost: 12288 x 2048 took 4.5
-ms against 5.0 for the int8 kernel and 3.6 for hipBLASLt alone, 260 x 8192
-2.17 against 1.27 (reading 4096 x 8192 f32 activations twice, for their
-largest value and to convert them, writing them as f16), and prompts went
-from 1480 to 837 tok/s at 2K and 2094 to 1612 at 8K. The operands would
-have to be f16 already (the activations made so by the kernel that writes
-them, the weights kept as f16, twice Q8_0's memory) for its speed to show.
-
-Dense f32 projections stay in f32. A half conversion of two similar
-scores can change which routes or sparse blocks are selected. The
-DeepSeek 4.1 regression fixture covers that effect over 140 tokens.
-
-Products of many tokens for weight types other than Q8_0 and f32 (`mmh_gemm_kernel`):
-- Before, they ran on `wmma_tile`, which decodes each tile's weights to f16
-  in shared memory, once per tile of 64 tokens (32 times for 2048 tokens),
-  and converts the activations to f16 there. Qwen3.6 27B's Q4_K/Q5_K/Q6_K
-  products ran at about 12 TFLOPS, and f16 weights at 15 (4096 x 2048 by
-  4096 tokens).
-- The general path decodes the weights and activations once per call
-  into temporary f16 rows (`half_rows_kernel`), each row
-  divided by a power of 2 that brings its largest magnitude into
-  [2^13, 2^14): no value overflows f16, and large and small rows alike keep
-  f16's precision (the scale is multiplied back into the f32 result).
-  Scaling only rows above 2^14 was the first version: a test with
-  activations of 1e-6 found it 120% off (f16 subnormals), now within 1e-3.
-  A row below about 2^-114 would need a factor past f32's range; it is
-  scaled as far as f32 goes (`half_exponent`).
-- On RDNA 4, Q4_K, Q5_K and Q6_K use just the scales from this first
-  pass over weights. Starting at 16 tokens the product kernel expands
-  eight codes at a time directly into its shared tile, reusing the
-  activation rows. A 17408 by 5120 projection saves 170 MiB of
-  temporary f16 storage. The tile spans 32 or 64 tokens for shorter
-  prompts and usually 128 after that. Whole 256-token tiles amortize the unpacking
-  across more values on Q4_K and long Q6_K batches.
-- On CUDA the packed K-quant path uses 64-token tiles for short
-  prompts. From 96 tokens a warp can compute a 64 by 32 output tile
-  using prearranged m16n8k16 fragments. The input interleaves pairs of
-  columns eight apart. Each weight band needs at most 192 MiB before
-  allocator rounding. Each product consumes the band on the same stream
-  before the next one reuses its space. A failed allocation selects the
-  direct packed product before launching any kernel. A runtime probe
-  checks the compiled matrix instructions on both backends before
-  enabling split rows.
-- Each immutable K-quant matrix can keep its row scales in the remaining
-  space of a persistent device allocation. This also works when each
-  prompt copies the same trailing rows from the host. The first successful
-  packed call initializes the scales on the compute stream. Subsequent
-  calls read them on that stream, skipping the weight scan. A mutex
-  serializes the host decision and enqueue, including the first use from
-  different threads. Without room in the arena, the scale pass still
-  works with temporary storage. Both CUDA layouts share the same scales.
-  The cache never allocates a new slab.
-- The general path starts at 256 tokens on RDNA 4 and at 64 with the
-  compiled SM80 instructions. An out-of-memory result on either
-  temporary selects a smaller kernel. Other errors are reported.
-  Each step reads 64 columns on HIP (32 for the largest Q4_K tile)
-  and 16 on CUDA. Blocks visit the token tiles of four adjacent weight
-  tiles before moving on so that most of those reads reuse cache lines.
-  A shorter final group has its actual width. The order of additions
-  within each result stays the same.
-- `wmma_tile` converted the activations to f16 without any scale (values
-  past 65504 infinite, tiny ones in f16's subnormals). The dense products
-  now compute each row's power of 2 first (`row_scale_kernel`) and apply it
-  as they convert. The experts' kernels of other types than Q8_0 still
-  convert unscaled.
-- When the temporary memory for the f16 weights cannot be had, the product
-  takes `wmma_tile`, which needs none.
-- The general tile is 128 rows by 128 tokens (f16 weights are twice Q8_0's bytes,
-  read once per tile of tokens): 4096 x 2048 by 4096 tokens took 2.99 ms
-  of the product kernel with tiles of 64 tokens, about 2.05 with 128 (29
-  TFLOPS with the conversions, 25 to 29 on the 27B's shapes); 256 gained
-  nothing more. 27B prompts: 199.5 to 283 tok/s.
-- Untiled Q8_0 stays on the int8 kernel (38 TFLOPS on the same shape).
-
-Pinned host memory (`GPU::register`): matrices and experts that share a page
-at their ends each pin it. HIP reported success for a range that shares
-pages with one pinned already, then unpinned the shared pages with the
-first, after which copies from the second failed ("invalid argument"; seen
-when a test pinned every matrix of a small model). So the GPU keeps the
-ranges it pinned with a count of the registrations using each: a
-registration pins only the pages no other one has, pages are unpinned with
-their last user, and a copy from a registration is split where its source
-crosses from one pinned range to the next (HIP refused a source spanning
-two). Dropping a registration still waits for the copies from it. Refusing
-overlapping ranges instead (the first fix) left the experts' tensors, which
-meet at shared pages, without their pinned memory.
-
-Profiling the matrix kernels' instructions: hardware counters other than
-waves and busy cycles read 0 on RDNA 4 with rocprofv3 (a known limitation
-of the current ROCm releases, not a privilege one). Its thread trace works
-without root: `rocprofv3 --att --att-library-path DIR` with DIR holding
-`librocprof-trace-decoder.so` (TheRock's `_rocm_sdk_core/lib` ships it
-versioned only, so a link of that name is needed; without it rocprofv3
-aborts with "Error loading decoder: 37" and then hangs in its signal
-handler, so run it under `timeout -k`). It gives every instruction's issue
-time and stall cycles per wave. `mmq_gemm_kernel` (4096 x 2048 by 4096):
-barrier waits 21%, waits for global reads 21%, for shared memory 18%, the
-matrix instructions themselves 3%. Tried on that evidence, all no faster
-and reverted:
-- Steps of 128 columns instead of 64 (half the barriers): 1.78 to 1.76 ms,
-  experts 5.77 to 5.66 ms (within noise for the dense products).
-- Decoding each Q8_0 block only when stored to shared memory, after the
-  step's computation (the funnel shift on a value just read made the code
-  wait for the read there): the read words held as an array went to
-  scratch memory (2.8 ms); held as vectors, 1.80 ms.
-- Barriers that order only shared memory (`__syncthreads` also waits for
-  global reads, which ends reading ahead): no change, because the prefetched
-  values are copied between registers at the loop's back edge, which waits
-  for them anyway.
-- Reading the rows past the last in place of a branch: 1.78 ms, experts
-  6.07 ms (more reads).
-- Tiles of 256 rows (64 per wave, 154 registers, none spilled): 2.53 ms.
 
 Routing the experts on the GPU, for prompt passes (from
 `PREFETCH_TOKENS`) when every expert of the layer is on the GPU (resident or
@@ -1744,13 +869,24 @@ prompt). What made it pay:
 Qwen4 35B (tok/s, before against after): 2K 1482 / 1480, 4K 2076 / 2173, 8K
 1977 / 2094, 16K 2070 / 2090, 64K 1913 / 2007, 256K 1525 / 1599. 2K stays
 bound by the copies (a pass copies every expert the GPU does not hold,
-about 22 GB, at about 25 GB/s). Generation through `ertlm bench` at 64K
-measured 39 tok/s after against 45 earlier; neither the ring's slots nor
-the C side's temporaries cache changed it, and its speed follows what the
-greedy output repeats (above), so it is not settled whether this is a
-change. Tests: routes against the rule computed in f64, and experts
-through lists made on the GPU against the same routes through host lists,
-bit for bit.
+about 22 GB, at about 25 GB/s).
+
+Dense f32 projections stay in f32. A half conversion of two similar
+scores can change which routes or sparse blocks are selected. The
+DeepSeek 4.1 regression fixture covers that effect over 140 tokens.
+
+Pinned host memory (`GPU::register`): matrices and experts that share a page
+at their ends each pin it. HIP reported success for a range that shares
+pages with one pinned already, then unpinned the shared pages with the
+first, after which copies from the second failed ("invalid argument"; seen
+when a test pinned every matrix of a small model). So the GPU keeps the
+ranges it pinned with a count of the registrations using each: a
+registration pins only the pages no other one has, pages are unpinned with
+their last user, and a copy from a registration is split where its source
+crosses from one pinned range to the next (HIP refused a source spanning
+two). Dropping a registration still waits for the copies from it. Refusing
+overlapping ranges instead (the first fix) left the experts' tensors, which
+meet at shared pages, without their pinned memory.
 
 ### Execution
 
@@ -1782,39 +918,10 @@ attention, experts and an n-gram embedding; the reference is llama.cpp's
   projection of all of them (`hyper_mix`); its output is added to each stream
   times `2 * sigmoid` of a per-stream weight (`hyper_combine`). There is no
   output norm: a last mix without weights takes its place.
-- Two fusions spare the GPU passes over the streams (4 x 2048 f32 a token):
-  the addition of a block's output and the RMS norm of the mix after it
-  are one pass (`hyper_combine_norm`), within a layer and from one layer to
-  the next unless an n-gram embedding changes the residual between; and the
-  mix's up product (8192 rows of 256) is made with the mix
-  (`hyper_up_mix`): its four streams' row blocks are four matrices of one
-  `mmq_tile`, whose store has every stream of a (token, value), so the
-  gate (32 KiB a token) is never written and read back. Measured on Qwen4
-  35B (prompt tok/s at 2K, 8K, 64K): 1494, 1941, 1966 before; 1507, 1967,
-  1984 with the norm fused within a layer; 1508, 1976, 1990 across layers
-  too; 1503, 1997, 2019 with the up product. CUDA mixes two streams so
-  (four take 50.6 KB of static shared memory, past its 48 KB) and others
-  as before. Short Q8_0 rows (at most 512 values, as the mix's down
-  product's 256 rows of 8192 are not but its up product's 8192 of 256 are)
-  for a few tokens take `matvec_q8_short_kernel`: 8192 x 256 by 2 tokens
-  went from 25.2 to 22.4 us.
-- QSA attention groups positions in blocks of `compress_ratios[layer]` (4).
-  A block's key is the mean of its members' raw indexer keys, normalized and
-  rotated to the block's first position; each token keeps the
-  `indexer.top_k / block` blocks with the best `sum_h relu(q_h · k)` and its own
-  incomplete block. A token that keeps every visible block attends to every
-  earlier position, which is the case up to `indexer.top_k` positions (2048);
-  `select_blocks` then returns no selection and the attention is the dense
-  one. The selection runs on the host on both backends: a block key is 128
-  values per 4 positions, and the scores are a small part of the attention.
-  Ties are broken towards earlier blocks (llama.cpp leaves the order to
-  `ggml_top_k`; ties of f32 sums are rare).
-- The n-gram embedding (`ple.*`) hashes the last `ngram_size` tokens of the
-  sequence (`crate::ngram`), so a sequence keeps its last tokens; the table
-  (20 GB at Q8_0 for Qwen4 35B) stays memory-mapped and only the rows of the
-  new tokens are decoded. Its depthwise convolution is dilated by the n-gram
-  size and keeps `(conv_kernel - 1) * ngram_size` rows of history.
-- The multi-token-prediction block (the last of `block_count`) is not loaded.
+- A fusion spares the GPU a pass over the streams (4 x 2048 f32 a token):
+  the addition of a block's output and the RMS norm of the mix after it are
+  one pass (`hyper_combine_norm`), within a layer and from one layer to the
+  next unless an n-gram embedding changes the residual between.
 
 Checked against llama.cpp on Qwen4 35B A3B (UD-Q8_K_XL): over 32 positions of
 a chat prompt and at every 300th of a 3000-token text (past the 2048 where
@@ -1929,7 +1036,7 @@ architecture with a rope uses it.
 - DeepSeek V4 cancels the factor (llama.cpp's `dsv4_rope_attn_factor`), so
   its configuration sets the magnitude back to 1.
 - The magnitude travels with the `Rope` to every implementation: the CPU
-  rotation, `ertlm_gpu_heads` and the GPU indexer keys. The inverse rotation
+  rotation, `GPU::heads` and the GPU indexer keys. The inverse rotation
   divides by it.
 
 Qwen3.5 files do not turn YaRN on, although Qwen documents it for contexts
@@ -2269,53 +1376,21 @@ Qwen4's block selection runs on the GPU too (`PagedIndexer`):
   pages of 1024 blocks.
 - Scores are `sum_h relu(q_h . k_b)`, and the top blocks are found by a
   four-pass radix select.
-  - The scores are a tiled f32 product: 64 query rows (64 / heads tokens)
-    by 64 block keys per block of threads, 4 x 4 per thread.
-  - The first version took a warp per block key and reduced every dot
-    product across the lanes: 60 ms per 2048 tokens at a 64K context, now
-    16 ms.
-  - f16 matrix cores were set aside: the selection compares scores, and
+  - The scores are a tiled f32 product: up to 64 query rows (64 / heads
+    tokens) by 64 block keys per workgroup.
+  - Matrix units in f16 were set aside: the selection compares scores, and
     near ties would flip. Ties go to the earlier block, as on the host, and
-  the selection is listed in ascending order.
+    the selection is listed in ascending order.
 - Doing this on the host cost 21% of an 8K prefill (copying keys and scores
   across the bus). On the GPU, Qwen4 35B prompts at 8K went from 750 to
   913 tok/s, and decoding at 8K from 28 to 44 tok/s.
 - Long prompts: a token's scores cover every visible block (blocks of 4,
   so 65536 at 256K), and a prompt's selection grows with the square of its
-  length. At 256K (f16 cache) the scores took 13.0 s of 127 s of kernels
-  and the selection 7.8 s, against 0.80 and 0.49 s at 64K. Since then:
-  - The selection (`index_top_kernel`) reads a row once where it can. A
-    row of at most 2048 blocks goes to shared memory whole; a longer one is
-    sampled first (runs of 32 blocks, one in 1024 or more: a thirty-second
-    of the reads; Strata's prompt selection samples too), the sample's key
-    at twice the top's expected rank becomes a floor, and the blocks at or
-    above it go to shared memory in order. If at least `top` blocks reach
-    the floor, every kept block is among them; else, or if more than 2048
-    reach it (all scores equal, say), the selection runs on the whole row
-    as before. The kept blocks are the same either way. Each radix pass
-    finds its digit by a scan of the 256 counts, where one thread used to
-    walk them. 64K: 486 to 289 ms (424 with the scan alone; the first
-    version, 4096 candidates and the walking thread, 738: twice the shared
-    memory left fewer blocks on a compute unit).
-  - The scores (`wmma_index_scores_kernel`, keys of up to 128 dimensions)
-    take 8 key tiles a block, each wave's queries read and split once into
-    registers, and each step's keys read while the step before computes: a
-    thread trace of one key tile a block showed most of the time in reads
-    and in starting blocks. 64K: 798 to 564 ms (16 key tiles: no better).
-    CUDA's `mma_index_scores_kernel` is unchanged.
-  - With both, 256K prompts went from 1959 to 2084 tok/s (f16 cache), and
-    from 2131 to 2269 with `--kv-cache q8 --gpu-kv-positions 32768`
-    (Strata's settings; Strata 2431).
-  - The list-mode attention (`wmma_list_attention_kernel`) is the largest
-    kernel of long prompts (27 s at 256K): a thread trace put 65% of its
-    time in waits for reads, the matrix instructions at 1%. Its speed
-    follows the cache's bytes: the attention example (16/2 heads of 256,
-    2048 tokens after 256K positions, 512 blocks of 4) runs in 28.0 ms
-    with f16 and 15.9 with q8. Set aside: the list and each entry's
-    selection bits staged in shared memory, 256 entries at a time, so that
-    a tile's reads wait on no read of the list or the mask (28.7 and 15.4
-    ms); 10 or 12 waves a SIMD instead of 8 (registers spilled: 31.7 and
-    36.1 ms).
+  length. The selection (`keep_best`) reads a long row once where it can: a
+  sample of it gives a floor, and the blocks at or above it go to shared
+  memory in order. If at least `top` blocks and not too many reach the
+  floor, every kept block is among them; else the whole row is searched. The
+  kept blocks are the same either way.
 
 The prefix cache (`EngineConfig::prefix_cache`, default 4) holds a
 bounded list of token sequences and their snapshots. Each request gets
@@ -2369,8 +1444,8 @@ after acquiring the fair step lock and before running inference. The
 CLI disables cross-request prefix caching by default when serving.
 
 A client that leaves must stop its generation, and the HTTP library does
-not say when one does: soyokaze 1.1.0 awaits the handler without watching
-the connection (`Exchange::relay`), and a response body is dropped only
+not say when one does: soyokaze 2.0.0 awaits the handler without watching
+the connection (`relay`), and a response body is dropped only
 when a write to the connection fails. So a response with nothing to send
 sends a byte that changes nothing, every `ServerOptions::heartbeat` (2 s;
 `--heartbeat`, 0 for none):
@@ -2575,3 +1650,12 @@ The HTTP layer decides a few things the APIs leave open:
 - **One kernel per model shape (Strata's approach).** Specialising on shape gains
   a few percent in a kernel and costs a build per model. Specialising on the
   power-of-two head dimension is kept, as it is where the gain is.
+- **Kernels in each vendor's language.** Hand-written HIP, CUDA and Metal
+  kernels reached every special unit of a device (8-bit matrix units, Metal
+  4's tensors) and were up to 1.8 times as fast on prompts. They were three
+  sources to keep equal, needed each vendor's compiler to build and one build
+  per vendor, and left out every other GPU and system.
+- **Metal beside the CPU.** Only matrix products on the GPU, the rest on the
+  CPU in shared memory, waits for the GPU at every layer. With the whole graph
+  on the GPU an M5 generates about twice as fast as before (Qwen3.6 27B 5.9
+  against 2.4 tok/s, Qwen3.5 0.8B 100 to 118 against 50 to 104).

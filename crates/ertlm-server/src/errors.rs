@@ -1,5 +1,5 @@
 use serde_json::{Value, json};
-use soyokaze::{JSONResponse, Response};
+use soyokaze::{JSONResponse, Method, Response};
 
 use ertlm::EngineError;
 
@@ -30,6 +30,8 @@ pub enum APIErrorKind {
     Forbidden,
     NotFound,
     MethodNotAllowed,
+    /// The request's method is none this server knows.
+    NotImplemented,
     /// The request's body did not arrive in the time it has.
     Timeout,
     TooLarge,
@@ -46,6 +48,7 @@ impl APIErrorKind {
         match self {
             APIErrorKind::InvalidRequest
             | APIErrorKind::MethodNotAllowed
+            | APIErrorKind::NotImplemented
             | APIErrorKind::Timeout
             | APIErrorKind::TooLarge => "invalid_request_error",
             APIErrorKind::Authentication => "authentication_error",
@@ -59,9 +62,10 @@ impl APIErrorKind {
     /// The Anthropic `error.type`.
     pub fn anthropic(self) -> &'static str {
         match self {
-            APIErrorKind::InvalidRequest | APIErrorKind::MethodNotAllowed | APIErrorKind::Timeout => {
-                "invalid_request_error"
-            }
+            APIErrorKind::InvalidRequest
+            | APIErrorKind::MethodNotAllowed
+            | APIErrorKind::NotImplemented
+            | APIErrorKind::Timeout => "invalid_request_error",
             APIErrorKind::Authentication => "authentication_error",
             APIErrorKind::Forbidden => "permission_error",
             APIErrorKind::NotFound => "not_found_error",
@@ -79,6 +83,7 @@ impl APIErrorKind {
             APIErrorKind::Forbidden => "forbidden",
             APIErrorKind::NotFound => "not_found",
             APIErrorKind::MethodNotAllowed => "method_not_allowed",
+            APIErrorKind::NotImplemented => "not_implemented",
             APIErrorKind::Timeout => "timeout",
             APIErrorKind::TooLarge => "too_large",
             APIErrorKind::Overloaded => "overloaded",
@@ -104,6 +109,12 @@ impl APIError {
     /// 405 for a path that takes `allow` (`"GET, HEAD"`, `"POST"`).
     pub fn method_not_allowed(allow: &'static str) -> APIError {
         APIError { allow: Some(allow), ..APIError::new(405, APIErrorKind::MethodNotAllowed, "method not allowed") }
+    }
+
+    /// 501 for a method no path of the server takes and HTTP itself does not
+    /// define (RFC 9110 section 9.1).
+    pub fn method_not_implemented(method: Method) -> APIError {
+        APIError::new(501, APIErrorKind::NotImplemented, format!("this server does not know the method {method}"))
     }
 
     pub fn unauthorized() -> APIError {

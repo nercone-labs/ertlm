@@ -1,28 +1,30 @@
 [package]
 name = "ertlm-gpu"
-description = "ErtLM's GPU kernels for HIP, CUDA and Metal, with a safe Rust interface"
+description = "ErtLM's GPU kernels, written once with Mibri for Vulkan, CUDA, HIP and Metal"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 readme.workspace = true
-keywords = ["gpu","hip","cuda","rocm","llm"]
+keywords = ["gpu","vulkan","metal","rocm","llm"]
 categories = ["hardware-support","science"]
-build = "build.rs"
-links = "ertlm_gpu_kernels"
 
 [features]
-# HIP and CUDA are mutually exclusive. Metal is available on Apple Silicon.
-hip = []
-cuda = []
-metal = []
+default = ["vulkan", "cuda", "hip", "metal"]
+# Each looks for its driver when the program runs. None needs an SDK to build.
+vulkan = ["mibri/vulkan"]
+cuda = ["mibri/cuda"]
+hip = ["mibri/hip"]
+metal = ["mibri/metal"]
+# Kernels on the processor: slower than ErtLM's own CPU backend. For running
+# the kernels' tests on machines without a GPU.
+cpu = ["mibri/cpu"]
+
+[dependencies]
+mibri.workspace = true
 
 [dev-dependencies]
 ertlm-quant.workspace = true
 half.workspace = true
 memmap2.workspace = true
-
-[[example]]
-name = "gpu-matmul"
-path = "examples/matmul.rs"

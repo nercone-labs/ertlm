@@ -11,21 +11,18 @@ sight and a rejected alternative is worth knowing, it is written down.
 |---|---|
 | [architecture.md](architecture.md) | Crates, the engine, backends, CPU and GPU kernels, serving; decisions and measurements |
 | [testing.md](testing.md) | What the tests check and against what reference; the reference tools; benchmarks |
-| [ci.md](ci.md) | Workflows, the GPU builds, releases |
+| [ci.md](ci.md) | Workflows, checks for other systems, releases |
 
 ## Getting a working tree
 
-Requirements: Rust 1.95+ (edition 2024). For the GPU backends, ROCm's `hipcc`
-(AMD), the CUDA toolkit's `nvcc` (NVIDIA), or Apple Silicon with Xcode
-or the Command Line Tools (Metal).
+Requirements: Rust 1.98+ (edition 2024). The GPU kernels need no SDK.
 
 ```bash
-cargo build                                   # CPU only
-cargo test --workspace                        # every test; GPU tests skip without a GPU build
+cargo build
+cargo test --workspace                        # every test; GPU tests run on the GPUs there are
+cargo test -p ertlm-gpu --features cpu        # the GPU kernels' tests, also on the processor
 cargo clippy --workspace --all-targets        # CI runs this with -D warnings
 cargo fmt --all --check                       # CI runs this
-cargo test --workspace --features ertlm-cli/hip    # with the HIP backend (cuda for CUDA)
-cargo test --workspace --features ertlm-cli/metal  # on Apple Silicon
 cargo bench -p ertlm                          # the benchmarks (see testing.md)
 ```
 
@@ -36,8 +33,6 @@ On Apple Silicon the x86-64 kernels can be tested too (see
 ROSETTA_ADVERTISE_AVX=1 cargo test --workspace --target x86_64-apple-darwin
 ```
 
-`--all-features` does not work: `hip` and `cuda` exclude each other.
-
 ## Repository layout
 
 ```
@@ -47,7 +42,7 @@ crates/
   ertlm-tokenizer/  byte-level BPE tokenizers from GGUF or tokenizer.json
   ertlm-chat/       chat templates (Jinja), messages, output parsers
   ertlm/            the engine: backends, architectures, sampler, Engine
-  ertlm-gpu/        HIP, CUDA and Metal kernels (kernels/) and their safe Rust interface
+  ertlm-gpu/        the GPU kernels, written with Mibri, and their safe interface
   ertlm-server/     the HTTP APIs
   ertlm-cli/        the ertlm command
 tools/              generators of the reference data the tests compare against

@@ -1149,7 +1149,9 @@ impl Ops {
     /// [`Ops::swiglu`] with DeepSeek V4's limit: `silu(min(gate, limit)) * clamp(up, -limit, limit)`.
     pub fn swiglu_limited(gate: &mut [f32], up: &[f32], limit: f32) {
         for (g, u) in gate.iter_mut().zip(up) {
-            *g = Ops::silu(g.min(limit)) * u.clamp(-limit, limit);
+            // (`min` would hide a NaN.)
+            let gate: f32 = if *g > limit { limit } else { *g };
+            *g = Ops::silu(gate) * u.clamp(-limit, limit);
         }
     }
 

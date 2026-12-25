@@ -14,8 +14,6 @@ pub mod gpu;
 pub mod kernels;
 pub mod latent;
 pub mod manifold;
-#[cfg(all(feature = "metal", target_os = "macos", target_arch = "aarch64"))]
-mod metal;
 pub mod model;
 pub mod moe;
 pub mod ngram;
@@ -25,7 +23,7 @@ pub mod sparse;
 pub mod weights;
 
 pub use architectures::Architectures;
-pub use backend::{Backend, Device, DeviceChoice, GPUOptions, KVCacheType};
+pub use backend::{Backend, Device, DeviceChoice, GPUInterface, GPUOptions, KVCacheType};
 pub use cpu::CPUBackend;
 pub use engine::{Engine, EngineConfig, FinishReason, GenerationRequest, GenerationResult, StopMatcher, Usage};
 pub use errors::EngineError;

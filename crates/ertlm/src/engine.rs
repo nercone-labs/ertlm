@@ -44,13 +44,10 @@ pub struct EngineConfig {
     /// smaller of the model's own limit and [`EngineConfig::DEFAULT_CONTEXT`].
     pub context_length: Option<usize>,
     /// Prompt tokens run through the model at once; `None` means
-    /// [`EngineConfig::DEFAULT_PREFILL_CHUNK_CPU`] on the CPU and most Metal models,
-    /// [`EngineConfig::DEFAULT_PREFILL_CHUNK_APPLE_SMALL`] on small Qwen3.5 on multithreaded Apple Silicon CPUs,
-    /// [`EngineConfig::DEFAULT_PREFILL_CHUNK_METAL_SMALL`] on small Qwen3.5 on Metal and
-    /// [`EngineConfig::DEFAULT_PREFILL_CHUNK_GPU`] on a GPU.
-    /// With half-input Metal tensors and at least 4 GiB to spare beyond
-    /// the reserve and weights, Qwen3.5 doubles its default up to 16 GiB
-    /// of model tensors.
+    /// [`EngineConfig::DEFAULT_PREFILL_CHUNK_CPU`] on the CPU,
+    /// [`EngineConfig::DEFAULT_PREFILL_CHUNK_APPLE_SMALL`] on small Qwen3.5 on multithreaded Apple Silicon CPUs and
+    /// [`EngineConfig::DEFAULT_PREFILL_CHUNK_UNIFIED`] on a GPU that uses the processor's memory and
+    /// [`EngineConfig::DEFAULT_PREFILL_CHUNK_GPU`] on others.
     pub prefill_chunk: Option<usize>,
     /// A Jinja chat template to use instead of the one in the model file.
     pub chat_template: Option<String>,
@@ -69,7 +66,7 @@ pub struct EngineConfig {
     /// Store 16-bit float matrices as Q8_0 on a GPU (see
     /// [`crate::backend::GPUOptions::compact_weights`]).
     pub gpu_compact_weights: bool,
-    /// Keep float matrices up to this many bytes in their original precision on HIP/CUDA.
+    /// Keep float matrices up to this many bytes in their original precision on a GPU.
     pub gpu_keep_bytes: usize,
     /// Pin the experts' memory for the GPU (see
     /// [`crate::backend::GPUOptions::pin_experts`]; `None` decides by the RAM).
@@ -81,14 +78,12 @@ pub struct EngineConfig {
     /// Time every GPU operation and print a table at the end (see
     /// [`crate::backend::GPUOptions::profile`]).
     pub gpu_profile: bool,
-    /// Metal: tokens from which a batch of matrix products may run on the
-    /// GPU (see [`crate::backend::GPUOptions::metal_tokens`]).
-    pub metal_tokens: usize,
-    /// Enable f16 input tiles for Q8_0, Q4_K, Q5_K and Q6_K on Metal 4. Off by default.
-    pub metal_f16: bool,
-    /// Metal: bytes of matrices times tokens from which a batch runs on the
-    /// GPU (see [`crate::backend::GPUOptions::metal_work`]).
-    pub metal_work: usize,
+    /// The most bytes of the GPU's memory to take (see
+    /// [`crate::backend::GPUOptions::memory`]).
+    pub gpu_memory: Option<usize>,
+    /// Where to keep kernels compiled for the GPU (see
+    /// [`crate::backend::GPUOptions::cache`]).
+    pub gpu_cache: Option<PathBuf>,
     /// How key/value caches store keys and values.
     pub kv_type: KVCacheType,
     /// Device memory key/value caches leave free on a GPU (see
@@ -313,8 +308,6 @@ impl EngineConfig {
     pub const DEFAULT_PREFILL_CHUNK_CPU: usize = 256;
     /// Amortize panel decoding for compact Qwen3.5 models on Apple Silicon.
     pub const DEFAULT_PREFILL_CHUNK_APPLE_SMALL: usize = 512;
-    /// A larger Metal batch amortizes command submission for small Qwen3.5 models.
-    pub const DEFAULT_PREFILL_CHUNK_METAL_SMALL: usize = 1024;
     /// Prompt tokens per pass on a GPU by default. Each pass copies the
     /// experts it uses that are not in GPU memory, and fills their tiles
     /// better, so longer passes cost less per token, but their temporaries
@@ -324,6 +317,11 @@ impl EngineConfig {
     /// and 1560 in passes of 4096, decoding 4% slower without guesses; 8192
     /// ran out of memory with the default reserve.
     pub const DEFAULT_PREFILL_CHUNK_GPU: usize = 4096;
+
+    /// The same where the GPU uses the processor's memory: nothing is copied
+    /// there. (Qwen3.5 0.8B on an M5, 4096 tokens: 1961 tok/s in passes of
+    /// 512, 1804 in passes of 4096, which take more memory.)
+    pub const DEFAULT_PREFILL_CHUNK_UNIFIED: usize = 512;
 
     /// Tokens guessed ahead per step by default, by the models that have
     /// prediction layers: one, measured fastest on Qwen4 35B A3B on the
@@ -357,9 +355,8 @@ impl EngineConfig {
             gpu_pin_experts: None,
             gpu_copy_tokens: Device::DEFAULT_COPY_TOKENS,
             gpu_profile: false,
-            metal_tokens: Device::DEFAULT_METAL_TOKENS,
-            metal_f16: false,
-            metal_work: Device::DEFAULT_METAL_WORK,
+            gpu_memory: None,
+            gpu_cache: None,
             kv_type: KVCacheType::F16,
             gpu_kv_floor: Device::DEFAULT_KV_FLOOR,
             gpu_kv_positions: None,
@@ -495,10 +492,8 @@ impl Engine {
             threads
         };
         let kernels: CPUKernels = CPUKernels::build(threads)?.exact(config.exact).q16(config.cpu_q16);
-        // By the device that opens: without HIP or CUDA, `gpu` is Metal,
-        // whose passes are the CPU's.
         let prefill_chunk: usize = config.prefill_chunk.unwrap_or(match config.device {
-            DeviceChoice::GPU(_) if cfg!(feature = "gpu") => EngineConfig::DEFAULT_PREFILL_CHUNK_GPU,
+            device if device.is_gpu() => EngineConfig::DEFAULT_PREFILL_CHUNK_GPU,
             #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
             DeviceChoice::CPU
                 if !config.exact
@@ -507,11 +502,6 @@ impl Engine {
                     && weights.split().tensor_bytes() <= 2 << 30 =>
             {
                 EngineConfig::DEFAULT_PREFILL_CHUNK_APPLE_SMALL
-            }
-            DeviceChoice::Metal | DeviceChoice::GPU(_)
-                if weights.architecture() == "qwen35" && weights.split().tensor_bytes() <= 2 << 30 =>
-            {
-                EngineConfig::DEFAULT_PREFILL_CHUNK_METAL_SMALL
             }
             _ => EngineConfig::DEFAULT_PREFILL_CHUNK_CPU,
         });
@@ -535,25 +525,14 @@ impl Engine {
                     .gpu_kv_positions
                     .unwrap_or(config.context_length.unwrap_or(EngineConfig::DEFAULT_CONTEXT)),
                 prefill_tokens: longest,
-                metal_tokens: config.metal_tokens,
-                metal_f16: config.metal_f16,
-                metal_work: config.metal_work,
+                memory: config.gpu_memory,
+                cache: config.gpu_cache.clone(),
             },
         )?;
-        // Metal uses host KV pages. Its pass size does not enter the
-        // discrete GPU's reservation above. Respect an explicit chunk and
-        // keep smaller batches where the extra scratch could displace weights.
-        #[cfg(all(feature = "metal", target_os = "macos", target_arch = "aarch64"))]
-        let prefill_chunk = match &device {
-            Device::CPU(cpu)
-                if config.prefill_chunk.is_none()
-                    && config.metal_f16
-                    && !config.exact
-                    && weights.architecture() == "qwen35"
-                    && weights.split().tensor_bytes() <= 16 << 30
-                    && cpu.metal_tensor_room() as u64 >= weights.split().tensor_bytes() + (4 << 30) =>
-            {
-                prefill_chunk * 2
+        let prefill_chunk: usize = match &device {
+            #[cfg(feature = "gpu")]
+            Device::GPU(gpu) if config.prefill_chunk.is_none() && gpu.is_unified() => {
+                EngineConfig::DEFAULT_PREFILL_CHUNK_UNIFIED
             }
             _ => prefill_chunk,
         };

@@ -474,6 +474,9 @@ impl APIServer {
     }
 
     async fn route(&self, request: &mut Request, path: &str) -> Result<Response, APIError> {
+        if let Method::Other(_) = request.method {
+            return Err(APIError::method_not_implemented(request.method));
+        }
         let Some(method) = APIServer::method_of(path) else {
             // (Not before the key is checked: what paths exist is the
             // server's to tell those it serves.)

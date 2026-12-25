@@ -3,8 +3,8 @@ name: Release
 # A pushed vX.Y.Z tag (or a published GitHub release): the Build, the tests in
 # the release profile, then nercone-dev/workflows' release.yml (docs/release.md
 # there): the version is written into Cargo.toml, the `ertlm` command is
-# built for Linux and macOS (CPU backend; GPU builds depend on the user's
-# ROCm or CUDA and are built from source), the crates are published to
+# built for Linux and macOS (with the GPU backends, which look for drivers
+# when the program runs), the crates are published to
 # crates.io, and the archives are attached to the GitHub release. The
 # benchmarks run last. .docs/ci.md describes the process.
 
@@ -43,7 +43,6 @@ jobs:
       build-rust: true
       # The release profile is the tests' here, and the release's.
       rust-profiles: release
-      rust-features: ""
 
   test:
     name: Test
@@ -71,7 +70,7 @@ jobs:
       version-files: Cargo.toml
 
       build-rust: true
-      # hip and cuda exclude each other; release binaries are CPU builds.
+      # The command's own default features, not the kernels' test backend.
       rust-features: ""
       rust-build-args: -p ertlm-cli
       rust-artifacts: target/release/ertlm

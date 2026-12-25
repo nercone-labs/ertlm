@@ -22,72 +22,45 @@ program nor the network.
 | `ertlm` | `qwen4exp.rs`: logits of a random model (hyper-connections, QSA with more blocks than kept, n-gram embedding with end-of-text tokens, experts) equal a direct f64 transcription of llama.cpp's `qwen4exp.cpp`; merged and separate tensors; Q8_0 against the same rounded weights; bad metadata refused; on the GPU with every weight in VRAM, two experts per layer in VRAM, and none | llama.cpp's model code |
 | `ertlm` | `deepseek4.rs`: logits of a small random model (window, ratio-4 and ratio-128 compression, indexer keeping fewer blocks than visible, hash routing, clamps, YaRN) at all 140 positions and in chunks equal llama.cpp's within 2e-3; on the GPU with experts on it and on the CPU | llama.cpp (`tests/data/deepseek4.logits.bin`, `tools/llama_logits.cpp`) |
 | `ertlm` | `deepseek41.rs`: the same for DeepSeek V4.1 (ratios 1 and 2, shared rows and choices, candidate blocks, two Engram modules with unmapped tokens) | llama.cpp (`tests/data/deepseek41.logits.bin`) |
+| `ertlm` | `nemochonk.rs`: logits of synthetic Nano- and Flash-style models | llama.cpp |
 | `ertlm` | `engine.rs`: a prompt that continues an earlier one reuses its state (and a prompt sharing only an earlier prompt its checkpoint) and answers as on a fresh engine; requests at the same time answer as alone | the definition |
 | `ertlm` | every architecture's test: a snapshot continues exactly as a fresh sequence, whatever the original does; `forward_all` gives the logits of running token by token. `qwen4exp.rs` also: the prediction block's guesses equal the f64 reference's, generating with guesses gives the same text as without (greedy and sampled with a seed), and an answer kept in the prefix cache after guesses (of every length, ended by its length or by a stop text at each of its characters) continues as one computed afresh | the definitions |
 | `ertlm` | `sampler.rs`: draws follow the softmax, over a large vocabulary too; each truncation keeps what it defines, of what the one before left; the most likely tokens are found whatever the order of the logits (scattered, ascending, descending, tied, with values that are no numbers) and whatever the top-k, a large top-k keeps what a small one would, and a draw takes time in proportion to the vocabulary; equally likely tokens are kept by id, zeros of either sign being equal; `top_p` of 0 and 1; logits that are not numbers are never chosen, and infinity always | the definitions |
 | `ertlm` | `cpu_kernels.rs`: tiled attention against the plain softmax, RoPE coefficients, `Ops::exp` within its stated error over its whole range | f64 arithmetic |
-| `ertlm` | `qwen35.rs` through Metal (builds with `metal`): logits equal the Hugging Face transcription with every product on the GPU, one token at a time, a few and many at once; with options that leave the GPU nothing, the logits are the CPU's bit for bit | Hugging Face's model code |
-| `ertlm-gpu` | `kernels.rs`: GPU decoding equals the CPU's; products checked against the exact sum, including padded rows, split products and reused scales across batch sizes, with sentinel checks for the output boundary; bad sizes refused; a size no memory holds refused by every allocation; buffers, routes and lists of another GPU refused; memory whose buffer was dropped under a copy alongside the main stream is not written by that copy later | `ertlm-quant`, the definitions |
-| `ertlm-gpu` | `metal.rs`: quantized products and the fused SwiGLU equal ggml's arithmetic, with the Metal 4 tensor kernels and with the SIMD-group kernels (a device runs only one of them by itself) | ggml's decoders (`ertlm-quant`'s test data) |
-| `ertlm-server` | `api.rs`: status codes, shapes, stream framing and errors of the three APIs; the fields a 401 and a 405 must carry; `HEAD` answered as `GET` without content; requests a page could have caused refused without keys (hosts, origins, every field of either, over a connection too) and taken with them; the bound on JSON values, those inside tool calls' argument strings included; a place taken before a body is read, given back by a body that does not arrive (408), and kept by an answer until it is sent; a refusal read by a client that is still sending; an answer over HTTP/1.0 whole; a stream that ends with its last event or an error, when the server begins to close at the end and when the generation panics; unsupported OpenAI parameters refused; model ids percent-encoded; answers and streams of a closing server, including an unread response that must release the generation slot and report a short body; options that could never work refused | the OpenAI and Anthropic API references, RFC 9110, RFC 9112, RFC 3986, RFC 6454 |
+| `ertlm` | `qwen35.rs`, `qwen4exp.rs`, `deepseek4.rs`, `deepseek41.rs` on a GPU: the logits equal the same references | as above |
+| `ertlm-gpu` | `products.rs`: decoding equals the CPU's and reads nothing beyond the last block; products against the exact sum for every type and number of tokens, with very large and very small activations, odd addresses, padded rows and sentinels around the output | `ertlm-quant`, f64 sums |
+| `ertlm-gpu` | `attention.rs`: paged attention against the softmax in f64, dense and with selections, with pages on the device and on the host, and with scores that rise and fall steeply; forks are independent; the block indexer keeps the blocks its rule keeps | the definitions |
+| `ertlm-gpu` | `experts.rs`: routed experts against the exact SwiGLU; routes on the GPU follow the rule; lists made on the GPU and on the host give the same; bad offsets, tables and indices refused | the definitions |
+| `ertlm-gpu` | `delta.rs`: Gated DeltaNet in chunks equals token by token; the state after the first of two tokens | the recurrence |
+| `ertlm-gpu` | `tensors.rs`: elementwise operations, norms, heads, streams, the n-gram embedding and greedy choices | the definitions in f64 |
+| `ertlm-gpu` | `memory.rs`: bad sizes and buffers of another GPU refused; copies beside the main queue keep their order, fill what they should and never write memory given to another buffer; files read in place | the interface's documentation |
+| `ertlm-server` | `api.rs`: status codes, shapes, stream framing and errors of the three APIs; the fields a 401 and a 405 must carry; 501 for unknown methods; `HEAD` answered as `GET` without content; requests a page could have caused refused without keys (hosts, origins, every field of either, over a connection too) and taken with them; the bound on JSON values, those inside tool calls' argument strings included; a place taken before a body is read, given back by a body that does not arrive (408), and kept by an answer until it is sent; a refusal read by a client that is still sending; an answer over HTTP/1.0 whole; a stream that ends with its last event or an error, when the server begins to close at the end and when the generation panics; unsupported OpenAI parameters refused; model ids percent-encoded; answers and streams of a closing server, including an unread response that must release the generation slot and report a short body; options that could never work refused | the OpenAI and Anthropic API references, RFC 9110, RFC 9112, RFC 3986, RFC 6454 |
 | `ertlm-server` | `bodies.rs`: the bodies of responses that wait, on a paused clock: a comment at each heartbeat and only between events, white space only before the JSON, a failure ends the body in an error, dropping a body cancels. The writer tests in `runner.rs` use a one-byte pipe and a paused clock to verify the shared shutdown deadline and exact bytes after a partial write | the HTML standard's server-sent events, RFC 8259 |
 | `ertlm-cli` | `cli.rs`: API keys that the environment names are never quietly none | the documented behaviour (`docs/cli.md`) |
 
-GPU tests run in builds with `hip` or `cuda`. Set `ERTLM_REQUIRE_GPU=1`
-to fail if the device cannot be opened. On RDNA 4 and CUDA builds with
-SM80 or newer PTX use `ERTLM_REQUIRE_MATRIX_CORES=1` as well. It checks
-the compiled kernel on the device, so tests for split packed products
-cannot silently miss that path. Leave it unset when checking the generic
-fallback. Otherwise a missing device skips the corresponding cases.
+The kernels' tests (`crates/ertlm-gpu/tests`) run on every GPU of the machine,
+once for each interface that reaches it, and with the feature `cpu` also on
+the processor, through Mibri's CPU backend. That is how CI runs them, and it
+finds what a GPU hides: a read past a mapping ends the process there. Set
+`MIBRI_BACKEND=vulkan` (`cuda`, `hip`, `metal`, `cpu`) to run on one only, and
+`ERTLM_REQUIRE_GPU=1` to fail where no GPU is found instead of skipping. Run
+them on a GPU with matrix units and on one without (or the CPU backend, which
+has none): they take different kernels.
+
+CUDA was tested on an AMD card through ZLUDA (v7-preview.25), with its
+directory and that of CUDA 12.9's runtime in `LD_LIBRARY_PATH`.
 
 On Apple Silicon the CPU tests compare Gated DeltaNet with the sequential
 recurrence across a prefix, an entire tile, a partial tile, a zero decay and
 the next single-token step for both output gates. The BLAS tests check
-output strides and a short last row. Metal tests exercise half-input range
-fallback for activations, dequantized weights and the SwiGLU intermediate.
-On HIP and CUDA, compare the short four-stream kernel with separate matvec
-and mixing calls for one to four tokens, including incomplete warps of rows.
-The dense Q8_0 tests cover every half-scale bit pattern, grouped products,
-odd tails, small and large inputs and a partly occupied 128-row CUDA
-block. Test with `ERTLM_REQUIRE_MATRIX_CORES=1` on a supported GPU.
-Also run a build targeting sm_75 without that requirement to exercise
-dispatch without an SM80 kernel.
-
-Metal tests run in builds with `metal` on Apple Silicon and skip without a
-Metal device unless `ERTLM_REQUIRE_METAL` is set. On a machine with Metal 4
-tensor hardware, set both `ERTLM_REQUIRE_METAL=1` and
-`ERTLM_REQUIRE_METAL_TENSORS=1` to fail if shader compilation falls back to
-the SIMD-group implementation. The tests cover 32-, 64- and 128-token
-tiles and partial tails, odd GGUF offsets, shared inputs and half overflow
-in each tile. Three simultaneous projections of distinct weight bands
-check every output across partial tiles at four different depths.
-One case puts an out-of-range coefficient in the last block of the last
-row and checks that the whole submission returns unrounded f32 results,
-including earlier output rows. A 193-token Gated DeltaNet test checks
-both gates, a refused state buffer, nonempty convolution history and a
-late overflow in the final projection against a scalar recurrence.
-The complete block is also tested with one and two tokens, odd head
-counts and overflow confined to the last feed-forward projection.
-The Metal 4 attention test compares all output lanes with an independent
-f64 implementation of two opposing query heads sharing one KV head.
-It exercises nonempty prefixes, a partial final page, a causal tile
-boundary, rejected lengths, KV overflow and a last-projection retry.
-A separate cache test verifies that a shortened fork exposes only its
-own rows to Metal and appends exact half bits across a page boundary. An
-AVX2 prompt test compares each output and the final state with independent
-reference kernels.
+output strides and a short last row. An AVX2 prompt test compares each output
+and the final state with independent reference kernels.
 
 The CPU KV test injects failures at every page allocation during an append,
 including a fork with a partially filled final page. It checks the old
 prefix, both page tables and a shorter retry. The AVX2 projection test
 compares the last token group and multiple accumulation panels against
 sequential fused multiply-adds on fully decoded rows.
-
-Metal recurrent tests chain two and three blocks with distinct states.
-They compare with serial submissions at 1, 2, 16 and 193 tokens, including
-an incompatible last block, a short norm and a half overflow that forces
-the entire group to retry. Check the final output and every state and
-convolution history.
 
 Quantization tests check the two activation precisions against scalar
 codes, sums, scales and scaled sums. They cover unaligned input, ties,
@@ -164,7 +137,7 @@ share an error.
 
 ```sh
 ERTLM_DEVICE=cpu ERTLM_EXACT=1 logits --write model.gguf exact.bin
-ERTLM_DEVICE=metal ERTLM_METAL_F16=1 ERTLM_PREFILL_ONLY=1 logits model.gguf exact.bin
+ERTLM_DEVICE=gpu ERTLM_PREFILL_ONLY=1 logits model.gguf exact.bin
 ```
 
 For saved runs, `--compare` streams both files one row at a time.
@@ -186,8 +159,6 @@ not imply better task accuracy.
 
 Omit `ERTLM_PREFILL_ONLY` to compare decode as well.
 Use `ERTLM_LOGITS_THREADS` to select the CPU worker count explicitly.
-For example, to check a small Qwen3.5 model on Apple Silicon, set
-`ERTLM_DEVICE=metal ERTLM_LOGITS_CHUNK=1024 ERTLM_LOGITS_THREADS=8`.
 
 Use `ERTLM_GPU_KEEP_MIB=16` to compare the CLI's `--gpu-keep-mib 16`
 policy or `ERTLM_GPU_FULL=1` to keep every 16-bit matrix. Measured with
@@ -331,7 +302,55 @@ measured on the actual device. The Metal feature compiled in this
 environment; the hardware-required test could not run because no Metal
 device was accessible. The x86-64 target was compile-checked, not timed.
 
+`cargo run --release -p ertlm-gpu --example operations` measures the GPU's
+operations at the sizes of common models, and `--example products` matrix
+products by type and size, on each GPU. Many GPUs raise their clocks only
+after some time under load (an RX 9060 XT ran the same attention in 41 and in
+18 ms), so both work for up to a second before they measure.
+
+### With the kernels written in Mibri (2026-12-25)
+
+`ertlm bench` (fixed pseudo-random prompt, greedy), release builds, tokens
+per second, prompt / generation. "Before" is commit 8a6f984 with its
+hand-written kernels, on the same machine and day.
+
+RX 9060 XT (16 GB) with a Ryzen 9 5900XT, Vulkan now, HIP before, the lower of two
+runs each:
+
+| Model | Prompt | Before | Now |
+|---|---|---|---|
+| Qwen3.5 0.8B Q8_0 | 512 | 11620 / 214 | 9636 / 231 |
+| | 8192 | 13147 / 209 | 10241 / 226 |
+| | 65536 | 6312 / 143 | 5262 / 110 |
+| Qwen3.6 27B Q4_K_M | 2048 | 637 / 12.2 | 632 / 9.1 |
+| Qwen4 35B UD-Q8_K_XL | 2048 | 1084 / 114 | 1461 / 91 |
+| | 8192 | 1762 / 111 | 2009 / 91 |
+
+Apple M5 (32 GB), Metal both times, with other programs running (the better of two
+runs for the small model, one for the large):
+
+| Model | Prompt | Before | Now |
+|---|---|---|---|
+| Qwen3.5 0.8B Q8_0 | 4096 | 2782 / 93 | 2111 / 110 |
+| Qwen3.6 27B Q4_K_M | 256 | 33 / 5.1 | 55 / 5.4 |
+
+What is behind the losses on the AMD card: generation with the CPU's help runs at
+lower clocks through Vulkan, and each wait for the GPU takes longer (see "Which
+device" in architecture.md). The same kernels through HIP, compiled before, gave
+11.4 tok/s with the 27B model. Prompts of the small model take less than the second the
+card needs to raise its clocks (the second run with 8192 tokens gave 12635). With 65536
+tokens the attention is slower than the former kernel, which kept sums in the matrix
+units' registers.
+
+Logits against llama.cpp (the references of the tables above): the same as
+the CPU's and the former kernels' within their spread. Worst KL divergence
+over 50 positions of plain text as one prompt: 3.6e-3 with the 27B model (3.6e-3
+before) and 2.4e-3 with the 0.8B one.
+
 ### End-to-end measurements (2026-12-24)
+
+GPU figures from here on are those of the hand-written HIP, CUDA and Metal
+kernels that the Mibri ones replaced.
 
 `ertlm bench` (a fixed pseudo-random prompt, greedy generation), release
 builds, the code at `93a0d64` against the code after the changes to the
@@ -439,7 +458,6 @@ tok/s after adjusting the denominator to the same 95 decode transitions.
 Its Metal backend used full layer offload and flash attention. Its server
 reported zero cached prompt tokens in every measured sample. In that
 comparison ErtLM ran the recurrence and attention on the CPU. Current
-Metal builds can offload [eligible blocks](architecture.md#metal-projections).
 [InferSSD release](https://github.com/wici-ai/inferssd/releases/tag/261222.730)
 
 The Strata 0.2.40 update feed selects engine 0.1.89 for the Qwen4 GGUF
@@ -476,7 +494,8 @@ residency. Both ran for 128 output tokens.
 The synthetic completion had long runs of the same token. With lookup up
 to seven tokens and MTP disabled, both runs accepted all 103 candidates.
 On the prose case with the same settings, the first run accepted 67
-candidates and the second accepted zero. Lookup remains opt-in. The
+candidates and the second accepted zero. Lookup was opt-in then (it is adaptive now for
+greedy Qwen4 with drafting). The
 separate synthetic fixture test compares generated output with and without
 lookup under greedy selection and seeded sampling.
 
@@ -530,7 +549,9 @@ collected, numbered, and each verified (by tracing the code, running it, or
 the specifications) before it is fixed, and the fixes come with tests
 of what was wrong.
 
-### Apple Silicon and ROCm comparison
+### An earlier Apple Silicon and ROCm comparison
+
+With the former kernels.
 
 The release build used Qwen3.5-0.8B Q8_0, a 512-token prompt, a 512-token
 prefill chunk, 128 generated tokens, and a 1024-token context. Prefix
@@ -543,8 +564,8 @@ first prompt's pipeline setup and all host operations.
 | Apple M5, Metal | 419.9 | 36.13 |
 | Radeon RX 9060 XT, ROCm | 10330.5 | 207.60 |
 
-The Metal path uses synchronous submissions around CPU attention and
-recurrent state. ROCm keeps those operations and their tensors on the GPU
+The Metal path used synchronous submissions around CPU attention and
+recurrent state. ROCm kept those operations and their tensors on the GPU
 for this model. These figures describe end-to-end performance on two
 different machines. CUDA was built and linked for SM80 without an NVIDIA
 GPU available for timing.
@@ -553,12 +574,6 @@ With an independent llama.cpp CPU reference for Qwen3.5-0.8B Q8_0, Metal
 matched the top token at all 33 positions both when fed one token at a time
 and when run as a single prompt. Its worst KL divergence was 0.0135, and
 the exact ErtLM CPU run's was 0.0136.
-
-The Metal test compares quantized products and fused SwiGLU with ggml
-reference arithmetic on Apple hardware. Run it with
-`ERTLM_REQUIRE_METAL=1 cargo test -p ertlm-gpu --features metal --test metal`
-to require hardware access.
-
 
 The NemoChonk tests compare synthetic Nano- and Flash-style logits with
 llama.cpp. The published Nano and Flash GGUF headers also supplied their

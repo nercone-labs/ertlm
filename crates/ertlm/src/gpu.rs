@@ -3,14 +3,15 @@ mod placement;
 
 use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
+use std::ops::Range;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak, mpsc};
 
 use ertlm_gpu::{
-    AttentionShape as PagedShape, BlockSelection, DeltaNetArguments, DeviceBuffer, DeviceRoutes, ExpertGating,
-    ExpertJob, ExpertLists, ExpertRouting, ExpertWeights, GPU, GPUError, GPUEvent, HeadsLayout, HeadsNorm, HeadsRope,
-    IndexRope, KVType, NgramArguments, PagePool, PagedIndexer, PagedKV, PinnedBuffer, PinnedSource, Registration,
-    RowIndices,
+    AttentionShape as PagedShape, BlockSelection, DeltaNetArguments, DeviceBuffer, DeviceInfo, DeviceRoutes,
+    ExpertGating, ExpertJob, ExpertLists, ExpertRouting, ExpertShape, ExpertWeights, GPU, GPUError, GPUEvent,
+    GPUSettings, HeadsLayout, HeadsNorm, KVType, MemoryStatus, NgramArguments, PagePool, PagedIndexer, PagedKV,
+    PinnedBuffer, PinnedSource, Product, Registration, Rotation, RowIndices, SharedBuffer,
 };
 use rayon::prelude::*;
 
@@ -27,7 +28,7 @@ use crate::sparse::BlockIndexer;
 use crate::weights::Matrix;
 use ertlm_quant::GGMLType;
 
-type MoveOutcome = Arc<OnceLock<Result<GPUEvent, EngineError>>>;
+type MoveOutcome = Copying;
 // The three (offset, type, row bytes) entries are gate, up and down.
 type ExpertLayout = [(usize, GGMLType, usize); 3];
 // Each (token, slot) pair identifies one route in this batch.
@@ -47,9 +48,12 @@ fn shared_expert_job(
     (shape, parts, (0..n).collect(), (n * k..n * k + n).collect(), limit)
 }
 
-/// The GPU [`Backend`] (HIP or CUDA, whichever this build has).
+/// The GPU [`Backend`], on whatever device Mibri reaches: through Vulkan,
+/// CUDA, HIP or Metal.
 ///
-/// Weights go to the GPU's memory while it has room beyond a reserve kept
+/// Where the GPU shares the processor's memory, weights stay in the model
+/// file, which it reads in place. Else
+/// weights go to the GPU's memory while it has room beyond a reserve kept
 /// for caches and work buffers; the rest stay in the model file and are
 /// computed by the CPU, which reads the activations back for them. The
 /// routed experts of each mixture-of-experts layer share what memory is left
@@ -61,7 +65,7 @@ pub struct GPUBackend {
     /// that need it (see GPUExperts::give_up).
     expert_caches: Arc<Mutex<Vec<Weak<Mutex<ExpertCache>>>>>,
     /// Computes the weights the GPU does not hold.
-    cpu: CPUBackend,
+    cpu: Arc<CPUBackend>,
     /// Bytes of GPU memory left free when placing weights.
     reserve: usize,
     /// The most experts of one layer to place on the GPU (`None`: as many as fit).
@@ -74,8 +78,6 @@ pub struct GPUBackend {
     /// Queues expert copies to the mover thread (started at the first move),
     /// and the thread, joined when the backend is dropped.
     mover: Mutex<Option<(mpsc::Sender<Move>, std::thread::JoinHandle<()>)>>,
-    /// Pinned memory for copying experts in prompts (made at the first use).
-    streamer: Mutex<Option<Streamer>>,
     /// Rope frequency tables, uploaded once each.
     ropes: Mutex<HashMap<Vec<u32>, Arc<DeviceBuffer>>>,
     /// How key/value caches store keys and values.
@@ -139,9 +141,9 @@ pub struct HostMatrix {
     /// when dropped.
     #[allow(dead_code)]
     pinned: Option<PinnedShare>,
-    /// Host rows, possibly just the suffix of a larger matrix.
     matrix: Matrix,
-    split: Option<Box<dense::Split>>,
+    /// The rows before those of `matrix`, if the GPU holds them (see [`dense`]).
+    front: Option<DeviceMatrix>,
 }
 
 /// Bytes counted in a shared total of pinned memory while held.
@@ -160,18 +162,14 @@ impl Drop for PinnedShare {
 enum HostCopy {
     /// Its bytes in the model file, pinned there (`None`: they could not
     /// be, and go through staging memory).
-    File(Option<Registration>),
+    File(Option<Arc<Registration>>),
     /// Its compacted (Q8_0) form in pinned memory (see GPUBackend::compacts).
     Compacted(PinnedBuffer),
 }
 
 /// A weight matrix on the GPU.
 pub struct DeviceMatrix {
-    buffer: DeviceBuffer,
-    tiled_q8: bool,
-    // The complete matrix is immutable, including any rows uploaded per
-    // pass from its mapped suffix. No entry is shared between matrices.
-    scales: Mutex<Option<dense::Scales>>,
+    buffer: SharedBuffer,
     element_type: u32,
     rows: usize,
     columns: usize,
@@ -181,7 +179,7 @@ pub struct DeviceMatrix {
 /// The convolution history and recurrent state of a Gated DeltaNet layer:
 /// on the GPU, or (a parked copy) in host memory until it is next used.
 pub enum GPURecurrentState {
-    Device { history: DeviceBuffer, state: DeviceBuffer },
+    Device { history: Box<DeviceBuffer>, state: Box<DeviceBuffer> },
     Host { history: Vec<f32>, state: Vec<f32> },
 }
 
@@ -216,7 +214,7 @@ pub struct GPUExperts {
 /// a compacted copy in pinned memory, made at load.
 #[derive(Default)]
 struct PinnedExperts {
-    registrations: Vec<Registration>,
+    registrations: Vec<Arc<Registration>>,
     /// The compacted copy, and per expert the offsets of its gate, up and
     /// down in it (`usize::MAX` for a matrix kept as it is).
     compacted: Option<(PinnedBuffer, Vec<[usize; 3]>)>,
@@ -249,7 +247,7 @@ struct Prefetch {
     experts: Vec<usize>,
     layout: Vec<ExpertLayout>,
     memory: Arc<DeviceBuffer>,
-    done: Option<Arc<GPUEvent>>,
+    done: Copying,
     /// Whether `experts` are all the experts the GPU did not hold.
     complete: bool,
     /// The ring slot `memory` is, given back when the copy ahead is dropped
@@ -261,9 +259,11 @@ impl Drop for Prefetch {
     /// The slot is free for the next copy once the work queued so far (which
     /// read the experts) is done: that work's end is recorded now.
     fn drop(&mut self) {
+        // Nothing writes to the memory after this.
+        let _ = self.done.wait();
         if let Some((gpu, state)) = self.slot.take() {
             let mut s = state.lock().unwrap_or_else(|e| e.into_inner());
-            s.released = gpu.record().ok();
+            s.released = gpu.event().ok();
             s.busy = false;
         }
     }
@@ -292,16 +292,25 @@ struct SlotUse {
     released: Option<GPUEvent>,
 }
 
-/// The memory of one expert: its gate, up and down matrices' ranges of its
-/// layer's block (see ExpertCache), which is freed once no slot uses it.
+/// The blocks of slots of a layer: `count` slots in blocks of `group`.
+#[derive(Default)]
+struct BlockPlan {
+    layout: [SlotMatrix; 3],
+    slot_bytes: usize,
+    count: usize,
+    group: usize,
+}
+
+/// The memory of one expert: its gate, up and down matrices' places in
+/// blocks of its layer (see ExpertCache), each freed once no slot uses it.
 struct DeviceExpert {
-    block: Arc<DeviceBuffer>,
+    blocks: [Arc<SharedBuffer>; 3],
     /// Gate, up and down.
     matrices: [SlotMatrix; 3],
 }
 
 /// Where one matrix of an expert lies in a slot, and its layout.
-#[derive(Clone, Copy, PartialEq, Debug)]
+#[derive(Clone, Copy, Default, PartialEq, Debug)]
 struct SlotMatrix {
     offset: usize,
     element_type: u32,
@@ -342,41 +351,31 @@ struct DeviceExpertParts<'a> {
     down: MatrixRef<'a>,
 }
 
-/// The shape of an expert as [`GPU::moe_experts`] takes it.
-#[derive(Clone, Copy, Debug)]
-struct ExpertShape(ertlm_gpu::ExpertShape);
-
-impl PartialEq for ExpertShape {
-    fn eq(&self, other: &ExpertShape) -> bool {
-        let (a, b) = (&self.0, &other.0);
-        (a.hidden, a.ff, a.gate_type, a.down_type) == (b.hidden, b.ff, b.gate_type, b.down_type)
-    }
-}
-
-impl ExpertShape {
+impl DeviceExpertParts<'_> {
     /// The shape of an expert of these matrices, if they are laid out as the
-    /// fused kernels read them (gate and up alike, rows of whole blocks).
-    fn of_parts(e: &DeviceExpertParts<'_>) -> Option<ExpertShape> {
-        let (hidden, ff) = (e.gate.columns, e.gate.rows);
+    /// expert kernels read them (gate and up alike, rows of whole blocks).
+    fn shape(&self) -> Option<ExpertShape> {
+        let (hidden, ff) = (self.gate.columns, self.gate.rows);
+        let shape = ExpertShape { hidden, ff, gate_type: self.gate.element_type, down_type: self.down.element_type };
         let dense = |m: &MatrixRef<'_>| {
-            GPU::type_layout(m.element_type).is_ok_and(|(elements, bytes)| {
-                m.columns.is_multiple_of(elements) && m.row_bytes == m.columns / elements * bytes
-            })
+            GPU::type_layout(m.element_type).is_ok_and(|(elements, bytes)| m.row_bytes == m.columns / elements * bytes)
         };
-        // The kernels read runs of eight values.
-        let fits: bool = hidden.is_multiple_of(8)
-            && ff.is_multiple_of(8)
-            && (e.up.rows, e.up.columns, e.up.element_type) == (ff, hidden, e.gate.element_type)
-            && (e.down.rows, e.down.columns) == (hidden, ff)
-            && dense(&e.gate)
-            && dense(&e.up)
-            && dense(&e.down);
-        fits.then_some(ExpertShape(ertlm_gpu::ExpertShape {
-            hidden,
-            ff,
-            gate_type: e.gate.element_type,
-            down_type: e.down.element_type,
-        }))
+        let fits = GPU::takes_experts(shape)
+            && (self.up.rows, self.up.columns, self.up.element_type) == (ff, hidden, self.gate.element_type)
+            && (self.down.rows, self.down.columns) == (hidden, ff)
+            && dense(&self.gate)
+            && dense(&self.up)
+            && dense(&self.down);
+        fits.then_some(shape)
+    }
+
+    fn weights(&self) -> ExpertWeights<'_> {
+        ExpertWeights {
+            gate: self.gate.buffer,
+            up: self.up.buffer,
+            down: self.down.buffer,
+            offsets: [self.gate.offset, self.up.offset, self.down.offset],
+        }
     }
 }
 
@@ -404,12 +403,62 @@ struct Slot {
     moving: Option<(usize, MoveOutcome)>,
 }
 
-/// Two pinned buffers used in turn for copying groups of experts, and the
-/// copy each is busy with.
-struct Streamer {
-    pinned: [PinnedBuffer; 2],
-    busy: [Option<Arc<GPUEvent>>; 2],
-    next: usize,
+/// Experts on their way to the GPU: the copy's event, once it is queued.
+type Copying = Arc<OnceLock<Result<GPUEvent, EngineError>>>;
+
+/// Reports a panic of a copying thread to those who wait for the copy.
+struct Report(Copying);
+
+impl Drop for Report {
+    fn drop(&mut self) {
+        self.0.get_or_init(|| Err(EngineError::Device("copying experts to the GPU panicked".into())));
+    }
+}
+
+/// Experts of the model file to be written to device memory through host
+/// memory that the GPU copies from.
+struct ExpertStream {
+    gpu: Arc<GPU>,
+    cpu: Arc<CPUBackend>,
+    /// Rows of a matrix, whether they are stored as Q8_0, and their place.
+    pieces: Vec<(Matrix, bool, Range<usize>)>,
+    after: GPUEvent,
+}
+
+impl ExpertStream {
+    /// Bytes of a piece at most (or one row): the threads take pieces in turn.
+    const PIECE: usize = 1 << 20;
+
+    fn copy(&self, memory: &DeviceBuffer) -> Result<GPUEvent, EngineError> {
+        let places: Vec<Range<usize>> = self.pieces.iter().map(|(_, _, place)| place.clone()).collect();
+        let done = self.gpu.stream_behind(memory, &places, Some(&self.after), |parts| {
+            let write = |(piece, part): &mut (usize, &mut [u8])| match &self.pieces[*piece] {
+                (rows, true, _) => GPUBackend::compact_into(rows, part, None),
+                (rows, false, _) => Ops::copy_streaming(part, rows.bytes()),
+            };
+            // A single worker may be the one that waits for this copy.
+            if self.cpu.kernels().threads() > 1 {
+                self.cpu.kernels().install(|| parts.par_iter_mut().for_each(write));
+            } else {
+                parts.iter_mut().for_each(write);
+            }
+        })?;
+        Ok(done)
+    }
+
+    /// Copy on a thread of its own, so that this one can queue work meanwhile.
+    fn copy_ahead(self, memory: Arc<DeviceBuffer>) -> Result<Copying, EngineError> {
+        let copying = Copying::default();
+        let report = Report(Arc::clone(&copying));
+        std::thread::Builder::new()
+            .name("ertlm-experts".into())
+            .spawn(move || {
+                let done = self.copy(&memory);
+                report.0.get_or_init(|| done);
+            })
+            .map_err(|e| EngineError::Device(format!("starting a thread to copy experts: {e}")))?;
+        Ok(copying)
+    }
 }
 
 /// A copy of an expert into a slot, for the backend's mover thread.
@@ -432,20 +481,20 @@ impl From<GPUError> for EngineError {
 }
 
 impl GPUBackend {
-    /// The platform this build uses: `"hip"` or `"cuda"`.
-    pub fn platform() -> &'static str {
-        GPU::platform()
+    /// The GPUs of this machine, the best first (see [`GPU::devices`]).
+    pub fn devices() -> Vec<DeviceInfo> {
+        GPU::devices()
     }
 
-    /// The names of the GPUs present.
-    pub fn devices() -> Result<Vec<String>, EngineError> {
-        Ok(GPU::devices()?)
-    }
-
-    /// Open GPU `device`; `kernels` compute what does not fit on it, and
-    /// `reserve` bytes of its memory are kept free for caches and work buffers.
-    pub fn open(device: usize, kernels: CPUKernels, reserve: usize) -> Result<GPUBackend, EngineError> {
-        let gpu: Arc<GPU> = GPU::open(device)?;
+    /// Open a GPU, as `settings` say; `kernels` compute what does not fit on it, and `reserve`
+    /// bytes are kept free for caches and work buffers.
+    pub fn open(
+        device: &DeviceInfo,
+        kernels: CPUKernels,
+        reserve: usize,
+        settings: GPUSettings,
+    ) -> Result<GPUBackend, EngineError> {
+        let gpu: Arc<GPU> = GPU::open(device, settings)?;
         let expert_caches: Arc<Mutex<Vec<Weak<Mutex<ExpertCache>>>>> = Arc::new(Mutex::new(Vec::new()));
         let caches: Arc<Mutex<Vec<Weak<Mutex<ExpertCache>>>>> = Arc::clone(&expert_caches);
         // More than is missing: a pass that runs short again waits for the
@@ -456,14 +505,13 @@ impl GPUBackend {
         Ok(GPUBackend {
             gpu,
             expert_caches,
-            cpu: CPUBackend::new(kernels),
+            cpu: Arc::new(CPUBackend::new(kernels)),
             reserve,
             expert_limit: None,
             compact_weights: false,
             keep_bytes: 0,
             pin_experts: Some(false),
             mover: Mutex::new(None),
-            streamer: Mutex::new(None),
             ropes: Mutex::new(HashMap::new()),
             kv_type: KVType::F16,
             kv_floor: Device::DEFAULT_KV_FLOOR,
@@ -581,7 +629,7 @@ impl GPUBackend {
 
     /// Device memory weights may still take.
     fn room(&self) -> Result<usize, EngineError> {
-        let (free, _) = self.gpu.memory()?;
+        let (free, _) = self.gpu.memory();
         Ok(free.saturating_sub(self.reserve))
     }
 
@@ -604,6 +652,9 @@ impl GPUBackend {
     /// of their room from the experts when they run (GPUExperts::give_up),
     /// so that generation keeps those experts.
     fn extra_work(&self) -> usize {
+        if self.is_unified() {
+            return 0; // Passes are short there (see pass_tokens).
+        }
         self.prefill_tokens
             .min(GPUBackend::PLACED_PASS_TOKENS)
             .saturating_sub(Device::RESERVE_TOKENS)
@@ -619,6 +670,17 @@ impl GPUBackend {
         let table: Arc<DeviceBuffer> = Arc::new(self.gpu.upload_f32(rope.inverse_frequencies())?);
         ropes.insert(key, Arc::clone(&table));
         Ok(table)
+    }
+
+    /// `rope` with its table of frequencies.
+    fn rotation<'a>(rope: &Rope, table: &'a DeviceBuffer) -> Rotation<'a> {
+        Rotation {
+            inverse_frequencies: table,
+            pairs: rope.dimensions / 2,
+            offset: rope.offset,
+            interleaved: rope.interleaved,
+            magnitude: rope.magnitude(),
+        }
     }
 
     /// Whether to pin the experts' memory (see GPUOptions::pin_experts):
@@ -654,9 +716,8 @@ impl GPUBackend {
             // is none of theirs.)
             let Some(data) = GPUBackend::contiguous(experts.iter().map(part)) else { continue };
             // SAFETY: the range lies in the model file's mapping, which the
-            // matrices (held by the layer, next to the registration) keep
-            // mapped; dropping the registration waits for the copies.
-            if let Ok(r) = unsafe { self.gpu.register(data) } {
+            // registration keeps mapped and nothing writes to.
+            if let Ok(r) = unsafe { self.gpu.register(data, Some(part(first).owner())) } {
                 pinned.registrations.push(r);
             }
         }
@@ -664,6 +725,51 @@ impl GPUBackend {
             pinned.compacted = self.compact_experts(experts).ok();
         }
         pinned
+    }
+
+    /// Every expert of a layer on the GPU without a copy, where it uses the
+    /// processor's memory and has room to; none of them ever moves.
+    fn experts_in_place(
+        &self,
+        experts: &[ExpertMatrices],
+        room: usize,
+    ) -> Result<Option<Arc<Mutex<ExpertCache>>>, EngineError> {
+        let parts: [fn(&ExpertMatrices) -> &Matrix; 3] = [|e| &e.gate, |e| &e.up, |e| &e.down];
+        let mut blocks: Vec<(Arc<SharedBuffer>, usize)> = Vec::with_capacity(3);
+        for part in parts {
+            let Some(data) = GPUBackend::contiguous(experts.iter().map(part)) else { return Ok(None) };
+            let Some(buffer) = self.in_place(data, part(&experts[0]), room)? else { return Ok(None) };
+            blocks.push((Arc::new(buffer), data.as_ptr() as usize));
+        }
+        let [(gate, g), (up, u), (down, d)] = &blocks[..] else { return Ok(None) };
+        let place = |m: &Matrix, start: usize| SlotMatrix {
+            offset: m.bytes().as_ptr() as usize - start,
+            element_type: m.element_type.id(),
+            rows: m.rows,
+            columns: m.columns,
+            row_bytes: m.row_bytes,
+        };
+        let slots: Vec<Slot> = experts
+            .iter()
+            .enumerate()
+            .map(|(e, m)| {
+                let blocks = [gate, up, down].map(Arc::clone);
+                let matrices = [place(&m.gate, *g), place(&m.up, *u), place(&m.down, *d)];
+                Slot { memory: Some(Arc::new(DeviceExpert { blocks, matrices })), holds: Some(e), moving: None }
+            })
+            .collect();
+        let count: usize = experts.len();
+        let layout: [SlotMatrix; 3] = [SlotMatrix { offset: 0, element_type: 0, rows: 0, columns: 0, row_bytes: 0 }; 3];
+        // (Not listed among the caches that give memory up: it is the file's.)
+        Ok(Some(Arc::new(Mutex::new(ExpertCache {
+            slots,
+            resident: (0..count).map(Some).collect(),
+            counts: vec![0.0; count],
+            calls: 0,
+            layout,
+            slot_bytes: 0,
+            group: count,
+        }))))
     }
 
     /// The memory of `matrices` as one slice, if each begins where the one
@@ -698,7 +804,8 @@ impl GPUBackend {
         }
         let mut buffer: PinnedBuffer = self.gpu.pinned(bytes)?;
         let mut parts: Vec<(&Matrix, &mut [u8])> = Vec::new();
-        let mut rest: &mut [u8] = buffer.as_mut_slice();
+        // SAFETY: nothing was copied from the new buffer yet.
+        let mut rest: &mut [u8] = unsafe { buffer.as_mut_slice() }?;
         for e in experts {
             for m in [&e.gate, &e.up, &e.down] {
                 if self.compacts(m) {
@@ -717,9 +824,20 @@ impl GPUBackend {
         Ok((buffer, offsets))
     }
 
-    /// Whether `m` is stored as Q8_0 on the GPU.
+    /// Whether the GPU uses the processor's memory, and so the model file in
+    /// place.
+    pub fn is_unified(&self) -> bool {
+        self.gpu.info().unified_memory
+    }
+
+    /// Whether `m` is stored as Q8_0 on the GPU (never where the file is
+    /// used in place).
     fn compacts(&self, m: &Matrix) -> bool {
-        self.compact_weights && !m.preserve_type && GPUBackend::compactable(m) && m.bytes().len() > self.keep_bytes
+        self.compact_weights
+            && !self.is_unified()
+            && !m.preserve_type
+            && GPUBackend::compactable(m)
+            && m.bytes().len() > self.keep_bytes
     }
 
     /// Whether `m` is a matrix of 16-bit floats in whole Q8_0 blocks.
@@ -816,15 +934,15 @@ impl GPUBackend {
                 return (None, None);
             }
             let Ok(mut buffer) = self.gpu.pinned(bytes) else { return (None, None) };
-            Self::compact_into(m, buffer.as_mut_slice(), Some(self.cpu.kernels()));
+            // SAFETY: nothing was copied from the new buffer yet.
+            let Ok(memory) = (unsafe { buffer.as_mut_slice() }) else { return (None, None) };
+            Self::compact_into(m, memory, Some(self.cpu.kernels()));
             Some(HostCopy::Compacted(buffer))
         } else if pin {
             // SAFETY: the matrix's bytes lie in the model file's mapping,
-            // which the matrix (held next to the registration) keeps mapped;
-            // dropping the registration waits for the copies. A range that
-            // cannot be registered (as one sharing a page with another
-            // registered matrix) goes through staging memory instead.
-            Some(HostCopy::File(unsafe { self.gpu.register(m.bytes()) }.ok()))
+            // which the registration keeps mapped and nothing writes to. A
+            // range that cannot be registered goes through staging memory.
+            Some(HostCopy::File(unsafe { self.gpu.register(m.bytes(), Some(m.owner())) }.ok()))
         } else {
             Some(HostCopy::File(None))
         };
@@ -836,82 +954,86 @@ impl GPUBackend {
         (copy, pinned)
     }
 
-    /// `out = x m'` for a matrix left in host memory, copied to the GPU
-    /// first; false, having done nothing, when the GPU has no memory for the
-    /// copy (the CPU computes it then: such a matrix stayed in host memory
-    /// for want of room). The copy waits for the work queued before it (its
-    /// buffer may be memory that work frees), and the product waits for the
-    /// copy.
-    fn copied_matmul(
+    /// A matrix left in host memory, copied to the GPU for a call, with its
+    /// element type and row size there; `None` when the GPU has no memory
+    /// for it. The copy waits for the work queued before it (its buffer may
+    /// be memory that work frees), and work queued after waits for the copy.
+    fn copied_matrix(
         &self,
         m: &Matrix,
-        split: Option<&dense::Split>,
         copy: &HostCopy,
-        x: &GPUTensor,
-        n: usize,
-        out: &mut GPUTensor,
-    ) -> Result<bool, EngineError> {
+    ) -> Result<Option<(DeviceBuffer, GGMLType, usize)>, EngineError> {
         let (element_type, row_bytes): (GGMLType, usize) = match copy {
             HostCopy::File(_) => (m.element_type, m.row_bytes),
             HostCopy::Compacted(_) => (GGMLType::Q8_0, GPUBackend::q8_row_bytes(m.columns)),
         };
         let bytes: usize = m.rows * row_bytes;
-        let buffer = match self.gpu.alloc(bytes) {
+        let buffer: DeviceBuffer = match self.gpu.alloc(bytes) {
             Ok(buffer) => buffer,
-            Err(e) if e.code == GPUError::OUT_OF_MEMORY => return Ok(false),
+            Err(e) if e.is_out_of_memory() => return Ok(None),
             Err(e) => return Err(e.into()),
         };
-        let copied: Result<(), GPUError> = match copy {
-            HostCopy::File(None) => buffer.write_bytes_at(0, m.bytes()),
-            HostCopy::File(Some(registration)) => self.gpu.record().and_then(|after| {
-                self.gpu.copy_registered_behind(&buffer, 0, registration, m.bytes(), Some(&after))?.wait_on_gpu()
-            }),
-            HostCopy::Compacted(pinned) => self
-                .gpu
-                .record()
-                .and_then(|after| self.gpu.copy_behind(&buffer, 0, pinned, 0, bytes, Some(&after))?.wait_on_gpu()),
+        let source: PinnedSource<'_> = match copy {
+            HostCopy::File(None) => {
+                buffer.write_bytes_at(0, m.bytes())?;
+                return Ok(Some((buffer, element_type, row_bytes)));
+            }
+            HostCopy::File(Some(registration)) => PinnedSource::Registered(registration, m.bytes()),
+            HostCopy::Compacted(pinned) => PinnedSource::Buffer(pinned, 0, bytes),
         };
-        if let Err(error) = copied {
-            // Part of the copy may be queued: it ends before the buffer can
-            // be reused.
-            let _ = self.gpu.synchronize_copies();
-            return Err(error.into());
-        }
-        if let Some(s) = split {
-            let prefix = &s.front;
-            return prefix.packed(self, Some((&buffer, m.rows)), x, n, out);
-        }
-        let mut batch: [(&DeviceBuffer, usize, &mut DeviceBuffer); 1] = [(&buffer, m.rows, &mut out.buffer)];
-        self.gpu.matmuls(element_type.id(), &mut batch, m.columns, row_bytes, &x.buffer, n)?;
-        Ok(true)
+        let after: GPUEvent = self.gpu.event()?;
+        self.gpu.copy_pinned_batch(&buffer, &[(source, 0)], Some(&after))?.wait_on_gpu()?;
+        Ok(Some((buffer, element_type, row_bytes)))
     }
 
     /// Whether `bytes` of pinned memory leave at least
-    /// [`GPUBackend::UNPINNED_RAM`] and a quarter of the RAM unpinned (Linux,
-    /// whose total memory is known; elsewhere never).
+    /// [`GPUBackend::UNPINNED_RAM`] and a quarter of the RAM unpinned. Never
+    /// where that is not known, nor on Apple's systems, whose GPUs read the
+    /// RAM in place.
     fn ram_allows_pinning(bytes: usize) -> bool {
-        let total: Option<usize> = std::fs::read_to_string("/proc/meminfo").ok().and_then(|info| {
-            let line: &str = info.lines().find(|l| l.starts_with("MemTotal:"))?;
-            Some(line.split_whitespace().nth(1)?.parse::<usize>().ok()? * 1024)
-        });
-        total.is_some_and(|total| total.saturating_sub(bytes) >= GPUBackend::UNPINNED_RAM.max(total / 4))
+        let total = MemoryStatus::of_host().and_then(|status| usize::try_from(status.total).ok());
+        cfg!(not(target_vendor = "apple"))
+            && total.is_some_and(|total| total.saturating_sub(bytes) >= GPUBackend::UNPINNED_RAM.max(total / 4))
     }
 
-    fn upload_weight(&self, m: &Matrix, room: usize) -> Result<Option<DeviceMatrix>, EngineError> {
+    /// `m` in memory the GPU reads: its place in the model file where the GPU
+    /// uses the processor's memory and its driver can read files, else a copy
+    /// in its own; `None` when that would take more than `room` bytes.
+    fn device_matrix(&self, m: &Matrix, room: usize) -> Result<Option<DeviceMatrix>, EngineError> {
+        if self.is_unified()
+            && let Some(buffer) = self.in_place(m.bytes(), m, room)?
+        {
+            return Ok(Some(DeviceMatrix {
+                buffer,
+                element_type: m.element_type.id(),
+                rows: m.rows,
+                columns: m.columns,
+                row_bytes: m.row_bytes,
+            }));
+        }
         if self.device_bytes(m) > room.max(self.gpu.persistent_tail()) {
             return Ok(None);
         }
         let (data, element_type, row_bytes) = GPUBackend::stored(self.compacts(m), m, Some(self.cpu.kernels()));
         let Some(buffer) = self.gpu.upload_weight(&data, room)? else { return Ok(None) };
         Ok(Some(DeviceMatrix {
-            buffer,
-            tiled_q8: false,
-            scales: Mutex::new(None),
+            buffer: buffer.into(),
             element_type: element_type.id(),
             rows: m.rows,
             columns: m.columns,
             row_bytes,
         }))
+    }
+
+    /// `data`, which lies in the mapping of `m`, for the GPU to read in place.
+    fn in_place(&self, data: &[u8], m: &Matrix, room: usize) -> Result<Option<SharedBuffer>, EngineError> {
+        if data.len() > room || !(data.as_ptr() as usize).is_multiple_of(GPUBackend::IN_PLACE_ALIGNMENT) {
+            return Ok(None);
+        }
+        // SAFETY: the data lies in the model file's mapping, which the
+        // registration keeps mapped and nothing writes to.
+        let Ok(registration) = (unsafe { self.gpu.register(data, Some(m.owner())) }) else { return Ok(None) };
+        Ok(registration.buffer(data)?)
     }
 
     /// Queue `job` to the mover thread, starting it if need be.
@@ -924,7 +1046,9 @@ impl GPUBackend {
                 .name("ertlm-mover".into())
                 .spawn(move || {
                     for job in receive {
-                        let _ = job.outcome.set(GPUBackend::move_expert(&gpu, &job));
+                        let report = Report(Arc::clone(&job.outcome));
+                        let moved = GPUBackend::move_expert(&gpu, &job);
+                        report.0.get_or_init(|| moved);
                     }
                 })
                 .map_err(|e| EngineError::Device(format!("cannot start the expert mover: {e}")))?;
@@ -943,7 +1067,8 @@ impl GPUBackend {
     fn move_expert(gpu: &Arc<GPU>, job: &Move) -> Result<GPUEvent, EngineError> {
         let mut pinned = Vec::with_capacity(3);
         let mut last = None;
-        let block = &job.slot.block;
+        // (The slots of a copied expert are parts of one block.)
+        let [block, ..] = &job.slot.blocks;
         let [g, u, d] = &job.slot.matrices;
         let pairs = [(&job.expert.gate, g), (&job.expert.up, u), (&job.expert.down, d)];
         for (part, (m, target)) in pairs.into_iter().enumerate() {
@@ -1000,6 +1125,22 @@ impl GPUBackend {
         )?)
     }
 
+    /// The products of some rows of a matrix: values `first ..` of output
+    /// rows of `rows` values.
+    fn device_rows(
+        &self,
+        d: &DeviceMatrix,
+        x: &GPUTensor,
+        n: usize,
+        first: usize,
+        rows: usize,
+        out: &mut GPUTensor,
+    ) -> Result<(), EngineError> {
+        let product: Product<'_> =
+            Product { out_at: first, out_row: rows, ..Product::new(&d.buffer, d.rows, &mut out.buffer) };
+        Ok(self.gpu.products(d.element_type, &mut [product], d.columns, d.row_bytes, &x.buffer, n)?)
+    }
+
     fn check(condition: bool, what: &str) -> Result<(), EngineError> {
         if condition { Ok(()) } else { Err(EngineError::Invalid(format!("{what} do not match"))) }
     }
@@ -1044,30 +1185,36 @@ impl GPUBackend {
 
 impl DeviceExpert {
     fn parts(&self) -> DeviceExpertParts<'_> {
-        let view = |m: &SlotMatrix| MatrixRef {
-            buffer: &self.block,
-            offset: m.offset,
-            element_type: m.element_type,
-            rows: m.rows,
-            columns: m.columns,
-            row_bytes: m.row_bytes,
+        let view = |i: usize| {
+            let m: &SlotMatrix = &self.matrices[i];
+            MatrixRef {
+                buffer: &self.blocks[i],
+                offset: m.offset,
+                element_type: m.element_type,
+                rows: m.rows,
+                columns: m.columns,
+                row_bytes: m.row_bytes,
+            }
         };
-        let [g, u, d] = &self.matrices;
-        DeviceExpertParts { gate: view(g), up: view(u), down: view(d) }
+        DeviceExpertParts { gate: view(0), up: view(1), down: view(2) }
     }
 
     /// The slots of a block of `count` slots of `layout`, `bytes` apart.
-    fn carve(block: Arc<DeviceBuffer>, layout: [SlotMatrix; 3], bytes: usize, count: usize) -> Vec<Arc<DeviceExpert>> {
+    fn carve(block: Arc<SharedBuffer>, layout: [SlotMatrix; 3], bytes: usize, count: usize) -> Vec<Arc<DeviceExpert>> {
         (0..count)
             .map(|i| {
                 let matrices: [SlotMatrix; 3] = layout.map(|m| SlotMatrix { offset: i * bytes + m.offset, ..m });
-                Arc::new(DeviceExpert { block: Arc::clone(&block), matrices })
+                Arc::new(DeviceExpert { blocks: [(); 3].map(|()| Arc::clone(&block)), matrices })
             })
             .collect()
     }
 }
 
 impl GPUBackend {
+    /// What every address of a matrix read in place must be a multiple of,
+    /// for the kernels' loads of whole words and floats.
+    const IN_PLACE_ALIGNMENT: usize = 16;
+
     /// Without pinned experts, calls of a mixture of experts with at least
     /// this many tokens compute every expert on the GPU, copying the ones it
     /// does not hold for the call: a prompt chunk routes most tokens' experts
@@ -1138,9 +1285,6 @@ impl GPUBackend {
     }
     /// RAM left unpinned at least when experts are pinned by default.
     const UNPINNED_RAM: usize = 16 << 30;
-    /// Bytes of each of the two pinned buffers the copies go through (a
-    /// group exceeds STREAM_BYTES by at most one expert).
-    const STREAM_PINNED: usize = GPUBackend::STREAM_BYTES + (64 << 20);
 
     /// Split the experts the GPU does not hold between the CPU and copies to
     /// the GPU over PCIe (from pinned memory), which run at the same time:
@@ -1151,7 +1295,6 @@ impl GPUBackend {
         &self,
         experts: &GPUExperts,
         misses: Vec<&'a ExpertBatch>,
-        budget: usize,
     ) -> (Vec<&'a ExpertBatch>, Vec<&'a ExpertBatch>) {
         let copyable = |e: usize| {
             let m: &ExpertMatrices = &experts.matrices[e];
@@ -1163,41 +1306,16 @@ impl GPUBackend {
         if misses.is_empty() || experts.pinned.is_empty() {
             return (misses, Vec::new());
         }
-        // On a short decoding step, sending a few multi-megabyte
-        // matrices over PCIe costs more than computing those rows on
-        // the host. Preserve the same eight-lane Q8_0 products on both
-        // sides. Longer jobs and compacted float weights must use the
-        // device representation when a direct pinned copy fits.
-        let mut force_device = Vec::new();
+        // On a short decoding step, sending a few multi-megabyte matrices
+        // over PCIe costs more than computing those rows on the host.
+        let quick = |batch: &&ExpertBatch| {
+            let m = &experts.matrices[batch.0];
+            batch.1.len() <= 4 && [&m.gate, &m.up, &m.down].iter().all(|w| w.element_type == GGMLType::Q8_0)
+        };
+        if misses.len() < 2 || (misses.len() <= 8 && misses.iter().all(quick)) {
+            return (misses, Vec::new());
+        }
         let mut order = misses;
-        if !self.cpu.kernels().is_exact() && self.cpu.kernels().dot().features().avx2_fma && self.gpu.matrix_cores() {
-            let short = order.len() <= 8 && order.iter().all(|(_, tokens)| tokens.len() <= 4);
-            let mut native = true;
-            order.retain(|batch| {
-                let (e, tokens) = *batch;
-                let m = &experts.matrices[*e];
-                let matrices = [&m.gate, &m.up, &m.down];
-                let original = matrices.iter().all(|w| w.element_type == GGMLType::Q8_0);
-                native &= original;
-                if original && tokens.len() <= GPU::EXPERT_TOKENS {
-                    return true;
-                }
-                let whole = matrices.iter().all(|w| w.element_type == GGMLType::Q8_0 || self.compacts(w));
-                let bytes =
-                    matrices.iter().fold(0usize, |n, w| n.saturating_add(self.device_bytes(w)).saturating_add(255));
-                if whole && bytes <= budget / Self::STREAM_AHEAD && copyable(*e) {
-                    force_device.push(*batch);
-                    return false;
-                }
-                true
-            });
-            if short && native {
-                return (order, force_device);
-            }
-        }
-        if order.len() < 2 {
-            return (order, force_device);
-        }
         order.sort_by_key(|(e, tokens)| (std::cmp::Reverse(tokens.len()), *e));
         let (mut cpu, mut gpu): (Vec<_>, Vec<_>) = (Vec::new(), Vec::new());
         let (mut cpu_time, mut gpu_time): (f64, f64) = (0.0, 0.0);
@@ -1214,7 +1332,6 @@ impl GPUBackend {
                 cpu.push(batch);
             }
         }
-        gpu.extend(force_device);
         (cpu, gpu)
     }
 
@@ -1253,23 +1370,20 @@ impl GPUBackend {
         // Copies run ahead of the products by up to STREAM_AHEAD groups: a
         // group's copy starts when its memory is allocated (in the main
         // stream's order), and its products wait for the copy.
-        let mut ahead: std::collections::VecDeque<(DeviceBuffer, Option<Arc<GPUEvent>>)> =
-            std::collections::VecDeque::new();
+        let mut ahead: std::collections::VecDeque<(Arc<DeviceBuffer>, Copying)> = std::collections::VecDeque::new();
         let mut issued: usize = 0;
         for g in 0..groups.len() {
             while issued < groups.len() && issued < g + GPUBackend::STREAM_AHEAD {
                 let (first, layout, bytes) = &groups[issued];
                 let group: Vec<(usize, &ExpertMatrices)> =
                     experts[*first..*first + layout.len()].iter().map(|(i, e, _)| (*i, *e)).collect();
-                let memory: DeviceBuffer = self.gpu.alloc(*bytes)?;
-                let done: Option<Arc<GPUEvent>> = self.copy_into(&group, layout, *bytes, pinned, &memory, None)?;
+                let memory: Arc<DeviceBuffer> = Arc::new(self.gpu.alloc(*bytes)?);
+                let done: Copying = self.copy_into(&group, layout, pinned, &memory, None, false)?;
                 ahead.push_back((memory, done));
                 issued += 1;
             }
             let (memory, done) = ahead.pop_front().expect("issued above");
-            if let Some(done) = done {
-                done.wait_on_gpu()?;
-            }
+            GPUBackend::wait_for_copy(&done)?;
             let (first, layout, _) = &groups[g];
             let group: &[StreamExpert<'_>] = &experts[*first..*first + layout.len()];
             let view = |(at, element_type, row_bytes): (usize, GGMLType, usize), m: &Matrix| MatrixRef {
@@ -1325,11 +1439,6 @@ impl GPUBackend {
         (layout, bytes)
     }
 
-    /// Start copying a group of experts into `memory` (laid out as `layout`
-    /// says, `bytes` in all): straight from pinned memory, or through pinned
-    /// staging memory (with matrix cores), alongside the main stream; the
-    /// returned event completes when the copy is done. Otherwise the copy is
-    /// queued on the main stream itself (and `None` returned).
     /// A free slot of the copy ring of at least `bytes`, with the end of the
     /// work that last read it (`None`: a new slot, after the work queued so
     /// far). A slot too small is replaced; with every slot held, a new one
@@ -1428,7 +1537,7 @@ impl GPUBackend {
             cache.resident.iter().filter(|r| r.is_none()).count() * cache.slot_bytes
         };
         let wanted: usize = n.saturating_mul(GPUBackend::PASS_PER_TOKEN).saturating_add(outside.saturating_mul(2));
-        let available: usize = self.gpu.available()?;
+        let available: usize = self.gpu.available();
         if available < wanted {
             // Only when memory must be given up: waiting at every layer
             // stalled the passes (8K 2045 to 1985 tok/s).
@@ -1446,99 +1555,58 @@ impl GPUBackend {
     /// tok/s.
     const RING_SLOTS: usize = 2;
 
+    /// Start copying a group of experts into `memory` (laid out as `layout`
+    /// says) alongside the main stream, once `after` is done: straight from
+    /// pinned memory, or through staging memory, which with `ahead` a thread
+    /// of its own fills.
     fn copy_into(
         &self,
         group: &[(usize, &ExpertMatrices)],
         layout: &[ExpertLayout],
-        bytes: usize,
         pinned: &PinnedExperts,
-        memory: &DeviceBuffer,
-        after: Option<&GPUEvent>,
-    ) -> Result<Option<Arc<GPUEvent>>, EngineError> {
-        let direct: Option<Vec<(PinnedSource<'_>, usize)>> = group
-            .iter()
-            .zip(layout)
-            .flat_map(|((e, x), parts)| {
+        memory: &Arc<DeviceBuffer>,
+        after: Option<GPUEvent>,
+        ahead: bool,
+    ) -> Result<Copying, EngineError> {
+        // Memory allocated in the main stream's order is free after the work
+        // queued so far.
+        let after: GPUEvent = after.map_or_else(|| self.gpu.event(), Ok)?;
+        let matrices = || {
+            group.iter().zip(layout).flat_map(|((e, x), parts)| {
                 [&x.gate, &x.up, &x.down].into_iter().zip(parts).enumerate().map(move |(part, (m, p))| (*e, part, m, p))
             })
+        };
+        let direct: Option<Vec<(PinnedSource<'_>, usize)>> = matrices()
             .map(|(e, part, m, (at, _, row_bytes))| Some((pinned.source(e, part, m, m.rows * row_bytes)?, *at)))
             .collect();
         if let Some(direct) = direct {
-            // Pinned: the GPU copies the experts itself, once the memory is
-            // free: after `after`, or (memory allocated in the main stream's
-            // order) after the work queued so far.
-            let now: Option<GPUEvent> = if after.is_none() { Some(self.gpu.record()?) } else { None };
-            let after: &GPUEvent = after.or(now.as_ref()).expect("one of the two");
-            let done = self.gpu.copy_pinned_batch(memory, &direct, Some(after))?;
-            return Ok(Some(Arc::new(done)));
+            // Pinned: the GPU copies the experts itself.
+            return Ok(Arc::new(OnceLock::from(Ok(self.gpu.copy_pinned_batch(memory, &direct, Some(&after))?))));
         }
-        let group: Vec<&ExpertMatrices> = group.iter().map(|(_, e)| *e).collect();
-        let group: &[&ExpertMatrices] = &group;
-        if self.gpu.matrix_cores() {
-            return Ok(Some(self.copy_group(group, layout, bytes, memory)?));
-        }
-        for (e, parts) in group.iter().zip(layout) {
-            for (m, (at, _, _)) in [&e.gate, &e.up, &e.down].into_iter().zip(parts) {
-                // Queued on the main stream, so done before the products.
-                let (data, _, _) = GPUBackend::stored(self.compacts(m), m, Some(self.cpu.kernels()));
-                memory.write_bytes_at(*at, &data)?;
+        let mut pieces: Vec<(Matrix, bool, Range<usize>)> = Vec::new();
+        for (_, _, m, (at, _, row_bytes)) in matrices() {
+            let rows = (ExpertStream::PIECE / row_bytes).max(1);
+            for first in (0..m.rows).step_by(rows) {
+                let last = (first + rows).min(m.rows);
+                let place = at + first * row_bytes..at + last * row_bytes;
+                pieces.push((m.rows_view(first..last), self.compacts(m), place));
             }
         }
-        Ok(None)
+        let stream = ExpertStream { gpu: Arc::clone(&self.gpu), cpu: Arc::clone(&self.cpu), pieces, after };
+        if ahead {
+            stream.copy_ahead(Arc::clone(memory))
+        } else {
+            Ok(Arc::new(OnceLock::from(Ok(stream.copy(memory)?))))
+        }
     }
 
-    /// Copy a group of experts into `memory` (laid out as `layout` says,
-    /// `total` bytes) through pinned staging memory; the returned event
-    /// completes when the copy is done.
-    fn copy_group(
-        &self,
-        group: &[&ExpertMatrices],
-        layout: &[ExpertLayout],
-        total: usize,
-        memory: &DeviceBuffer,
-    ) -> Result<Arc<GPUEvent>, EngineError> {
-        let mut streamer = self.streamer.lock().unwrap_or_else(|e| e.into_inner());
-        if streamer.is_none() {
-            let pinned = [self.gpu.pinned(GPUBackend::STREAM_PINNED)?, self.gpu.pinned(GPUBackend::STREAM_PINNED)?];
-            *streamer = Some(Streamer { pinned, busy: [None, None], next: 0 });
+    /// Make the work queued from now on wait for a copy; on the host, until
+    /// the copy is queued.
+    fn wait_for_copy(copying: &Copying) -> Result<(), EngineError> {
+        match copying.wait() {
+            Ok(event) => Ok(event.wait_on_gpu()?),
+            Err(error) => Err(EngineError::Device(error.to_string())),
         }
-        let s: &mut Streamer = streamer.as_mut().expect("made above");
-        let side: usize = s.next;
-        s.next = 1 - side;
-        // The half's previous copy must be done before it is refilled.
-        if let Some(event) = s.busy[side].take() {
-            event.synchronize()?;
-        }
-        if total > s.pinned[side].len() {
-            return Err(EngineError::Invalid("a group of experts larger than the pinned memory".into()));
-        }
-        // The pinned memory split at the matrices' offsets, each part to one copy.
-        let mut parts: Vec<(&Matrix, bool, &mut [u8])> = Vec::with_capacity(3 * group.len());
-        let mut rest: &mut [u8] = &mut s.pinned[side].as_mut_slice()[..total];
-        let mut at: usize = 0;
-        for (e, offsets) in group.iter().zip(layout) {
-            for (m, (offset, _, row_bytes)) in [&e.gate, &e.up, &e.down].into_iter().zip(offsets) {
-                let (_, tail) = std::mem::take(&mut rest).split_at_mut(offset - at);
-                let (part, tail) = tail.split_at_mut(m.rows * row_bytes);
-                parts.push((m, self.compacts(m), part));
-                rest = tail;
-                at = offset + m.rows * row_bytes;
-            }
-        }
-        self.cpu.kernels().install(|| {
-            parts.par_iter_mut().for_each(|(m, compact, part)| {
-                if *compact {
-                    Self::compact_into(m, part, None);
-                } else {
-                    Ops::copy_streaming(part, m.bytes());
-                }
-            });
-        });
-        // The device memory was allocated on the main stream: the copy follows it.
-        let after: GPUEvent = self.gpu.record()?;
-        let done: Arc<GPUEvent> = Arc::new(self.gpu.copy_behind(memory, 0, &s.pinned[side], 0, total, Some(&after))?);
-        s.busy[side] = Some(Arc::clone(&done));
-        Ok(done)
     }
 
     /// Queue `experts`, each over its `(token, slot)` pairs, writing token
@@ -1599,25 +1667,13 @@ impl GPUBackend {
                 },
             }
         }
-        // One launch takes experts of one shape, in whole blocks of 32.
-        let Some(shape) = parts.first().and_then(ExpertShape::of_parts) else { return Ok(false) };
-        let hidden: usize = shape.0.hidden;
-        if !self.gpu.tiled_experts(shape.0)
-            || !hidden.is_multiple_of(32)
-            || !shape.0.ff.is_multiple_of(32)
-            || parts.iter().any(|p| ExpertShape::of_parts(p) != Some(shape))
-        {
+        // One dispatch takes experts of one shape.
+        let Some(shape) = parts.first().and_then(DeviceExpertParts::shape) else { return Ok(false) };
+        if parts.iter().any(|p| p.shape() != Some(shape)) {
             return Ok(false);
         }
-        let weights: Vec<ExpertWeights<'_>> = parts
-            .iter()
-            .map(|p| ExpertWeights {
-                gate: p.gate.buffer,
-                up: p.up.buffer,
-                down: p.down.buffer,
-                offsets: [p.gate.offset, p.up.offset, p.down.offset],
-            })
-            .collect();
+        let hidden: usize = shape.hidden;
+        let weights: Vec<ExpertWeights<'_>> = parts.iter().map(DeviceExpertParts::weights).collect();
         let bias: Option<GPUTensor> = routing.bias.as_deref().map(|b| self.tensor(b)).transpose()?;
         let gate_logits: Option<&GPUTensor> = shared.as_ref().and_then(|s| s.gate_logits).filter(|_| fused.is_some());
         if let Some(g) = gate_logits {
@@ -1643,13 +1699,16 @@ impl GPUBackend {
         let shared_rows: usize = if fused.is_some() { n } else { 0 };
         let rows: usize = n * k + shared_rows;
         let mut slots: GPUTensor = self.alloc(rows * hidden)?;
-        if let Some(p) = held.as_ref()
-            && let Some(done) = &p.done
-        {
-            done.wait_on_gpu()?;
+        let copied = held.as_ref().map_or(Ok(()), |p| GPUBackend::wait_for_copy(&p.done));
+        if copied.is_err() {
+            // The next pass copies the experts again.
+            drop(weights);
+            drop(parts);
+            held.take();
+            return copied.map(|()| false);
         }
         let limit: Option<f32> = routing.swiglu_limit;
-        self.gpu.moe_experts_listed(shape.0, &weights, &lists, &x.buffer, limit, &mut slots.buffer, rows)?;
+        self.gpu.moe_experts_listed(shape, &weights, &lists, &x.buffer, limit, &mut slots.buffer, rows)?;
         // The copy ahead was used; its memory is freed after the queued work.
         drop(weights);
         drop(parts);
@@ -1666,7 +1725,7 @@ impl GPUBackend {
             s.add_to(self, x, n, hidden, out)?;
         }
         experts.count(self, &[])?;
-        let end: GPUEvent = self.gpu.record()?;
+        let end: GPUEvent = self.gpu.event()?;
         // Only the last MOE_AHEAD are ever waited for (pace_moe): the calls
         // before them have run once those have, so their events go now.
         // (Kept until pace_moe took them, the queue grew by an event per
@@ -1722,11 +1781,9 @@ impl GPUBackend {
         for (d, tokens) in experts {
             let token_rows: Vec<usize> = tokens.iter().map(|(t, _)| *t).collect();
             let targets: Vec<usize> = tokens.iter().map(|(t, slot)| t * k + slot).collect();
-            match ExpertShape::of_parts(d) {
-                Some(shape) if tokens.len() <= GPUBackend::EXPERT_GEMM_TOKENS || self.gpu.tiled_experts(shape.0) => {
-                    jobs.push((shape, *d, token_rows, targets, limit))
-                }
-                _ => {
+            match d.shape() {
+                Some(shape) => jobs.push((shape, *d, token_rows, targets, limit)),
+                None => {
                     let token_rows: RowIndices = self.gpu.upload_rows(&token_rows, n)?;
                     let targets: RowIndices = self.gpu.upload_rows(&targets, rows)?;
                     self.device_expert(d, limit, x, &token_rows, tokens.len(), &targets, slots)?;
@@ -1739,44 +1796,43 @@ impl GPUBackend {
         // Experts of one launch share their shape, types and limit.
         let mut groups: Vec<(ExpertShape, Option<f32>, Vec<ExpertJob<'_>>)> = Vec::new();
         for (shape, d, token_rows, targets, limit) in &jobs {
-            let job: ExpertJob<'_> = ExpertJob {
-                gate: d.gate.buffer,
-                up: d.up.buffer,
-                down: d.down.buffer,
-                offsets: [d.gate.offset, d.up.offset, d.down.offset],
-                rows: token_rows,
-                targets,
-            };
+            let job: ExpertJob<'_> = ExpertJob { weights: d.weights(), rows: token_rows, targets };
             match groups.iter_mut().find(|(s, l, _)| s == shape && l == limit) {
                 Some((_, _, members)) => members.push(job),
                 None => groups.push((*shape, *limit, vec![job])),
             }
         }
         for (shape, limit, group) in &groups {
-            self.gpu.moe_experts(shape.0, group, &x.buffer, n, *limit, &mut slots.buffer, rows)?;
+            self.gpu.moe_experts(*shape, group, &x.buffer, n, *limit, &mut slots.buffer, rows)?;
         }
         Ok(())
     }
-
-    /// Without matrix cores, an expert with more tokens than this in one call
-    /// runs as matrix products of its own (tiled for many tokens) instead of
-    /// in the fused expert kernels, which read its weights once per eight
-    /// tokens. (With them, the fused kernels have a tiled form.)
-    const EXPERT_GEMM_TOKENS: usize = 32;
 }
 
 impl GPUExperts {
     /// Calls between two rebalancings of a layer's experts.
     pub const REBALANCE: u64 = 4;
-    /// Blocks of each layer's expert memory (see ExpertCache).
+    /// Blocks of each layer's expert memory (see ExpertCache), about.
     pub const BLOCKS: usize = 4;
     /// Memory given up beyond what an allocation misses (see give_up).
     pub const GIVE_UP_EXTRA: usize = 2 << 30;
     /// Calls of at most this many tokens take a given-up block again.
     pub const REFILL_TOKENS: usize = 8;
 
-    /// Give up the expert memory of whole layers, the least used first,
-    /// until about `missing` bytes are freed (once the work queued that may
+    /// Slots of `slot_bytes` in a block of a layer that has `count`: about a
+    /// `BLOCKS`th of them, as many as leave the least unused of what the GPU's
+    /// memory is taken from the driver in.
+    fn group(count: usize, slot_bytes: usize) -> usize {
+        let wanted = count.div_ceil(GPUExperts::BLOCKS).max(1);
+        let unused = |group: &usize| match group * slot_bytes {
+            0 => 0,
+            bytes if bytes > GPU::BLOCK / 2 => 0,
+            bytes => GPU::BLOCK % bytes,
+        };
+        (wanted.div_ceil(2)..=2 * wanted).min_by_key(|group| (unused(group), group.abs_diff(wanted))).unwrap_or(wanted)
+    }
+
+    /// Give up expert memory, the last block of each layer in turn, until about `missing` bytes are freed (once the work queued that may
     /// read it has run): called by an allocation that does not fit (see
     /// GPU::set_reclaim). Layers whose cache is in use or that have a copy
     /// still running are left as they are: a copy's stream may write the
@@ -1797,25 +1853,24 @@ impl GPUExperts {
         };
         let caches: Vec<Arc<Mutex<ExpertCache>>> =
             caches.lock().unwrap_or_else(|e| e.into_inner()).iter().filter_map(Weak::upgrade).collect();
-        let mut layers: Vec<(f64, &Arc<Mutex<ExpertCache>>)> = Vec::new();
+        let mut layers: Vec<&Arc<Mutex<ExpertCache>>> = Vec::new();
         for cache in &caches {
             let Ok(c) = cache.try_lock() else { continue };
             if c.slots.first().is_none_or(|s| s.memory.is_none()) || copying(&c) {
                 continue;
             }
-            let used: f64 = c.slots.iter().filter_map(|s| s.holds).map(|e| c.counts[e]).sum();
-            layers.push((used, cache));
+            layers.push(cache);
         }
-        layers.sort_by(|a, b| a.0.total_cmp(&b.0));
         let wanted: usize = missing;
         let mut freed: usize = 0;
-        // A block of each layer in turn (the last it has), the least used
-        // layers first: every layer keeps most of its experts, as a layer
-        // with none would copy all of them for every pass.
+        // A block of each layer in turn (the last it has): every layer keeps
+        // most of its experts, as a layer with none would copy all of them for
+        // every pass. In the layers' order, as those of neighbours lie in the
+        // same memory of the driver, which gets it back once all are gone.
         let mut progress: bool = true;
         while freed < wanted && progress {
             progress = false;
-            for (_, cache) in &layers {
+            for cache in &layers {
                 if freed >= wanted {
                     break;
                 }
@@ -1875,34 +1930,29 @@ impl GPUExperts {
         // A block given up for a long pass is taken again once calls are
         // short (generation's) and there is room for it; the counts then
         // fill its slots.
-        // (Calls routed on the GPU, a long pass's, give no routes.) Every
-        // block there is room for, at once: an answer to a long prompt is
-        // often a few dozen tokens.
+        // (Calls routed on the GPU, a long pass's, give no routes.) One a
+        // call, so that the layers' blocks lie as they were made: see
+        // give_up.
         if !routes.is_empty() && routes.len() <= GPUExperts::REFILL_TOKENS {
             let group: usize = cache.group.max(1);
-            let mut shed: bool = false;
-            for first in (0..cache.slots.len()).step_by(group) {
-                if cache.slots[first].memory.is_some() {
-                    continue;
-                }
+            let missing = (0..cache.slots.len()).step_by(group).find(|first| cache.slots[*first].memory.is_none());
+            if let Some(first) = missing {
                 let count: usize = group.min(cache.slots.len() - first);
                 // With the margin an allocation keeps free, so that taking
                 // the block back never makes other layers give theirs up.
-                let bytes: usize = count * cache.slot_bytes + GPU::MARGIN;
+                let bytes: usize = count * cache.slot_bytes + backend.gpu.margin();
                 // What the long passes left (the copy ring's buffers, pooled
                 // temporaries) goes first.
-                if !shed && backend.room()? < bytes {
-                    backend.shed_pass_memory()?;
-                    shed = true;
-                }
                 if backend.room()? < bytes {
-                    break;
+                    backend.shed_pass_memory()?;
                 }
-                let Ok(block) = backend.gpu.alloc_exact(count * cache.slot_bytes) else { break };
-                let memory: Vec<Arc<DeviceExpert>> =
-                    DeviceExpert::carve(Arc::new(block), cache.layout, cache.slot_bytes, count);
-                for (slot, memory) in cache.slots[first..first + count].iter_mut().zip(memory) {
-                    slot.memory = Some(memory);
+                if backend.room()? >= bytes
+                    && let Ok(block) = backend.gpu.alloc_exact(count * cache.slot_bytes)
+                {
+                    let memory = DeviceExpert::carve(Arc::new(block.into()), cache.layout, cache.slot_bytes, count);
+                    for (slot, memory) in cache.slots[first..first + count].iter_mut().zip(memory) {
+                        slot.memory = Some(memory);
+                    }
                 }
             }
         }
@@ -1928,7 +1978,7 @@ impl GPUExperts {
             return Ok(());
         }
         // After the work queued so far, which may read the slots' experts.
-        let after = Arc::new(backend.gpu.record()?);
+        let after = Arc::new(backend.gpu.event()?);
         for (best, slot) in plan {
             let outcome: MoveOutcome = Arc::new(OnceLock::new());
             let queued: Result<(), EngineError> = backend.queue_move(Move {
@@ -1969,7 +2019,10 @@ impl Backend for GPUBackend {
     type Selection = BlockSelection;
 
     fn name(&self) -> String {
-        format!("{}:{} ({})", GPU::platform(), self.gpu.device(), self.gpu.name())
+        let info: &DeviceInfo = self.gpu.info();
+        // The number a user names it by (see DeviceChoice).
+        let number: usize = GPU::devices_of(info.backend).iter().position(|d| d.index == info.index).unwrap_or(0);
+        format!("{}:{number} ({})", info.backend.to_string().to_lowercase(), info.name)
     }
 
     fn host_kernels(&self) -> &CPUKernels {
@@ -1978,19 +2031,19 @@ impl Backend for GPUBackend {
 
     fn weight(&self, m: &Matrix) -> Result<GPUWeight, EngineError> {
         let supported: bool = GPU::supports_type(m.element_type.id());
-        if supported && let Some(device) = self.upload_weight(m, self.room()?)? {
+        if supported && let Some(device) = self.device_matrix(m, self.room()?)? {
             return Ok(GPUWeight::Device(device));
         }
         let (copy, pinned): (Option<HostCopy>, Option<PinnedShare>) =
             if supported { self.host_copy(m) } else { (None, None) };
-        Ok(GPUWeight::Host(HostMatrix { copy, pinned, matrix: m.clone(), split: None }))
+        Ok(GPUWeight::Host(HostMatrix { copy, pinned, matrix: m.clone(), front: None }))
     }
 
     fn dense_loader<'a>(
         &self,
         tensors: impl Iterator<Item = &'a ertlm_gguf::GGUFTensorInfo>,
     ) -> Result<impl Fn(&Matrix) -> Result<GPUWeight, EngineError>, EngineError> {
-        let plan = if self.copy_tokens > 1 && self.gpu.matrix_cores() {
+        let plan = if self.copy_tokens > 1 && !self.is_unified() {
             dense::Plan::new(tensors, self.room()?)
         } else {
             dense::Plan::default()
@@ -2020,9 +2073,7 @@ impl Backend for GPUBackend {
 
     fn greedy(&self, logits: GPUTensor, width: usize, out: &mut [Option<u32>]) -> Result<(), EngineError> {
         Self::check(width > 0 && width.checked_mul(out.len()) == Some(logits.len), "greedy logits")?;
-        if (1..=65535).contains(&out.len())
-            && self.timed("greedy", || Ok(self.gpu.greedy(&logits.buffer, width, out)?))?
-        {
+        if !out.is_empty() && self.timed("greedy", || Ok(self.gpu.greedy(&logits.buffer, width, out)?))? {
             return Ok(());
         }
         crate::model::greedy_rows(&self.read(&logits)?, width, out)
@@ -2051,70 +2102,74 @@ impl Backend for GPUBackend {
                     "matrix product sizes",
                 )?;
             }
-            // A readback waits for earlier commands. Do it before the
-            // resident launches so their work can overlap the host rows.
-            let overlap = n == 1 && products.iter().any(|(w, _)| matches!(w, GPUWeight::Host(h) if h.split.is_some()));
-            let mut host = if overlap { Some(x.buffer.download_f32(x.len)?) } else { None };
-            // Products on the GPU of one element type and row size share a launch.
-            type ProductKey = (u32, usize, usize, bool);
-            let mut groups: Vec<(ProductKey, Vec<usize>)> = Vec::new();
-            for (i, (w, out)) in products.iter_mut().enumerate() {
-                if let Some(d) = w.device_part(n) {
-                    if !d.tiled_q8 && n >= dense::PACKED_TOKENS && d.packed(self, None, x, n, out)? {
+            // The rows the CPU computes need the input read back, which waits
+            // for the work queued before: first of all, so that the GPU's
+            // products run beside the CPU's.
+            let copies = |h: &HostMatrix| n >= self.copy_tokens && h.copy.is_some();
+            let on_cpu = |w: &GPUWeight| matches!(w, GPUWeight::Host(h) if !copies(h));
+            let mut input: Option<Vec<f32>> =
+                if products.iter().any(|(w, _)| on_cpu(w)) { Some(x.buffer.download_f32(x.len)?) } else { None };
+            // Products of one element type and row size prepare their input once.
+            type ProductKey = (u32, usize, usize);
+            let mut groups: Vec<(ProductKey, Vec<Product<'_>>)> = Vec::new();
+            let mut hosts: Vec<(&HostMatrix, usize, usize)> = Vec::new();
+            let mut outputs: Vec<&mut GPUTensor> = Vec::new();
+            for (w, out) in products.iter_mut() {
+                let (rows, _) = w.shape();
+                let device: Option<&DeviceMatrix> = match w {
+                    GPUWeight::Device(d) => Some(d),
+                    GPUWeight::Host(h) => h.front.as_ref(),
+                };
+                if let GPUWeight::Host(h) = w {
+                    // Its rows wait until the others are queued.
+                    if let Some(d) = device {
+                        self.device_rows(d, x, n, 0, rows, out)?;
+                    }
+                    hosts.push((h, outputs.len(), rows));
+                    outputs.push(out);
+                } else if let Some(d) = device {
+                    let key: ProductKey = (d.element_type, d.columns, d.row_bytes);
+                    let product: Product<'_> = Product::new(&d.buffer, d.rows, &mut out.buffer);
+                    match groups.iter_mut().find(|(k, _)| *k == key) {
+                        Some((_, members)) => members.push(product),
+                        None => groups.push((key, vec![product])),
+                    }
+                }
+            }
+            for ((element_type, columns, row_bytes), members) in &mut groups {
+                self.gpu.products(*element_type, members, *columns, *row_bytes, &x.buffer, n)?;
+            }
+            for (h, output, rows) in hosts {
+                let (out, m) = (&mut *outputs[output], &h.matrix);
+                let first: usize = rows - m.rows;
+                if let Some(copy) = h.copy.as_ref().filter(|_| copies(h)) {
+                    let copied = self.timed("matmuls:copied", || self.copied_matrix(m, copy))?;
+                    if let Some((buffer, element_type, row_bytes)) = copied {
+                        let (rows, columns) = (m.rows, m.columns);
+                        let d = DeviceMatrix {
+                            buffer: buffer.into(),
+                            element_type: element_type.id(),
+                            rows,
+                            columns,
+                            row_bytes,
+                        };
+                        self.device_rows(&d, x, n, first, first + rows, out)?;
                         continue;
                     }
-                    let key = (d.element_type, d.columns, d.row_bytes, d.tiled_q8);
-                    match groups.iter_mut().find(|(k, members)| *k == key && members.len() < GPU::PRODUCTS) {
-                        Some((_, members)) => members.push(i),
-                        None => groups.push((key, vec![i])),
-                    }
                 }
-            }
-            for ((element_type, columns, row_bytes, tiled), members) in &groups {
-                let mut batch: Vec<(&DeviceBuffer, usize, &mut DeviceBuffer)> = Vec::with_capacity(members.len());
-                for (i, (w, out)) in products.iter_mut().enumerate() {
-                    if members.contains(&i)
-                        && let Some(d) = w.device_part(n)
-                    {
-                        batch.push((&d.buffer, d.rows, &mut out.buffer));
-                    }
-                }
-                if *tiled {
-                    self.gpu.q8_tiles(&mut batch, *columns, &x.buffer, n)?;
-                } else {
-                    self.gpu.matmuls(*element_type, &mut batch, *columns, *row_bytes, &x.buffer, n)?;
-                }
-            }
-            for (w, out) in products.iter_mut() {
-                let GPUWeight::Host(h) = w else { continue };
-                if (2..64).contains(&n)
-                    && (n < dense::PACKED_TOKENS || n < self.copy_tokens || h.copy.is_none())
-                    && let Some(split) = h.split.as_deref()
-                    && self.short_split(h, split, x, n, out, &mut host)?
-                {
-                    continue;
-                }
-                if let Some(copy) = &h.copy
-                    && n >= self.copy_tokens
-                    && (h.split.is_none() || n >= dense::PACKED_TOKENS)
-                    && self.timed("matmuls:copied", || {
-                        self.copied_matmul(&h.matrix, h.split.as_deref(), copy, x, n, out)
-                    })?
-                {
-                    continue;
-                }
-                let (m, offset) = match h.split.as_deref() {
-                    Some(split) if n == 1 => (&h.matrix, split.front.rows),
-                    Some(split) => (&split.full, 0),
-                    None => (&h.matrix, 0),
+                let values: &[f32] = match &mut input {
+                    Some(values) => values,
+                    input => input.insert(x.buffer.download_f32(x.len)?),
                 };
-                if host.is_none() {
-                    host = Some(x.buffer.download_f32(x.len)?);
-                }
-                let input = host.as_deref().expect("downloaded above");
                 let mut y = self.cpu.zeros(n * m.rows)?;
-                self.cpu.kernels().matmul(m, input, n, &mut y);
-                out.buffer.write_f32_at(offset, &y)?;
+                self.gpu.start()?;
+                self.cpu.kernels().matmul(m, values, n, &mut y);
+                if m.rows == rows {
+                    out.buffer.write_f32_at(0, &y)?;
+                } else {
+                    let part: DeviceBuffer = self.gpu.upload_f32(&y)?;
+                    self.gpu.copy_columns((&part, m.rows, 0), (&mut out.buffer, rows, first), n, m.rows)?;
+                }
             }
             Ok(())
         })
@@ -2124,7 +2179,7 @@ impl Backend for GPUBackend {
         self.timed("rms_norm", || {
             let width: usize = weight.len;
             Self::check(width > 0 && x.len == out.len && x.len.is_multiple_of(width), "norm sizes")?;
-            Ok(self.gpu.rms_norm(&x.buffer, &weight.buffer, eps, x.len / width, width, &mut out.buffer)?)
+            Ok(self.gpu.rms_norm(&x.buffer, &weight.buffer, eps, x.len / width, width, 1, &mut out.buffer)?)
         })
     }
 
@@ -2140,15 +2195,7 @@ impl Backend for GPUBackend {
             GPUBackend::check(group > 0 && weight.len > 0 && weight.len.is_multiple_of(group), "norm group")?;
             GPUBackend::check(x.len == out.len && x.len.is_multiple_of(weight.len), "norm sizes")?;
             let groups: usize = weight.len / group;
-            Ok(self.gpu.group_rms_norm(
-                &x.buffer,
-                &weight.buffer,
-                eps,
-                x.len / group,
-                group,
-                groups,
-                &mut out.buffer,
-            )?)
+            Ok(self.gpu.rms_norm(&x.buffer, &weight.buffer, eps, x.len / group, group, groups, &mut out.buffer)?)
         })
     }
 
@@ -2161,13 +2208,13 @@ impl Backend for GPUBackend {
 
     fn activate(&self, x: &mut GPUTensor, scale: f32, f: Activation) -> Result<(), EngineError> {
         self.timed("activate", || {
-            let code: u32 = match f {
-                Activation::Identity => 0,
-                Activation::SiLU => 1,
-                Activation::Sigmoid => 2,
+            let f: ertlm_gpu::Activation = match f {
+                Activation::Identity => ertlm_gpu::Activation::Identity,
+                Activation::SiLU => ertlm_gpu::Activation::SiLU,
+                Activation::Sigmoid => ertlm_gpu::Activation::Sigmoid,
             };
             let len: usize = x.len;
-            Ok(self.gpu.activate(&mut x.buffer, len, scale, code)?)
+            Ok(self.gpu.activate(&mut x.buffer, len, scale, f)?)
         })
     }
 
@@ -2176,42 +2223,6 @@ impl Backend for GPUBackend {
             GPUBackend::check(s.len > 0 && x.len > 0 && x.len.is_multiple_of(s.len), "row scales")?;
             let width: usize = x.len / s.len;
             Ok(self.gpu.scale_rows(&mut x.buffer, &s.buffer, s.len, width)?)
-        })
-    }
-
-    fn try_hyper_down(
-        &self,
-        x: &GPUTensor,
-        n: usize,
-        streams: usize,
-        [(down, low), (inject, weights)]: [(&GPUWeight, &mut GPUTensor); 2],
-    ) -> Result<bool, EngineError> {
-        let (GPUWeight::Device(a), GPUWeight::Device(b)) = (down, inject) else { return Ok(false) };
-        if a.tiled_q8
-            || b.tiled_q8
-            || a.element_type != GGMLType::Q8_0.id()
-            || a.element_type != b.element_type
-            || a.columns != b.columns
-            || a.row_bytes != b.row_bytes
-            || b.rows != streams
-            || n > 4
-        {
-            return Ok(false);
-        }
-        Self::check(
-            n.checked_mul(a.columns) == Some(x.len)
-                && n.checked_mul(a.rows) == Some(low.len)
-                && n.checked_mul(streams) == Some(weights.len),
-            "hyper-connection projections",
-        )?;
-        self.timed("hyper_down", || {
-            Ok(self.gpu.hyper_down_q8(
-                &x.buffer,
-                n,
-                a.columns,
-                a.row_bytes,
-                [(&a.buffer, a.rows, &mut low.buffer), (&b.buffer, b.rows, &mut weights.buffer)],
-            )?)
         })
     }
 
@@ -2236,51 +2247,6 @@ impl Backend for GPUBackend {
             let width: usize = out.len / n;
             Ok(self.gpu.hyper_mix(&normed.buffer, &gate.buffer, n, streams, width, &mut out.buffer)?)
         })
-    }
-
-    fn hyper_up_mix(
-        &self,
-        x: &GPUTensor,
-        up: &GPUWeight,
-        normed: &GPUTensor,
-        n: usize,
-        streams: usize,
-        width: usize,
-        out: &mut GPUTensor,
-    ) -> Result<(), EngineError> {
-        GPUBackend::check(
-            n > 0
-                && streams > 0
-                && width > 0
-                && x.len.is_multiple_of(n)
-                && n.checked_mul(width) == Some(out.len)
-                && out.len.checked_mul(streams) == Some(normed.len),
-            "hyper-connection mix sizes",
-        )?;
-        if let GPUWeight::Device(d) = up
-            && !d.tiled_q8
-            && streams.checked_mul(width) == Some(d.rows)
-            && n.checked_mul(d.columns) == Some(x.len)
-            && self.timed("hyper_up_mix", || {
-                Ok(self.gpu.hyper_up_mix(
-                    d.element_type,
-                    &d.buffer,
-                    width,
-                    d.columns,
-                    d.row_bytes,
-                    &x.buffer,
-                    n,
-                    streams,
-                    &normed.buffer,
-                    &mut out.buffer,
-                )?)
-            })?
-        {
-            return Ok(());
-        }
-        let mut gate: GPUTensor = self.output(normed.len)?;
-        self.matmuls(x, n, &mut [(up, &mut gate)])?;
-        self.hyper_mix(normed, &gate, n, streams, out)
     }
 
     fn hyper_combine_norm(
@@ -2441,7 +2407,7 @@ impl Backend for GPUBackend {
         width: usize,
     ) -> Result<(), EngineError> {
         self.timed("copy_columns", || {
-            Ok(self.gpu.copy_columns(&src.buffer, src_row, src_at, &mut dst.buffer, dst_row, dst_at, n, width)?)
+            Ok(self.gpu.copy_columns((&src.buffer, src_row, src_at), (&mut dst.buffer, dst_row, dst_at), n, width)?)
         })
     }
 
@@ -2474,7 +2440,7 @@ impl Backend for GPUBackend {
             };
             let y: Vec<f32> = cache.forward(params, &inputs, self.cpu.kernels())?;
             GPUBackend::check(y.len() == out.len, "latent attention output size")?;
-            Ok(out.buffer.write_f32(&y)?)
+            Ok(out.buffer.write_f32_at(0, &y)?)
         })
     }
 
@@ -2503,15 +2469,8 @@ impl Backend for GPUBackend {
                 Some(r) => Some(self.rope_table(r.rope)?),
                 None => None,
             };
-            let rope: Option<HeadsRope<'_>> = rope.as_ref().zip(table.as_deref()).map(|(r, t)| HeadsRope {
-                inverse_frequencies: t,
-                pairs: r.rope.dimensions / 2,
-                offset: r.rope.offset,
-                interleaved: r.rope.interleaved,
-                magnitude: r.rope.magnitude(),
-                inverse: r.inverse,
-                start: r.start,
-            });
+            let rope: Option<(Rotation<'_>, usize, bool)> =
+                rope.as_ref().zip(table.as_deref()).map(|(r, t)| (GPUBackend::rotation(r.rope, t), r.start, r.inverse));
             Ok(self.gpu.heads(&mut x.buffer, l, norm, rope)?)
         })
     }
@@ -2533,11 +2492,7 @@ impl Backend for GPUBackend {
         self.timed("copy_recurrent_state", || {
             Ok(match state {
                 GPURecurrentState::Device { history, state } => {
-                    let mut h: DeviceBuffer = self.gpu.alloc(history.bytes())?;
-                    let mut s: DeviceBuffer = self.gpu.alloc(state.bytes())?;
-                    h.copy_bytes_from(history, history.bytes())?;
-                    s.copy_bytes_from(state, state.bytes())?;
-                    GPURecurrentState::Device { history: h, state: s }
+                    GPURecurrentState::Device { history: history.duplicate()?.into(), state: state.duplicate()?.into() }
                 }
                 GPURecurrentState::Host { history, state } => {
                     GPURecurrentState::Host { history: history.clone(), state: state.clone() }
@@ -2670,14 +2625,8 @@ impl Backend for GPUBackend {
                 "block selection sizes",
             )?;
             let table: Arc<DeviceBuffer> = self.rope_table(rope)?;
-            let index_rope: IndexRope<'_> = IndexRope {
-                inverse_frequencies: &table,
-                pairs: rope.dimensions / 2,
-                offset: rope.offset,
-                interleaved: rope.interleaved,
-                magnitude: rope.magnitude(),
-            };
-            cache.append(&raw_keys.buffer, shape.n, &key_norm.buffer, shape.eps, index_rope)?;
+            let rotation: Rotation<'_> = GPUBackend::rotation(rope, &table);
+            cache.append(&raw_keys.buffer, shape.n, &key_norm.buffer, shape.eps, rotation)?;
             if BlockIndexer::keeps_everything(&shape) {
                 return Ok(None);
             }
@@ -2698,17 +2647,61 @@ impl Backend for GPUBackend {
             [&e.gate, &e.up, &e.down].iter().all(|m| GPU::supports_type(m.element_type.id()))
         };
         let supported: bool = layers.iter().flatten().all(computes);
-        // Experts go in arena chunks (GPU::alloc_persistent): the room less
-        // the slack those take, so that the key/value set-aside stays free.
-        let fit: usize = if bytes == 0 || !supported {
-            0
-        } else {
-            self.expert_room()?.saturating_sub(GPU::PERSISTENT_SLACK) / bytes
-        };
-        let per_layer: usize = (fit / layers.len().max(1)).min(self.expert_limit.unwrap_or(usize::MAX));
+        let mut room: usize = if bytes == 0 { 0 } else { self.expert_room()? };
+        let mut in_place: Vec<Option<Arc<Mutex<ExpertCache>>>> = Vec::with_capacity(layers.len());
+        for matrices in &layers {
+            let size: usize = matrices.iter().map(ExpertMatrices::bytes).sum();
+            let reads =
+                self.is_unified() && size <= room && matrices.iter().all(computes) && self.expert_limit.is_none();
+            let cache = if reads { self.experts_in_place(matrices, room)? } else { None };
+            if cache.is_some() {
+                room -= size;
+            }
+            in_place.push(cache);
+        }
+        // Less the slack of their blocks, so that the key/value set-aside
+        // stays free.
+        let fit: usize = if bytes == 0 || !supported { 0 } else { room.saturating_sub(GPU::PERSISTENT_SLACK) / bytes };
+        let others: usize = in_place.iter().filter(|cache| cache.is_none()).count();
+        let per_layer: usize = (fit / others.max(1)).min(self.expert_limit.unwrap_or(usize::MAX));
         let pin: bool = self.pins(&layers);
+        let mut plans: Vec<BlockPlan> = Vec::with_capacity(layers.len());
+        for (matrices, cache) in layers.iter().zip(&in_place) {
+            // Every expert of a layer in the same layout, or none on the GPU.
+            let layout = if cache.is_none() { self.slot_layout(matrices) } else { None };
+            plans.push(layout.map_or_else(BlockPlan::default, |(layout, slot_bytes)| {
+                let count: usize = per_layer.min(matrices.len());
+                BlockPlan { layout, slot_bytes, count, group: GPUExperts::group(count, slot_bytes) }
+            }));
+        }
+        // Blocks of `group` slots, each of which can be freed whole: the first
+        // of every layer, then the second, and so on, as they are given up in
+        // the opposite order (see GPUExperts::give_up). What is given up
+        // together then lies together, and goes back to the driver.
+        let mut memory: Vec<Vec<Arc<DeviceExpert>>> = plans.iter().map(|_| Vec::new()).collect();
+        while plans.iter().zip(&memory).any(|(plan, memory)| memory.len() < plan.count) {
+            for (plan, memory) in plans.iter_mut().zip(&mut memory) {
+                let size: usize = plan.group.min(plan.count - memory.len());
+                if size == 0 {
+                    continue;
+                }
+                match self.gpu.alloc_exact(size * plan.slot_bytes) {
+                    Ok(block) => {
+                        memory.extend(DeviceExpert::carve(Arc::new(block.into()), plan.layout, plan.slot_bytes, size))
+                    }
+                    // Less room than planned: the layer keeps what it has.
+                    Err(error) if error.is_out_of_memory() => plan.count = memory.len(),
+                    Err(error) => return Err(error.into()),
+                }
+            }
+        }
         let mut placed: Vec<GPUExperts> = Vec::with_capacity(layers.len());
-        for matrices in layers {
+        for (((matrices, cache), plan), memory) in layers.into_iter().zip(in_place).zip(plans).zip(memory) {
+            if let Some(cache) = cache {
+                let pinned: Arc<PinnedExperts> = Arc::default();
+                placed.push(GPUExperts { cache, matrices, pinned, prefetch: Mutex::new(None) });
+                continue;
+            }
             // Pinned memory is what the GPU copies experts from to compute
             // them: experts of a type it has no kernels for are not pinned,
             // and so stay the CPU's (pinned, they were sent to the GPU by
@@ -2718,32 +2711,19 @@ impl Backend for GPUBackend {
             } else {
                 PinnedExperts::default()
             };
-            // Every expert of a layer in the same layout, or none on the GPU.
-            let layout: Option<([SlotMatrix; 3], usize)> = self.slot_layout(&matrices);
-            let count: usize = if layout.is_some() { per_layer.min(matrices.len()) } else { 0 };
-            let (layout, slot_bytes) = layout
-                .unwrap_or(([SlotMatrix { offset: 0, element_type: 0, rows: 0, columns: 0, row_bytes: 0 }; 3], 0));
-            let mut slots: Vec<Slot> = Vec::with_capacity(count);
+            let mut slots: Vec<Slot> = Vec::with_capacity(plan.count);
             let mut resident: Vec<Option<usize>> = vec![None; matrices.len()];
-            let group: usize = count.div_ceil(GPUExperts::BLOCKS).max(1);
-            if count > 0 {
-                // Blocks of `group` slots, each of which can be freed whole.
-                let mut memory: Vec<Arc<DeviceExpert>> = Vec::with_capacity(count);
-                for first in (0..count).step_by(group) {
-                    let size: usize = group.min(count - first);
-                    let block: Arc<DeviceBuffer> = Arc::new(self.gpu.alloc_exact(size * slot_bytes)?);
-                    memory.extend(DeviceExpert::carve(block, layout, slot_bytes, size));
+            // The first experts fill the slots until the counts say better.
+            for (e, (m, memory)) in matrices.iter().zip(memory).enumerate() {
+                let targets = memory.blocks.iter().zip(&memory.matrices);
+                for (matrix, (block, target)) in [&m.gate, &m.up, &m.down].into_iter().zip(targets) {
+                    let (data, _, _) = GPUBackend::stored(self.compacts(matrix), matrix, Some(self.cpu.kernels()));
+                    block.write_bytes_at(target.offset, &data)?;
                 }
-                // The first experts fill the slots until the counts say better.
-                for (e, (m, memory)) in matrices.iter().zip(memory).enumerate() {
-                    for (matrix, target) in [&m.gate, &m.up, &m.down].into_iter().zip(&memory.matrices) {
-                        let (data, _, _) = GPUBackend::stored(self.compacts(matrix), matrix, Some(self.cpu.kernels()));
-                        memory.block.write_bytes_at(target.offset, &data)?;
-                    }
-                    slots.push(Slot { memory: Some(memory), holds: Some(e), moving: None });
-                    resident[e] = Some(e);
-                }
+                slots.push(Slot { memory: Some(memory), holds: Some(e), moving: None });
+                resident[e] = Some(e);
             }
+            let BlockPlan { layout, slot_bytes, group, .. } = plan;
             let counts: Vec<f64> = vec![0.0; matrices.len()];
             let cache: Arc<Mutex<ExpertCache>> =
                 Arc::new(Mutex::new(ExpertCache { slots, resident, counts, calls: 0, layout, slot_bytes, group }));
@@ -2753,7 +2733,7 @@ impl Backend for GPUBackend {
         // What placement really left: the experts' memory comes in whole
         // arena chunks, so the set-aside may be more than is free beyond
         // the reserve and the long passes' temporaries.
-        let (free, _) = self.gpu.memory()?;
+        let (free, _) = self.gpu.memory();
         let left: usize = free.saturating_sub(self.reserve.saturating_add(self.extra_work()));
         let mut set_aside = self.kv_set_aside.lock().unwrap_or_else(|e| e.into_inner());
         *set_aside = (*set_aside).min(left);
@@ -2762,9 +2742,10 @@ impl Backend for GPUBackend {
     }
 
     fn prepare_experts(&self, experts: &GPUExperts, n: usize, ahead: bool) -> Result<bool, EngineError> {
-        // Only for passes that will use nearly every expert, and only from
-        // pinned memory (copying through staging would take the CPU now).
-        if n < GPUBackend::PREFETCH_TOKENS || experts.pinned.is_empty() {
+        // Only for passes that will use nearly every expert.
+        let computes =
+            |e: &ExpertMatrices| [&e.gate, &e.up, &e.down].iter().all(|m| GPU::supports_type(m.element_type.id()));
+        if n < GPUBackend::PREFETCH_TOKENS || !experts.matrices.iter().all(computes) {
             return Ok(false);
         }
         if !ahead {
@@ -2798,7 +2779,7 @@ impl Backend for GPUBackend {
                 .unwrap_or(0)
         };
         let left: usize =
-            self.gpu.available()?.saturating_sub(n * GPUBackend::TEMPORARY_PER_TOKEN).saturating_add(spare);
+            self.gpu.available().saturating_sub(n * GPUBackend::TEMPORARY_PER_TOKEN).saturating_add(spare);
         let all = wanted.iter().map(|e| &experts.matrices[*e]);
         let (layout, bytes) = self.stream_layout(all, self.stream_budget().min(left));
         if layout.is_empty() {
@@ -2809,19 +2790,22 @@ impl Backend for GPUBackend {
         let complete = layout.len() == wanted.len();
         wanted.truncate(layout.len());
         let group: Vec<_> = wanted.iter().map(|&e| (e, &experts.matrices[e])).collect();
-        let copied = self.copy_into(&group, &layout, bytes, &experts.pinned, &memory, after.as_ref());
+        let copied = self.copy_into(&group, &layout, &experts.pinned, &memory, after, true);
         let slot: Option<(Arc<GPU>, Arc<SlotState>)> = Some((Arc::clone(&self.gpu), state));
         // (Made before the copy's result is looked at: on an error, dropping
         // it gives the slot back after whatever of the copy was queued.)
-        let mut prefetch = Prefetch { experts: wanted, layout, memory, done: None, complete, slot };
-        prefetch.done = copied?;
+        let failed = || Arc::new(OnceLock::from(Err(EngineError::Device("no copy was started".into()))));
+        let done = copied.as_ref().map_or_else(|_| failed(), Arc::clone);
+        let prefetch = Prefetch { experts: wanted, layout, memory, done, complete, slot };
+        copied?;
         *experts.prefetch.lock().unwrap_or_else(|e| e.into_inner()) = Some(prefetch);
         Ok(complete)
     }
 
     fn pass_tokens(&self, chunk: usize, most: usize) -> usize {
         let chunk: usize = chunk.max(1);
-        if most <= chunk {
+        // (Longer passes spare copies of experts, which only cards make.)
+        if most <= chunk || self.is_unified() {
             return chunk;
         }
         // The memory free and the experts' (which they give up for long
@@ -2839,7 +2823,7 @@ impl Backend for GPUBackend {
             held += c.slots.iter().filter(|s| s.memory.is_some()).count() * c.slot_bytes;
             layer = layer.max(c.resident.len() * c.slot_bytes);
         }
-        let Ok(available) = self.gpu.available() else { return chunk };
+        let available: usize = self.gpu.available();
         let room: usize = available.saturating_add(held).saturating_sub(2 * layer + GPUBackend::PASS_SPARE);
         // A short tail may join the pass (an eighth more; Engine::pass_length).
         let fits: usize = room / (GPUBackend::PASS_PER_TOKEN + GPUBackend::PASS_PER_TOKEN / 8) / chunk * chunk;
@@ -2880,10 +2864,10 @@ impl Backend for GPUBackend {
                     up: GPUWeight::Device(u),
                     down: GPUWeight::Device(d),
                     ..
-                }) if !g.tiled_q8 && !u.tiled_q8 && !d.tiled_q8 => {
+                }) => {
                     let parts: DeviceExpertParts<'_> =
                         DeviceExpertParts { gate: g.view(), up: u.view(), down: d.view() };
-                    ExpertShape::of_parts(&parts).filter(|s| s.0.hidden == hidden).map(|s| (s, parts))
+                    parts.shape().filter(|s| s.hidden == hidden).map(|s| (s, parts))
                 }
                 _ => None,
             };
@@ -2946,7 +2930,7 @@ impl Backend for GPUBackend {
             let held: usize = prefetch.as_ref().map_or(0, |p| p.memory.bytes());
             let budget: usize = self.stream_budget().saturating_sub(held).max(GPUBackend::STREAM_FLOOR);
             let (host_batches, mut streamed): (Vec<_>, Vec<_>) =
-                if stream { (Vec::new(), host_batches) } else { self.share_misses(experts, host_batches, budget) };
+                if stream { (Vec::new(), host_batches) } else { self.share_misses(experts, host_batches) };
             streamed.extend(ready);
             let host: bool = !host_batches.is_empty();
             if host && !eager {
@@ -3011,12 +2995,7 @@ impl Backend for GPUBackend {
                 }
             }
             if let Some(p) = &prefetch {
-                self.timed("moe:wait", || {
-                    if let Some(done) = &p.done {
-                        done.wait_on_gpu()?;
-                    }
-                    Ok(())
-                })?;
+                self.timed("moe:wait", || GPUBackend::wait_for_copy(&p.done))?;
                 self.timed("moe:early", || {
                     self.queue_experts(&early, None, routing.swiglu_limit, x, n, k, rows, &mut slots)
                 })?;
@@ -3036,6 +3015,7 @@ impl Backend for GPUBackend {
                 // Match every CPU result to its original route, even after sorting the work.
                 let jobs: Vec<(&ExpertMatrices, &[(usize, usize)])> =
                     host_batches.iter().map(|(e, tokens)| (&experts.matrices[*e], tokens.as_slice())).collect();
+                self.gpu.start()?;
                 let results: Vec<Vec<f32>> =
                     self.timed("moe:cpu", || Ok(self.cpu.experts(&jobs, &input, routing.swiglu_limit)))?;
                 let mut by_slot: Vec<Option<&[f32]>> = vec![None; n * k];
@@ -3094,8 +3074,8 @@ impl Backend for GPUBackend {
     fn recurrent_state(&self, shape: &DeltaNetShape) -> Result<GPURecurrentState, EngineError> {
         shape.check()?;
         Ok(GPURecurrentState::Device {
-            history: self.gpu.zeros(shape.channels() * (shape.conv_kernel - 1) * 4)?,
-            state: self.gpu.zeros(shape.value_heads * shape.key_dim * shape.value_dim * 4)?,
+            history: self.gpu.zeros(shape.channels() * (shape.conv_kernel - 1) * 4)?.into(),
+            state: self.gpu.zeros(shape.value_heads * shape.key_dim * shape.value_dim * 4)?.into(),
         })
     }
 
@@ -3132,11 +3112,6 @@ impl GPUBackend {
         self.timed("delta_net", || {
             let s: DeltaNetShape = input.shape;
             s.check()?;
-            let bytes =
-                input.n.checked_mul(s.channels()).and_then(|values| values.checked_mul(4)).ok_or_else(|| {
-                    EngineError::Invalid("Gated DeltaNet scratch size exceeds the address space".into())
-                })?;
-            let mut scratch: DeviceBuffer = self.gpu.alloc(bytes)?;
             let arguments: DeltaNetArguments<'_> = DeltaNetArguments {
                 n: input.n,
                 key_heads: s.key_heads,
@@ -3158,8 +3133,8 @@ impl GPUBackend {
             // A parked state moves back to the GPU.
             if let GPURecurrentState::Host { history, state: values } = state {
                 let restored = GPURecurrentState::Device {
-                    history: self.gpu.upload_f32(history)?,
-                    state: self.gpu.upload_f32(values)?,
+                    history: self.gpu.upload_f32(history)?.into(),
+                    state: self.gpu.upload_f32(values)?.into(),
                 };
                 *state = restored;
             }
@@ -3167,17 +3142,10 @@ impl GPUBackend {
             if checkpoint {
                 let mut h = self.gpu.alloc(history.bytes())?;
                 let mut s = self.gpu.alloc(state.bytes())?;
-                self.gpu.delta_net_checkpoint(
-                    arguments,
-                    history,
-                    state,
-                    &mut scratch,
-                    &mut out.buffer,
-                    Some((&mut h, &mut s)),
-                )?;
-                Ok(Some(GPURecurrentState::Device { history: h, state: s }))
+                self.gpu.delta_net(arguments, history, state, &mut out.buffer, Some((&mut h, &mut s)))?;
+                Ok(Some(GPURecurrentState::Device { history: h.into(), state: s.into() }))
             } else {
-                self.gpu.delta_net(arguments, history, state, &mut scratch, &mut out.buffer)?;
+                self.gpu.delta_net(arguments, history, state, &mut out.buffer, None)?;
                 Ok(None)
             }
         })
@@ -3211,5 +3179,58 @@ impl Drop for GPUBackend {
                 100.0 * seconds / total
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ertlm_gguf::{GGUFLimits, GGUFSplit, GGUFValue, GGUFWriter};
+
+    /// A copy ahead that failed is reported once. The next pass copies again.
+    #[test]
+    fn a_failed_copy_ahead_does_not_outlive_its_pass() {
+        let Some(info) = GPUBackend::devices().into_iter().next() else { return };
+        let (hidden, ff, count, n) = (64usize, 64usize, 4usize, GPUBackend::PREFETCH_TOKENS);
+        let mut file = GGUFWriter::new();
+        file.set("general.architecture", GGUFValue::String("test".into()));
+        for name in ["gate", "up", "down"] {
+            let shape = [hidden as u64, ff as u64, count as u64];
+            file.tensor(name, &shape, GGMLType::F32, vec![0u8; hidden * ff * count * 4]).unwrap();
+        }
+        let path = std::env::temp_dir().join(format!("ertlm-failed-copy-{}.gguf", std::process::id()));
+        file.write_to(&mut std::fs::File::create(&path).unwrap()).unwrap();
+        let split = GGUFSplit::open_paths(std::slice::from_ref(&path), GGUFLimits::default()).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let weights = crate::weights::Weights::new(Arc::new(split)).unwrap();
+        let matrices = |name: &str| weights.matrices(name, hidden, ff, count).unwrap().into_iter();
+        let layer: Vec<ExpertMatrices> = matrices("gate")
+            .zip(matrices("up"))
+            .zip(matrices("down"))
+            .map(|((gate, up), down)| ExpertMatrices { gate, up, down })
+            .collect();
+        let b = GPUBackend::open(&info, CPUKernels::new(2), 1 << 30, GPUSettings::default())
+            .unwrap()
+            .with_expert_limit(Some(0));
+        let experts = b.experts(vec![layer]).unwrap().pop().unwrap();
+        let routing = Routing {
+            experts: count,
+            top_k: 2,
+            gating: Gating::Softmax,
+            normalize: true,
+            normalize_epsilon: None,
+            scale: 1.0,
+            bias: None,
+            swiglu_limit: None,
+        };
+        let (x, logits) = (b.zeros(n * hidden).unwrap(), b.zeros(n * count).unwrap());
+        let mut out = b.zeros(n * hidden).unwrap();
+        let mut pass = || b.moe(&x, n, &logits, None, &experts, &routing, None, &mut out);
+        assert!(b.prepare_experts(&experts, n, false).unwrap());
+        let failed = Arc::new(OnceLock::from(Err(EngineError::Device("no memory".into()))));
+        experts.prefetch.lock().unwrap().as_mut().unwrap().done = failed;
+        assert!(pass().is_err());
+        assert!(b.prepare_experts(&experts, n, false).unwrap());
+        pass().unwrap();
     }
 }

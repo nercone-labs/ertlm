@@ -316,18 +316,21 @@ fn logits_match_llama_cpp() {
 #[cfg(feature = "gpu")]
 #[test]
 fn gpu_logits_match_llama_cpp() {
-    match ertlm::GPUBackend::devices() {
-        Ok(d) if !d.is_empty() => {}
-        _ => {
-            assert!(std::env::var_os("ERTLM_REQUIRE_GPU").is_none(), "a GPU was required but could not be opened");
-            eprintln!("no GPU: skipping");
-            return;
-        }
-    }
+    let Some(info) = ertlm::GPUBackend::devices().into_iter().next() else {
+        assert!(std::env::var_os("ERTLM_REQUIRE_GPU").is_none(), "a GPU was required but none was found");
+        eprintln!("no GPU: skipping");
+        return;
+    };
     let reference: Vec<f32> = Model4::reference();
     let v: usize = Shape::VOCAB;
     for limit in [None, Some(0)] {
-        let backend = ertlm::GPUBackend::open(0, CPUKernels::new(2).exact(true), Device::DEFAULT_GPU_RESERVE).unwrap();
+        let backend = ertlm::GPUBackend::open(
+            &info,
+            CPUKernels::new(2).exact(true),
+            Device::DEFAULT_GPU_RESERVE,
+            Default::default(),
+        )
+        .unwrap();
         let device: Device = Device::GPU(Arc::new(backend.with_expert_limit(limit)));
         let model: Arc<dyn Model> = Model4::load(&device);
         let mut one: Box<dyn Sequence> = Arc::clone(&model).new_sequence(TOKENS.len()).unwrap();

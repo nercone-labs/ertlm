@@ -57,28 +57,27 @@ Use `--prefix-cache 0` to isolate requests and benchmark uncached work.
 | `--threads N` | one per physical core with limits for small Qwen3.5 models (see below) | CPU worker threads. A positive value overrides automatic selection. |
 | `--context N` | the model's limit, at most 32768 | longest sequence, prompt and output together; caches grow with use, so a large value costs nothing until it is used |
 | `--override-kv KEY=TYPE:VALUE` | none | replace a metadata value of the model file (repeatable); TYPE is `int`, `float`, `bool` or `str`, and only keys of the model's architecture (`qwen35.…`) can be replaced. See [Longer contexts](#longer-contexts) |
-| `--prefill-chunk N` | 256 on CPU and Metal. For Qwen3.5 up to 2 GiB, 1024 on Metal and 512 on multithreaded Apple Silicon CPUs without `--exact`. With `--metal-f16` on Metal 4 and enough headroom, 2048 up to 2 GiB and 512 above 2 through 16 GiB for Qwen3.5. 4096 on HIP/CUDA (Qwen4 up to 16384) | prompt tokens run through the model at once. Unset on a GPU, Qwen4 runs passes of up to 16384 tokens as the GPU's memory allows: routed experts in GPU memory give theirs up while the prompt runs and take it again while the answer is generated (the first answer tokens after a long prompt are a little slower). Set, every pass has this many tokens; over 4096 may need a larger `--gpu-reserve` |
+| `--prefill-chunk N` | 256 on the CPU, or 512 for Qwen3.5 up to 2 GiB on multithreaded Apple Silicon without `--exact`. 4096 on a GPU (Qwen4 up to 16384), or 512 on one that shares the processor's memory | prompt tokens run through the model at once. Unset on a GPU, Qwen4 runs passes of up to 16384 tokens as the GPU's memory allows: routed experts in GPU memory give theirs up while the prompt runs and take it again while the answer is generated (the first answer tokens after a long prompt are a little slower). Set, every pass has this many tokens; over 4096 may need a larger `--gpu-reserve` |
 | `--chat-template FILE` | the model's | a Jinja chat template to use instead |
-| `--device D` | `cpu` | where to run: `cpu`, `gpu` (the first GPU), `gpu:N` or `metal` |
+| `--device D` | `cpu` | where to run: `cpu`, `gpu` (the best GPU) or `vulkan`, `cuda`, `hip`, `metal`, each with `:N` for number N, counted from 0. See [Choosing a device](#choosing-a-device) |
 | `--exact` | off | CPU products with f32 activations (slower) |
 | `--cpu-q16` | off | Use 16-bit activations for integer CPU products up to 15 tokens. Larger CPU products use f32 activations. This also applies to work done on the host with a GPU backend. Device kernels retain their own precision. Mutually exclusive with `--exact`. |
 | `--draft N` | `1` | Verify up to N guesses in one step (0 to 64). Qwen4 uses its prediction block unless a separate model is given. |
 | `--draft-model GGUF` | off | Use a separate model with compatible token IDs for proposals. Requires `--draft` above zero. |
-| `--draft-device DEVICE` | `cpu` | Run the separate model on `cpu`, `metal`, `gpu` or `gpu:N`. Requires `--draft-model`. |
+| `--draft-device DEVICE` | `cpu` | Run the separate model on another device, given as for `--device`. Requires `--draft-model`. |
 | `--lookup-draft N` | adaptive for greedy Qwen4 with `--draft` above zero, off otherwise | Verify up to N guesses from this request's last 4096 tokens (0 disables lookup, maximum 64). A matching suffix takes priority over model drafts. The automatic window starts at 2 and shrinks on a miss or grows up to 7 on success. |
 | `--prefix-cache N` | `4` for `run` and `chat`, `0` for `serve` and `bench` | sequences kept to continue later prompts that start the same way (each holds its caches; `0` keeps none) |
 | `--gpu-reserve G` | `2.5` | GiB of GPU memory kept free for caches and work buffers; the weights that do not fit stay in RAM and the CPU computes them |
-| `--gpu-keep-mib M` | `0` | Keep each F16 or BF16 matrix of at most M MiB in its original format on HIP/CUDA. The threshold includes expert matrices and applies per matrix, before compaction. Larger values can reduce rounding error but consume more memory and reduce throughput. Mutually exclusive with `--gpu-full-weights`. |
+| `--gpu-memory G` | what is free, or what Metal recommends | the most GiB of GPU memory to use. Lower it when other programs will need more later: what they hold already is left to them |
+| `--gpu-cache DIR` | off | keep the kernels compiled for HIP in this directory, so that later starts need not compile them again. The GPU runs what is in it: choose one that only you can write to. It can be deleted at any time. Vulkan and Metal do not need it |
+| `--gpu-keep-mib M` | `0` | Keep each F16 or BF16 matrix of at most M MiB in its original format on the GPU. The threshold includes expert matrices and applies per matrix, before compaction. Larger values can reduce rounding error but consume more memory and reduce throughput. Mutually exclusive with `--gpu-full-weights`. |
 | `--gpu-full-weights` | off | keep matrices of 16-bit floats (bf16, f16) as they are on the GPU; by default eligible matrices use Q8_0. Qwen4 residual-stream up-projections of rank ≤ 256 retain their source precision |
 | `--kv-cache T` | `f16` | how key/value caches store keys and values: `f16`, or `q8` (8 bits with an f16 scale per 32 values: about half the memory; GPU only) |
 | `--gpu-kv-floor G` | `1.5` | GiB of GPU memory that key/value caches leave free for work buffers; cache pages beyond it go to pinned RAM, which the GPU reads across the bus (slower, but no crash) |
 | `--gpu-kv-positions N` | context length | positions of key/value cache that routed experts leave GPU memory for, at most half of the memory they could take (see below) |
 | `--gpu-copy-tokens N` | `16` | tokens from which a product of a matrix left in RAM (no room on the GPU) runs on the GPU, the matrix copied there for it; fewer run on the CPU, which reads the matrix from RAM faster than the bus copies it but computes far more slowly |
-| `--gpu-pin-experts W` | `auto` | pin the experts, and the matrices the GPU has no room for, in RAM for the GPU's copies: `always`, `never`, or `auto` (when at least 16 GiB and a quarter of the RAM stay unpinned). Without it they are copied through staging memory, more slowly |
+| `--gpu-pin-experts W` | `auto` | pin the experts, and the matrices the GPU has no room for, in RAM for the GPU's copies: `always`, `never`, or `auto` (when at least 16 GiB and a quarter of the RAM stay unpinned; never on Apple's systems). Without it they are copied through staging memory, more slowly |
 | `--gpu-profile` | off | time every GPU operation (which slows it down) and print a table to standard error at the end |
-| `--metal-tokens N` | `16` | Metal: tokens from which matrix products may run on the GPU; fewer run on the CPU (see below) |
-| `--metal-f16` | off | Allow f16 input tiles with f32 accumulation for Q8_0, Q4_K, Q5_K and Q6_K on Metal 4. May change token choices. Incompatible with `--exact`. |
-| `--metal-work M` | `64` | Metal: MiB of matrices times tokens from which a batch of products runs on the GPU; less runs on the CPU |
 
 ### Chat template limits
 
@@ -119,8 +118,7 @@ The next window shrinks if the recent acceptance rate is low. Try
 For Qwen3.5 with up to 1 GiB of tensor data and `--exact` off, automatic
 selection limits the CPU worker count on two types of machines.
 
-- Apple Silicon uses at most twice the performance core count for CPU and
-  Metal execution.
+- Apple Silicon uses at most twice the performance core count.
 - For CPU execution on Linux, a 16-core AMD CPU with AVX2, FMA and F16C
   but without AVX-512F uses 12 workers. On a Ryzen 9 5900XT this improved
   prompt throughput for Qwen3.5-0.8B Q8_0.
@@ -154,61 +152,48 @@ reference CPU products and the sequential recurrence. For small Qwen3.5
 models, use `--prefill-chunk 256` to reduce the temporary activation storage
 and shorten the interval between cancellation checks.
 
-## Dense models on HIP and CUDA
+## Choosing a device
 
-A Qwen3.5-family model may slightly exceed the memory available after
-`--gpu-reserve`. On a device with matrix cores, ErtLM can split large
-Q4_K, Q5_K and Q6_K projections by row. During single-token generation
-the CPU handles the rows in RAM while the GPU works on its own rows.
-This applies when the estimated shortfall exceeds 2% and is at most 20%
-of the eligible weights. Set `--gpu-copy-tokens 1` to disable splitting
-and try copying host matrices even for a single token.
+`--device gpu` takes the best GPU there is. The same card can be reached
+through several interfaces, and `gpu:N` counts it once for each. To choose
+one, name it: `--device vulkan`, `cuda`, `hip` or `metal`, with `:N` for GPU
+number N, counted from 0 (`vulkan:1` is the second). A device that is not there is refused with a list of
+those that are.
 
-## Metal on Apple Silicon
+| Interface | GPUs | Systems |
+|---|---|---|
+| Vulkan 1.3 | AMD, NVIDIA, Intel and others | Linux, FreeBSD, Android |
+| CUDA | NVIDIA | Linux |
+| HIP | AMD (ROCm 6 or later) | Linux |
+| Metal | Apple Silicon and others Metal supports | macOS |
 
-Build with `cargo install ertlm-cli --features metal` and select
-`--device metal`. In a Metal build, `--device gpu:0` also selects Metal when
-HIP and CUDA are absent. Metal runs dense matrix products from the
-memory-mapped GGUF in unified memory. For compatible Gated DeltaNet
-layers with 128-wide heads and four convolution taps, Metal can also
-run the mixer, both normalizations, residual additions and feed-forward
-network in one submission if the weights fit. The usual dispatch
-thresholds apply. Metal 4 can also run full Qwen3.5 attention
-layers with 256-wide heads and a 64-channel rotary embedding. This
-requires at least 16 prompt tokens. The temporary KV copy is capped
-at 64 MiB, after which the CPU processes the attention from its pages.
-The CPU handles other recurrent steps, routed experts, small projections
-and quantization types without a Metal kernel. `--gpu-reserve` sets the
-headroom for mapped weights in the recommended Metal working set. The KV cache uses `f16`. The CUDA and HIP
-options for pinning, copying, compaction, cache placement and kernel
-profiling apply to those backends.
+Kernels are compiled for the GPU when they first run. Through Vulkan and
+Metal that is hardly noticed. HIP takes a second or so for each kernel, so the
+first answers of each start are slow, unless `--gpu-cache DIR` keeps them. On the
+AMD card we measure with, Vulkan was the faster one for prompts, and `gpu` prefers it.
+When part of a dense model runs on the CPU, answers came about a quarter faster
+through HIP (`--device hip --gpu-cache DIR`), prompts a third slower.
 
-The larger automatic chunks with `--metal-f16` require tensor support
-and at least 4 GiB of headroom in the recommended working set after
-subtracting the reserve and model tensor bytes. Use `--prefill-chunk`
-to cap the time between cancellation checks or reduce temporary memory.
-On macOS 15 and newer, ErtLM requests residency for mapped weights
-while processing batches. Metal can evict them at any time.
+Qwen models run on the GPU as a whole, as far as their weights fit. The attention
+of DeepSeek models, and all of Mistral 5 but its dense projections, run on the
+CPU. On a GPU that
+shares the processor's memory (Apple Silicon), weights are read from the
+model file in place, without a copy.
 
-Metal needs macOS 13 or later. By default, single-token generation stays
-on the CPU to avoid paying for a GPU submission and a wait at each step.
-A batch is eligible for Metal when it has at least `--metal-tokens`
-tokens and the matrix size in MiB times the token count reaches
-`--metal-work`. The defaults were measured on an M5. On a machine with
-few CPU cores and a large GPU, try lower thresholds for short prompts. A larger `--prefill-chunk`
-can improve throughput for long prompts and increase the time other
-requests wait between steps. Set it to 256 to reduce the pass size on
-small Qwen3.5 models. If Metal fails while
-a model runs, the CPU computes instead and a warning is printed.
+GPUs with matrix units (recent AMD cards through Vulkan or HIP, NVIDIA's from
+the RTX 30 series on, Apple's)
+compute prompts in 16-bit floats with 32-bit sums. This can change close
+decisions compared with the CPU, as can an expert that runs on the CPU in one
+step and on the GPU in the next.
 
-On Apple GPU family 10 or newer with Metal 4, try `--device metal
---metal-f16` for prompts using Q8_0, Q4_K, Q5_K or Q6_K. This includes
-mixed files such as Q4_K_M. The GPU rounds the decoded weights and
-activations to f16 for tensor products of at least 16 tokens, accumulates
-in f32 and returns f32. If a tile input falls outside the finite f16 range,
-the whole batch runs again in f32 before the CPU reads any output. This also
-covers the intermediate activation of a fused SwiGLU. The option leaves
-other matrix formats, short products and older devices unchanged.
+## When a dense model does not quite fit
+
+A Qwen3.5-family model may exceed the memory available after `--gpu-reserve`.
+ErtLM can then split large Q4_K, Q5_K and Q6_K matrices by row. During
+single-token generation the CPU computes the rows in RAM while the GPU works on
+its own. This applies when the estimated shortfall exceeds 2% and is at most a
+third of the eligible weights. Set `--gpu-copy-tokens 1` to disable splitting
+and copy host matrices even for a single token.
 
 ## Mistral 5 Nano and Flash Preview
 
@@ -240,7 +225,7 @@ on only when needed. The keys and their defaults are llama.cpp's
 (`rope.scaling.yarn_beta_fast` 32, `yarn_beta_slow` 1, `yarn_ext_factor` 1,
 `attn_factor` 1).
 
-On HIP and CUDA, key/value caches take memory page by page as a sequence grows
+On a GPU, key/value caches take memory page by page as a sequence grows
 (256 positions a page). Pages go to GPU memory while more than
 `--gpu-kv-floor` stays free, and to pinned RAM after that, so a long context
 does not fail for lack of GPU memory. Attention over pages in RAM is limited

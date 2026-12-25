@@ -45,11 +45,6 @@ impl<B: Backend> DeltaNetWeights<B> {
         keep: Option<&mut Option<DeltaUndo<B>>>,
         y: &mut B::Tensor,
     ) -> Result<(), EngineError> {
-        // A tentative window needs projected inputs for rewind. Only
-        // a committed pass can keep those intermediates on the device.
-        if keep.is_none() && b.try_delta_project(x, n, self, None, state, y)? {
-            return Ok(());
-        }
         let inner = self.shape.value_heads * self.shape.value_dim;
         let mut inputs = Inputs::<B> {
             qkv: b.output(n * self.shape.channels())?,

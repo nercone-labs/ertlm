@@ -17,9 +17,11 @@ path = "src/main.rs"
 doc = false
 
 [features]
-# GPU backends (see the ertlm crate).
-hip = ["ertlm/hip"]
+default = ["vulkan", "cuda", "hip", "metal"]
+# What GPUs are reached through (see the ertlm crate).
+vulkan = ["ertlm/vulkan"]
 cuda = ["ertlm/cuda"]
+hip = ["ertlm/hip"]
 metal = ["ertlm/metal"]
 
 [dependencies]

@@ -20,8 +20,8 @@ privately through GitHub Security Advisories:
 
 Please include:
 
-- the version (or commit) affected, the platform, and the backend (CPU, HIP,
-  CUDA);
+- the version (or commit) affected, the platform, and the device (CPU, or
+  the GPU and what it is reached through: Vulkan, CUDA, HIP, Metal);
 - which part is affected (for example the GGUF reader, the OpenAI-compatible
   API, a GPU kernel);
 - how to reproduce it: a request, a model file or a short program, and what
@@ -62,7 +62,7 @@ Out of scope:
   each other;
 - denial of service on a server listening beyond 127.0.0.1 without API keys,
   or from settings that raise the documented limits;
-- vulnerabilities in dependencies (soyokaze, tokio, ROCm, CUDA, ...) that
+- vulnerabilities in dependencies (soyokaze, mibri, tokio, GPU drivers, ...) that
   ErtLM does not make worse; report those upstream;
 - issues that need an attacker to already control the process, its
   configuration or the machine.

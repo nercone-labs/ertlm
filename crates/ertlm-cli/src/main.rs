@@ -117,9 +117,9 @@ struct ModelArgs {
     /// Replace a metadata value of the model: KEY=TYPE:VALUE with TYPE int, float, bool or str (repeatable; e.g. qwen35.rope.scaling.type=str:yarn).
     #[arg(long, value_name = "KEY=TYPE:VALUE", value_parser = |s: &str| ertlm::MetadataOverride::parse(s).map_err(|e| e.to_string()))]
     override_kv: Vec<ertlm::MetadataOverride>,
-    /// Prompt tokens per pass. CPU and Metal default to 256. For Qwen3.5 up to 2 GiB,
-    /// Metal uses 1024 and multithreaded Apple Silicon CPUs without --exact use 512.
-    /// HIP/CUDA use 4096, or up to 16384 for Qwen4 as GPU memory allows.
+    /// Prompt tokens per pass. The CPU defaults to 256, or 512 for Qwen3.5 up to 2 GiB on
+    /// multithreaded Apple Silicon without --exact. A GPU uses 4096, or up to 16384 for
+    /// Qwen4 as its memory allows; one that shares the processor's memory, 512.
     #[arg(long)]
     prefill_chunk: Option<usize>,
     /// A Jinja chat template file to use instead of the model's.
@@ -145,7 +145,7 @@ struct ModelArgs {
     /// Verify N suffix guesses at most (0: off, omitted: adaptive for greedy Qwen4 with drafting).
     #[arg(long)]
     lookup_draft: Option<usize>,
-    /// Prompt states kept for reuse (default: 4 locally, 0 when serving).
+    /// Prompt states kept for reuse (default: 4 for run and chat, 0 for serve and bench).
     #[arg(long)]
     prefix_cache: Option<usize>,
     /// GiB of GPU memory to keep free for caches and work buffers; weights that do not fit stay in RAM.
@@ -154,10 +154,10 @@ struct ModelArgs {
     /// Keep 16-bit float matrices as they are on the GPU instead of storing them as Q8_0 (more memory, slower).
     #[arg(long)]
     gpu_full_weights: bool,
-    /// Keep F16/BF16 matrices up to this size in MiB at original precision on HIP/CUDA.
+    /// Keep F16/BF16 matrices up to this size in MiB at original precision on the GPU.
     #[arg(long, default_value_t = 0, conflicts_with = "gpu_full_weights")]
     gpu_keep_mib: usize,
-    /// Pin the experts in RAM for the GPU: always, never, or auto (when at least 16 GiB and a quarter of the RAM stay unpinned).
+    /// Pin the experts in RAM for the GPU: always, never, or auto (on Linux, when at least 16 GiB and a quarter of the RAM stay unpinned).
     #[arg(long, default_value = "auto", value_parser = ["auto", "always", "never"])]
     gpu_pin_experts: String,
     /// Tokens from which a product of a matrix left in RAM (no room on the GPU) runs on the GPU, the matrix copied there; fewer run on the CPU.
@@ -166,15 +166,12 @@ struct ModelArgs {
     /// Time every GPU operation (slower) and print a table when done.
     #[arg(long)]
     gpu_profile: bool,
-    /// Metal: tokens from which matrix products may run on the GPU; fewer run on the CPU.
-    #[arg(long, default_value_t = ertlm::Device::DEFAULT_METAL_TOKENS)]
-    metal_tokens: usize,
-    /// Use f16 input tiles with f32 accumulation for Q8_0, Q4_K, Q5_K and Q6_K prompts on Metal 4 (may change rounding).
-    #[arg(long, conflicts_with = "exact")]
-    metal_f16: bool,
-    /// Metal: MiB of matrices times tokens from which products run on the GPU; less runs on the CPU.
-    #[arg(long, default_value_t = ertlm::Device::DEFAULT_METAL_WORK >> 20)]
-    metal_work: usize,
+    /// GiB of the GPU's memory to use at most (default: what is free, or what Metal recommends).
+    #[arg(long)]
+    gpu_memory: Option<f64>,
+    /// Directory to keep the kernels compiled for HIP in, which takes seconds each time without. Nothing is written if unset.
+    #[arg(long, value_name = "DIR")]
+    gpu_cache: Option<PathBuf>,
     /// How key/value caches store keys and values: f16, or q8 (8-bit, half the memory; GPU only).
     #[arg(long, default_value = "f16", value_parser = ertlm::KVCacheType::parse)]
     kv_cache: ertlm::KVCacheType,
@@ -184,7 +181,7 @@ struct ModelArgs {
     /// Positions of key/value cache that routed experts leave GPU memory for (default: the context length).
     #[arg(long)]
     gpu_kv_positions: Option<usize>,
-    /// Where to run: cpu, gpu (the first GPU), gpu:N or metal.
+    /// Where to run: cpu, gpu (the best GPU), or vulkan, cuda, hip or metal; :N for number N, counted from 0 (gpu:1 is the second).
     #[arg(long, default_value = "cpu", value_parser = DeviceChoice::parse)]
     device: DeviceChoice,
 }
@@ -259,9 +256,13 @@ impl ModelArgs {
         };
         config.gpu_copy_tokens = self.gpu_copy_tokens;
         config.gpu_profile = self.gpu_profile;
-        config.metal_tokens = self.metal_tokens;
-        config.metal_f16 = self.metal_f16;
-        config.metal_work = self.metal_work.saturating_mul(1 << 20);
+        config.gpu_memory = match self.gpu_memory {
+            Some(size) if !(size > 0.0 && size < 1e6) => {
+                return Err(Failure(format!("--gpu-memory {size} is out of range")));
+            }
+            size => size.map(|size| (size * (1u64 << 30) as f64) as usize),
+        };
+        config.gpu_cache = self.gpu_cache.clone();
         config.kv_type = self.kv_cache;
         if !(self.gpu_kv_floor >= 0.0 && self.gpu_kv_floor < 1e6) {
             return Err(Failure(format!("--gpu-kv-floor {} is out of range", self.gpu_kv_floor)));
@@ -292,6 +293,9 @@ impl ModelArgs {
             options.context_length = config.context_length;
             options.device = self.draft_device.unwrap_or(DeviceChoice::CPU);
             options.threads = config.threads;
+            options.gpu_memory = config.gpu_memory;
+            options.gpu_cache = config.gpu_cache.clone();
+            options.gpu_reserve = config.gpu_reserve;
             options.prefix_cache = 0;
             options.draft_tokens = 0;
             let draft = Engine::load(&options)?;
@@ -489,20 +493,13 @@ impl Cli {
     const TERMINATE: i32 = 15;
 
     /// Wait for the signal that asks the server to stop, and give its
-    /// number: an interrupt (Ctrl-C) or, on Unix, a termination request
-    /// (what service managers and containers send).
+    /// number: an interrupt (Ctrl-C) or a termination request (what
+    /// service managers and containers send).
     async fn stop_signal() -> std::io::Result<i32> {
-        #[cfg(unix)]
-        {
-            let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-            tokio::select! {
-                interrupted = tokio::signal::ctrl_c() => interrupted.map(|()| Cli::INTERRUPT),
-                _ = terminate.recv() => Ok(Cli::TERMINATE),
-            }
-        }
-        #[cfg(not(unix))]
-        {
-            tokio::signal::ctrl_c().await.map(|()| Cli::INTERRUPT)
+        let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+        tokio::select! {
+            interrupted = tokio::signal::ctrl_c() => interrupted.map(|()| Cli::INTERRUPT),
+            _ = terminate.recv() => Ok(Cli::TERMINATE),
         }
     }
 

@@ -79,14 +79,12 @@ struct Compare {
 impl Compare {
     /// `ERTLM_DEVICE` (default cpu); the CPU is exact with `ERTLM_EXACT` set,
     /// and a GPU keeps 16-bit float matrices as they are with `ERTLM_GPU_FULL`.
-    /// Set `ERTLM_METAL_F16` to allow f16 inputs for Q8_0, Q4_K, Q5_K and Q6_K tensor products on Metal 4.
     /// Use `ERTLM_GPU_KEEP_MIB` to exempt only matrices up to that size.
     fn device() -> Device {
         let exact: bool = std::env::var_os("ERTLM_EXACT").is_some();
         let choice: DeviceChoice =
             DeviceChoice::parse(&std::env::var("ERTLM_DEVICE").unwrap_or_else(|_| "cpu".into())).expect("ERTLM_DEVICE");
         let gpu: GPUOptions = GPUOptions {
-            metal_f16: std::env::var_os("ERTLM_METAL_F16").is_some(),
             compact_weights: std::env::var_os("ERTLM_GPU_FULL").is_none(),
             keep_bytes: std::env::var("ERTLM_GPU_KEEP_MIB").map_or(0, |v| {
                 v.parse::<usize>().ok().and_then(|mib| mib.checked_mul(1 << 20)).expect("ERTLM_GPU_KEEP_MIB")

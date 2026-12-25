@@ -134,8 +134,8 @@ an empty `signature`. Image and document blocks, and `tool_choice` `any` or
 | `GET /api/v1/model` | | architecture, context lengths, vocabulary size, size |
 | `POST /api/v1/tokenize` | `{"text", "specials": false}` | `{"tokens"}` |
 | `POST /api/v1/detokenize` | `{"tokens"}` | `{"text"}` |
-| `POST /api/v1/generate` | `{"prompt"` or `"tokens", "max_tokens", "sampler", "stop", "stream"}` | `{"content", "finish_reason", "usage", …}` |
-| `POST /api/v1/chat` | `{"messages", "tools", "thinking", "reasoning_effort", "max_tokens", "sampler", "stop", "stream"}` | `{"reasoning", "content", "tool_calls", "finish_reason", "stop", "usage"}` |
+| `POST /api/v1/generate` | `{"prompt"` or `"tokens", "specials": true, "max_tokens", "sampler", "stop", "stream"}` | `{"content", "finish_reason", "usage", …}` |
+| `POST /api/v1/chat` | `{"messages", "tools", "thinking", "preserve_thinking", "reasoning_effort", "template_variables", "max_tokens", "sampler", "stop", "stream"}` | `{"reasoning", "content", "tool_calls", "finish_reason", "stop", "usage"}` |
 
 `sampler` holds the sampling fields (`temperature`, `top_k`, `top_p`,
 `min_p`, `presence_penalty`, `frequency_penalty`, `repetition_penalty`,
@@ -153,7 +153,7 @@ A streamed response is server-sent events: `start`, then `reasoning`,
 Errors are `{"error": {"kind", "message"}}` with an HTTP status: 400 for a bad
 request, 401 without a valid key (with a `WWW-Authenticate` field), 403 for
 a request a server without keys does not take (see above), 404 for an
-unknown path or model, 405 for a wrong method (with an `Allow` field), 408
+unknown path or model, 405 for a wrong method (with an `Allow` field), 501 for a method the server does not know, 408
 for a body that did not arrive in time, 413 for a body over the limit, 429
 when too many generations are pending, 500 when the model fails, 503 when
 the server is shutting down. The OpenAI and
