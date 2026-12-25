@@ -2,8 +2,7 @@ name: Bench
 
 # The benchmarks of crates/ertlm/benches (CPU kernels, the tokenizer, a
 # synthetic model on the CPU) through nercone-dev/workflows (docs/bench.md
-# there). Runs by hand (release.yml runs the
-# same benchmarks through the shared release.yml); not on pushes or pull requests:
+# there). Runs by hand and from release.yml; not on pushes or pull requests:
 # shared runners are too noisy for the numbers to gate anything.
 # .docs/testing.md describes the harness and its variables.
 
@@ -13,6 +12,15 @@ on:
       bench_time:
         description: Seconds each benchmark case is measured for
         default: "1"
+  workflow_call:
+    inputs:
+      bench_time:
+        type: string
+        default: "1"
+      prebuilt:
+        description: The calling workflow has run the Build, as release.yml does.
+        type: boolean
+        default: true
 
 permissions:
   contents: read
@@ -22,22 +30,24 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  # What the benchmarks build, once per platform; they unpack it
-  # (nercone-dev/workflows, docs/build.md).
+  # What the benchmarks build, once per platform (nercone-dev/workflows, docs/build.md). In a
+  # run for a release, release.yml has built it.
   build:
     name: Build
+    if: ${{ !inputs.prebuilt }}
     uses: nercone-dev/workflows/.github/workflows/build.yml@main
     with:
-      platforms: linux-x86_64 linux-aarch64 macos-aarch64
+      platforms: x86_64-linux aarch64-linux x86_64-macos aarch64-macos
       build-rust: true
-      rust-profiles: release
+      rust-profile: release
 
   bench:
     name: Bench
     needs: build
+    if: ${{ !cancelled() && (needs.build.result == 'success' || needs.build.result == 'skipped') }}
     uses: nercone-dev/workflows/.github/workflows/bench.yml@main
     with:
-      platforms: linux-x86_64 linux-aarch64 macos-aarch64
+      platforms: x86_64-linux aarch64-linux x86_64-macos aarch64-macos
       bench-rust: true
       bench-env: |
         ERTLM_BENCH_FORMAT=json

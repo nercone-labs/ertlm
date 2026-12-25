@@ -1,9 +1,9 @@
 name: Test
 
-# The Build, then formatting, clippy, tests and the MSRV check through nercone-dev/workflows
-# (docs/test.md there), plus cargo-deny and CodeQL. The tests need no model
-# files and no GPU: they build small models of their own, and the GPU kernels
-# are tested on the processor (Mibri's CPU backend).
+# Formatting, clippy, tests and the MSRV check through nercone-dev/workflows (docs/test.md
+# there), plus cargo-deny and CodeQL. The tests need no model files and no GPU: they build
+# small models of their own, and the GPU kernels are tested on the processor (Mibri's CPU
+# backend). Runs on pushes to main and on pull requests, and is called from release.yml.
 
 on:
   push:
@@ -13,46 +13,47 @@ on:
   workflow_call:
     inputs:
       profile:
-        description: Cargo profile to build and test with (dev or release)
+        description: Cargo profile to build and test with (dev or release).
         type: string
         default: dev
-      build:
-        description: Build here (false when the calling workflow has built, as release.yml does)
+      prebuilt:
+        description: The calling workflow has run the Build, as release.yml does.
         type: boolean
         default: true
 
 permissions:
   contents: read
 
+# github.workflow is the caller's name when this runs from workflow_call; "-test-" keeps
+# this group apart from the caller's.
 concurrency:
   group: ${{ github.workflow }}-test-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 jobs:
-  # What the jobs below use, built once for every platform they run on; they
-  # unpack it (nercone-dev/workflows, docs/build.md). A release has its own
-  # Build, which serves the tests it calls this workflow for (build: false).
+  # What the tests work on (nercone-dev/workflows, docs/build.md). In a run for a release,
+  # release.yml has built it.
   build:
     name: Build
-    if: ${{ format('{0}', inputs.build) != 'false' }}
+    if: ${{ !inputs.prebuilt }}
     uses: nercone-dev/workflows/.github/workflows/build.yml@main
     with:
-      platforms: linux-x86_64 linux-aarch64 macos-aarch64
+      platforms: x86_64-linux aarch64-linux aarch64-macos
       build-rust: true
-      rust-profiles: ${{ inputs.profile || 'dev' }}
+      rust-profile: ${{ inputs.profile || 'dev' }}
+      build-rust-docs: true
 
   test:
     name: Test
     needs: build
-    # Not run after a failed Build; a skipped one is the release's, which the caller waits for.
-    if: ${{ !cancelled() && !contains(needs.*.result, 'failure') }}
+    if: ${{ !cancelled() && (needs.build.result == 'success' || needs.build.result == 'skipped') }}
     # security-events: write is for test-codeql, which uploads to code scanning.
     permissions:
       contents: read
       security-events: write
     uses: nercone-dev/workflows/.github/workflows/test.yml@main
     with:
-      platforms: linux-x86_64 linux-aarch64 macos-aarch64
+      platforms: x86_64-linux aarch64-linux aarch64-macos
       rust-profile: ${{ inputs.profile || 'dev' }}
       test-rust: true
       test-rust-deny: true
@@ -61,19 +62,9 @@ jobs:
       # The default --all-features: every GPU interface, and the feature cpu of
       # ertlm-gpu, with which the kernels' tests run on the processor.
       rust-target-checks: |
-        linux-x86_64 aarch64-linux-android --workspace
-        linux-x86_64 x86_64-unknown-freebsd --workspace
-
-  # Without the GPU backend, and with one interface alone.
-  features:
-    name: Feature sets
-    needs: build
-    if: ${{ !cancelled() && !contains(needs.*.result, 'failure') }}
-    uses: nercone-dev/workflows/.github/workflows/test.yml@main
-    with:
-      platforms: linux-x86_64
-      rust-profile: ${{ inputs.profile || 'dev' }}
-      test-rust: false
+        x86_64-linux aarch64-linux-android --workspace
+        x86_64-linux x86_64-unknown-freebsd --workspace
+      # Without the GPU backend, and with one interface alone.
       test-rust-features: true
       rust-feature-sets: |
         --no-default-features
