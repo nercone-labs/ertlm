@@ -2,7 +2,7 @@ name: Test
 
 # Formatting, clippy, tests and the MSRV check through nercone-dev/workflows (docs/test.md
 # there), plus cargo-deny and CodeQL. The tests need no model files and no GPU: they build
-# small models of their own, and the GPU kernels are tested on the processor (Mibri's CPU
+# small models of their own, and the device kernels are tested on the processor (Mibri's CPU
 # backend). Runs on pushes to main and on pull requests, and is called from release.yml.
 
 on:
@@ -65,12 +65,12 @@ jobs:
       environment-variables: MIRIFLAGS=-Zmiri-tree-borrows -Zmiri-disable-isolation
       test-codeql: true
       codeql-languages: rust
-      # The default --all-features: every GPU interface, and the feature cpu of
-      # ertlm-gpu, with which the kernels' tests run on the processor.
+      # The default --all-features: every GPU interface, and the feature cpu,
+      # with which the device tests run on the processor.
       rust-target-checks: |
         x86_64-linux aarch64-linux-android --workspace
         x86_64-linux x86_64-unknown-freebsd --workspace
-      # Without the GPU backend, and with one interface alone.
+      # Without any GPU interface, and with one interface alone.
       test-rust-features: true
       rust-feature-sets: |
         --no-default-features

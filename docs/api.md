@@ -155,7 +155,8 @@ request, 401 without a valid key (with a `WWW-Authenticate` field), 403 for
 a request a server without keys does not take (see above), 404 for an
 unknown path or model, 405 for a wrong method (with an `Allow` field), 501 for a method the server does not know, 408
 for a body that did not arrive in time, 413 for a body over the limit, 429
-when too many generations are pending, 500 when the model fails, 503 when
+when too many generations are pending, 500 when the model fails, 503 when it
+finds no memory for the request or when
 the server is shutting down. The OpenAI and
 Anthropic APIs report the same statuses in their own error shapes
 (`permission_error` for 403; `server_error` and `api_error` for 500 and

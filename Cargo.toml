@@ -5,8 +5,9 @@ members = [
     "crates/ertlm-quant",
     "crates/ertlm-tokenizer",
     "crates/ertlm-chat",
+    "crates/ertlm-device",
+    "crates/ertlm-compute",
     "crates/ertlm",
-    "crates/ertlm-gpu",
     "crates/ertlm-server",
     "crates/ertlm-cli",
 ]
@@ -26,7 +27,8 @@ ertlm-tokenizer = { path = "crates/ertlm-tokenizer", version = "0.1.0" }
 ertlm-chat = { path = "crates/ertlm-chat", version = "0.1.0" }
 ertlm = { path = "crates/ertlm", version = "0.1.0", default-features = false }
 ertlm-server = { path = "crates/ertlm-server", version = "0.1.0" }
-ertlm-gpu = { path = "crates/ertlm-gpu", version = "0.1.0", default-features = false }
+ertlm-compute = { path = "crates/ertlm-compute", version = "0.1.0", default-features = false }
+ertlm-device = { path = "crates/ertlm-device", version = "0.1.0", default-features = false }
 clap = { version = "4.6", features = ["derive"] }
 fancy-regex = "0.22"
 half = "2.7"
@@ -36,7 +38,7 @@ minijinja = { version = "3.1", features = ["builtins", "fuel", "json", "loop_con
 minijinja-contrib = { version = "3.1", features = ["pycompat"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = { version = "1.0", features = ["float_roundtrip", "preserve_order"] }
-mibri = { version = "0.2.0", default-features = false }
+mibri = { version = "0.3.0", default-features = false }
 soyokaze = { version = "2.0", default-features = false }
 tokio = { version = "1.53", features = ["rt-multi-thread", "macros", "sync", "time", "signal"] }
 unicode-normalization = "0.1"

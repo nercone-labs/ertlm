@@ -27,7 +27,7 @@ use std::sync::Arc;
 
 use ertlm::gguf::GGUFSplit;
 use ertlm::tokenizer::Tokenizer;
-use ertlm::{Architectures, CPUKernels, Device, DeviceChoice, GPUOptions, Model, Sampler, Sequence, Weights};
+use ertlm::{AnyBackend, Architectures, DeviceChoice, DeviceOptions, HostKernels, Model, Sampler, Sequence, Weights};
 
 // Stream the reference twice, retaining only a single vocabulary row.
 // Validate the header against the actual model and ids before allocating.
@@ -80,21 +80,21 @@ impl Compare {
     /// `ERTLM_DEVICE` (default cpu); the CPU is exact with `ERTLM_EXACT` set,
     /// and a GPU keeps 16-bit float matrices as they are with `ERTLM_GPU_FULL`.
     /// Use `ERTLM_GPU_KEEP_MIB` to exempt only matrices up to that size.
-    fn device() -> Device {
+    fn device() -> AnyBackend {
         let exact: bool = std::env::var_os("ERTLM_EXACT").is_some();
         let choice: DeviceChoice =
             DeviceChoice::parse(&std::env::var("ERTLM_DEVICE").unwrap_or_else(|_| "cpu".into())).expect("ERTLM_DEVICE");
-        let gpu: GPUOptions = GPUOptions {
+        let gpu: DeviceOptions = DeviceOptions {
             compact_weights: std::env::var_os("ERTLM_GPU_FULL").is_none(),
             keep_bytes: std::env::var("ERTLM_GPU_KEEP_MIB").map_or(0, |v| {
                 v.parse::<usize>().ok().and_then(|mib| mib.checked_mul(1 << 20)).expect("ERTLM_GPU_KEEP_MIB")
             }),
-            ..GPUOptions::default()
+            ..DeviceOptions::default()
         };
         let threads = std::env::var("ERTLM_LOGITS_THREADS").map_or(0, |s| s.parse().expect("ERTLM_LOGITS_THREADS"));
-        Device::open_with(
+        AnyBackend::open(
             choice,
-            CPUKernels::new(threads).exact(exact).q16(std::env::var_os("ERTLM_CPU_Q16").is_some()),
+            HostKernels::new(threads).exact(exact).q16(std::env::var_os("ERTLM_CPU_Q16").is_some()),
             gpu,
         )
         .expect("device")

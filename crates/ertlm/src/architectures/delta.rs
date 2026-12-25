@@ -2,8 +2,27 @@
 //! A rejected suffix never requires another pass through the large weight
 //! matrices. Replay uses only the saved inputs of the recurrence.
 
-use crate::backend::{Backend, DeltaNetInput, DeltaNetWeights};
+use ertlm_compute::Backend;
+use ertlm_compute::operands::{DeltaNetInput, DeltaNetShape};
+
 use crate::errors::EngineError;
+
+/// Weights of one Gated DeltaNet mixer, including the output projection.
+pub struct DeltaNetWeights<B: Backend> {
+    pub shape: DeltaNetShape,
+    pub hidden: usize,
+    pub qkv: B::Weight,
+    pub gate: B::Weight,
+    pub alpha: B::Weight,
+    pub beta: B::Weight,
+    /// Negative exponential of the log decay, per value head.
+    pub a: B::Tensor,
+    pub dt_bias: B::Tensor,
+    /// Tap-major, oldest first.
+    pub conv: B::Tensor,
+    pub norm: B::Tensor,
+    pub output: B::Weight,
+}
 
 struct Inputs<B: Backend> {
     qkv: B::Tensor,
@@ -71,7 +90,7 @@ impl<B: Backend> DeltaNetWeights<B> {
         } else {
             b.delta_net(step, state, &mut out)?;
         }
-        b.matmuls(&out, n, &mut [(&self.output, y)])
+        Ok(b.matmuls(&out, n, &mut [(&self.output, y)])?)
     }
 
     pub(super) fn restore(

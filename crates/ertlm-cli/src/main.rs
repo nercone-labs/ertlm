@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use clap::{Args, Parser, Subcommand};
 
 use ertlm::gguf::{GGUFLimits, GGUFSplit};
-use ertlm::{DeviceChoice, Engine, EngineConfig, GenerationRequest, GenerationResult, SamplerConfig};
+use ertlm::{DeviceChoice, DeviceOptions, Engine, EngineConfig, GenerationRequest, GenerationResult, SamplerConfig};
 use ertlm_chat::{ChatEvent, Conversation, Message, OutputParser, Role};
 use ertlm_server::{APIServer, Generations, ServerOptions};
 
@@ -118,7 +118,7 @@ struct ModelArgs {
     #[arg(long, value_name = "KEY=TYPE:VALUE", value_parser = |s: &str| ertlm::MetadataOverride::parse(s).map_err(|e| e.to_string()))]
     override_kv: Vec<ertlm::MetadataOverride>,
     /// Prompt tokens per pass. The CPU defaults to 256, or 512 for Qwen3.5 up to 2 GiB on
-    /// multithreaded Apple Silicon without --exact. A GPU uses 4096, or up to 16384 for
+    /// multithreaded Apple Silicon without --exact. A GPU uses 1024, for models with experts 4096, or up to 16384 for
     /// Qwen4 as its memory allows; one that shares the processor's memory, 512.
     #[arg(long)]
     prefill_chunk: Option<usize>,
@@ -148,9 +148,10 @@ struct ModelArgs {
     /// Prompt states kept for reuse (default: 4 for run and chat, 0 for serve and bench).
     #[arg(long)]
     prefix_cache: Option<usize>,
-    /// GiB of GPU memory to keep free for caches and work buffers; weights that do not fit stay in RAM.
-    #[arg(long, default_value_t = ertlm::Device::DEFAULT_GPU_RESERVE as f64 / (1u64 << 30) as f64)]
-    gpu_reserve: f64,
+    /// GiB of GPU memory to keep free for caches and work buffers; weights that do not fit stay in RAM
+    /// (default: 1.25 for models without experts in passes of up to 1024 tokens, else 2.5).
+    #[arg(long)]
+    gpu_reserve: Option<f64>,
     /// Keep 16-bit float matrices as they are on the GPU instead of storing them as Q8_0 (more memory, slower).
     #[arg(long)]
     gpu_full_weights: bool,
@@ -161,7 +162,7 @@ struct ModelArgs {
     #[arg(long, default_value = "auto", value_parser = ["auto", "always", "never"])]
     gpu_pin_experts: String,
     /// Tokens from which a product of a matrix left in RAM (no room on the GPU) runs on the GPU, the matrix copied there; fewer run on the CPU.
-    #[arg(long, default_value_t = ertlm::Device::DEFAULT_COPY_TOKENS)]
+    #[arg(long, default_value_t = DeviceOptions::DEFAULT_COPY_TOKENS)]
     gpu_copy_tokens: usize,
     /// Time every GPU operation (slower) and print a table when done.
     #[arg(long)]
@@ -173,10 +174,10 @@ struct ModelArgs {
     #[arg(long, value_name = "DIR")]
     gpu_cache: Option<PathBuf>,
     /// How key/value caches store keys and values: f16, or q8 (8-bit, half the memory; GPU only).
-    #[arg(long, default_value = "f16", value_parser = ertlm::KVCacheType::parse)]
-    kv_cache: ertlm::KVCacheType,
+    #[arg(long, default_value = "f16", value_parser = ertlm::KVType::parse)]
+    kv_cache: ertlm::KVType,
     /// GiB of GPU memory that key/value caches leave free for work buffers; pages beyond go to pinned RAM.
-    #[arg(long, default_value_t = ertlm::Device::DEFAULT_KV_FLOOR as f64 / (1u64 << 30) as f64)]
+    #[arg(long, default_value_t = DeviceOptions::DEFAULT_KV_FLOOR as f64 / (1u64 << 30) as f64)]
     gpu_kv_floor: f64,
     /// Positions of key/value cache that routed experts leave GPU memory for (default: the context length).
     #[arg(long)]
@@ -219,6 +220,18 @@ struct ChatArgs {
     show_thinking: bool,
 }
 
+/// Text on the standard output, which may close before the text ends
+/// (`ertlm run … | head`).
+struct Console;
+
+impl Console {
+    /// Whether the text arrived.
+    fn show(text: &str) -> bool {
+        let mut out = std::io::stdout().lock();
+        out.write_all(text.as_bytes()).and_then(|()| out.flush()).is_ok()
+    }
+}
+
 /// What a failed command prints.
 struct Failure(String);
 
@@ -229,6 +242,42 @@ impl<E: std::fmt::Display> From<E> for Failure {
 }
 
 impl ModelArgs {
+    /// `size` GiB in bytes.
+    fn gib(option: &str, size: f64) -> Result<usize, Failure> {
+        if !(0.0..1e6).contains(&size) {
+            return Err(Failure(format!("{option} {size} is out of range")));
+        }
+        Ok((size * (1u64 << 30) as f64) as usize)
+    }
+
+    fn device_options(&self) -> Result<DeviceOptions, Failure> {
+        let memory = self.gpu_memory.map(|size| ModelArgs::gib("--gpu-memory", size)).transpose()?;
+        if memory == Some(0) {
+            return Err(Failure("--gpu-memory must be more than 0".into()));
+        }
+        Ok(DeviceOptions {
+            reserve: self.gpu_reserve.map(|size| ModelArgs::gib("--gpu-reserve", size)).transpose()?,
+            compact_weights: !self.gpu_full_weights,
+            keep_bytes: self
+                .gpu_keep_mib
+                .checked_mul(1 << 20)
+                .ok_or_else(|| Failure("--gpu-keep-mib is out of range".into()))?,
+            pin_experts: match self.gpu_pin_experts.as_str() {
+                "always" => Some(true),
+                "never" => Some(false),
+                _ => None,
+            },
+            copy_tokens: self.gpu_copy_tokens,
+            profile: self.gpu_profile,
+            kv_type: self.kv_cache,
+            kv_floor: ModelArgs::gib("--gpu-kv-floor", self.gpu_kv_floor)?,
+            kv_positions: self.gpu_kv_positions,
+            memory,
+            cache: self.gpu_cache.clone(),
+            ..DeviceOptions::default()
+        })
+    }
+
     fn load(&self) -> Result<Engine, Failure> {
         let mut config: EngineConfig = EngineConfig::new(self.model.clone());
         config.single_file = self.single_file;
@@ -242,33 +291,7 @@ impl ModelArgs {
         config.prefix_cache = self.prefix_cache.unwrap_or(config.prefix_cache);
         config.draft_tokens = self.draft;
         config.lookup_draft_tokens = self.lookup_draft.unwrap_or(0);
-        if !(self.gpu_reserve >= 0.0 && self.gpu_reserve < 1e6) {
-            return Err(Failure(format!("--gpu-reserve {} is out of range", self.gpu_reserve)));
-        }
-        config.gpu_reserve = (self.gpu_reserve * (1u64 << 30) as f64) as usize;
-        config.gpu_compact_weights = !self.gpu_full_weights;
-        config.gpu_keep_bytes =
-            self.gpu_keep_mib.checked_mul(1 << 20).ok_or_else(|| Failure("--gpu-keep-mib is out of range".into()))?;
-        config.gpu_pin_experts = match self.gpu_pin_experts.as_str() {
-            "always" => Some(true),
-            "never" => Some(false),
-            _ => None,
-        };
-        config.gpu_copy_tokens = self.gpu_copy_tokens;
-        config.gpu_profile = self.gpu_profile;
-        config.gpu_memory = match self.gpu_memory {
-            Some(size) if !(size > 0.0 && size < 1e6) => {
-                return Err(Failure(format!("--gpu-memory {size} is out of range")));
-            }
-            size => size.map(|size| (size * (1u64 << 30) as f64) as usize),
-        };
-        config.gpu_cache = self.gpu_cache.clone();
-        config.kv_type = self.kv_cache;
-        if !(self.gpu_kv_floor >= 0.0 && self.gpu_kv_floor < 1e6) {
-            return Err(Failure(format!("--gpu-kv-floor {} is out of range", self.gpu_kv_floor)));
-        }
-        config.gpu_kv_floor = (self.gpu_kv_floor * (1u64 << 30) as f64) as usize;
-        config.gpu_kv_positions = self.gpu_kv_positions;
+        config.device_options = self.device_options()?;
         if let Some(path) = &self.chat_template {
             use std::io::Read;
             let limit = ertlm_chat::JinjaFormat::MAX_SOURCE_BYTES;
@@ -293,9 +316,12 @@ impl ModelArgs {
             options.context_length = config.context_length;
             options.device = self.draft_device.unwrap_or(DeviceChoice::CPU);
             options.threads = config.threads;
-            options.gpu_memory = config.gpu_memory;
-            options.gpu_cache = config.gpu_cache.clone();
-            options.gpu_reserve = config.gpu_reserve;
+            options.device_options = DeviceOptions {
+                memory: config.device_options.memory,
+                cache: config.device_options.cache.clone(),
+                reserve: config.device_options.reserve,
+                ..DeviceOptions::default()
+            };
             options.prefix_cache = 0;
             options.draft_tokens = 0;
             let draft = Engine::load(&options)?;
@@ -365,12 +391,8 @@ impl Cli {
                 if raw || !engine.has_chat() {
                     let tokens: Vec<u32> = Cli::raw_tokens(&engine, &prompt);
                     let request: GenerationRequest = Cli::request(&engine, tokens, &chat, sampler)?;
-                    let result: GenerationResult = engine.generate(&request, &mut |text: &str| {
-                        print!("{text}");
-                        let _ = std::io::stdout().flush();
-                        true
-                    })?;
-                    println!();
+                    let result: GenerationResult = engine.generate(&request, &mut Console::show)?;
+                    Console::show("\n");
                     Cli::report(&result);
                 } else {
                     let mut conversation: Conversation = Cli::conversation(&chat);
@@ -509,26 +531,36 @@ impl Cli {
         } else {
             GGUFSplit::open(path)?
         };
+        let written = Cli::write_info(&split, tensors, &mut std::io::stdout().lock());
+        match written {
+            // (Whoever read it has seen enough.)
+            Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
+            written => Ok(written?),
+        }
+    }
+
+    fn write_info(split: &GGUFSplit, tensors: bool, out: &mut impl std::io::Write) -> std::io::Result<()> {
         for (key, value) in split.metadata() {
             if key.starts_with("tokenizer.ggml.") && value.as_array().is_some() {
-                println!("{key} = [{} entries]", value.as_array().map(|a| a.len()).unwrap_or(0));
+                writeln!(out, "{key} = [{} entries]", value.as_array().map(|a| a.len()).unwrap_or(0))?;
             } else if key == "tokenizer.chat_template" {
-                println!("{key} = <{} bytes>", value.as_str().map(str::len).unwrap_or(0));
+                writeln!(out, "{key} = <{} bytes>", value.as_str().map(str::len).unwrap_or(0))?;
             } else {
-                println!("{key} = {value}");
+                writeln!(out, "{key} = {value}")?;
             }
         }
         let count: usize = split.tensors().count();
         if tensors {
             for t in split.tensors() {
-                println!("{:48} {:8} {:?}", t.info.name, t.info.element_type.name(), t.info.dimensions);
+                writeln!(out, "{:48} {:8} {:?}", t.info.name, t.info.element_type.name(), t.info.dimensions)?;
             }
         }
-        println!(
+        writeln!(
+            out,
             "{} file(s), {count} tensors, {:.2} GiB",
             split.files().len(),
             split.tensor_bytes() as f64 / (1u64 << 30) as f64
-        );
+        )?;
         Ok(())
     }
 
@@ -588,33 +620,35 @@ impl Cli {
         let mut reply: Message = Message::text(Role::Assistant, "");
         reply.content.clear();
         let mut content: String = String::new();
-        let show = |event: ChatEvent, content: &mut String, reply: &mut Message| match event {
-            ChatEvent::Reasoning(t) => {
-                if chat.show_thinking {
-                    eprint!("{t}");
+        // Whether somebody still reads the answer.
+        let mut open: bool = true;
+        let mut show = |event: ChatEvent, content: &mut String, reply: &mut Message| -> bool {
+            match event {
+                ChatEvent::Reasoning(t) => {
+                    if chat.show_thinking {
+                        eprint!("{t}");
+                    }
+                    reply.reasoning.get_or_insert_with(String::new).push_str(&t);
                 }
-                reply.reasoning.get_or_insert_with(String::new).push_str(&t);
+                ChatEvent::Content(t) => {
+                    open &= Console::show(&t);
+                    content.push_str(&t);
+                }
+                ChatEvent::ToolCall(c) => {
+                    let arguments = serde_json::Value::Object(c.arguments.clone());
+                    open &= Console::show(&format!("[tool call {}: {arguments}]\n", c.name));
+                    reply.tool_calls.push(c);
+                }
             }
-            ChatEvent::Content(t) => {
-                print!("{t}");
-                let _ = std::io::stdout().flush();
-                content.push_str(&t);
-            }
-            ChatEvent::ToolCall(c) => {
-                println!("[tool call {}: {}]", c.name, serde_json::Value::Object(c.arguments.clone()));
-                reply.tool_calls.push(c);
-            }
+            open
         };
         let result: GenerationResult = engine.generate(&request, &mut |text: &str| {
-            for event in parser.push(text) {
-                show(event, &mut content, &mut reply);
-            }
-            true
+            parser.push(text).into_iter().fold(true, |_, event| show(event, &mut content, &mut reply))
         })?;
         for event in parser.finish() {
             show(event, &mut content, &mut reply);
         }
-        println!();
+        Console::show("\n");
         Cli::report(&result);
         reply.content.push(ertlm_chat::ContentPart::Text(content));
         Ok(reply)

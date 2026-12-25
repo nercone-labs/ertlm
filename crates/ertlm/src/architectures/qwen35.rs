@@ -14,14 +14,13 @@
 
 use std::sync::Arc;
 
-use super::delta::DeltaUndo;
-use crate::backend::{
-    AttentionInput, AttentionShape, Backend, DeltaNetShape, DeltaNetWeights, GateActivation, HeadLayout,
-};
+use ertlm_compute::operands::{AttentionInput, AttentionShape, DeltaNetShape, GateActivation, HeadLayout};
+use ertlm_compute::{Backend, ComputeError, Matrix, Rope, Yarn};
+
+use super::delta::{DeltaNetWeights, DeltaUndo};
 use crate::errors::EngineError;
-use crate::kernels::{Rope, Yarn};
 use crate::model::{LogitRows, Model, ModelInfo, Sequence};
-use crate::weights::{Matrix, Weights};
+use crate::weights::Weights;
 
 /// The shape of a `qwen35` model, read from GGUF metadata.
 #[derive(Clone, Debug)]
@@ -191,7 +190,7 @@ impl Qwen35Config {
             head_dim,
             rope_dimensions,
             rope_base: w.positive("rope.freq_base", false)?,
-            yarn: Yarn::read(w)?,
+            yarn: w.yarn()?,
             conv_kernel: w.usize("ssm.conv_kernel")?,
             key_heads,
             value_heads,
@@ -229,7 +228,7 @@ impl Qwen35Config {
                 return Err(EngineError::Invalid(format!("{name} = {size} is out of range")));
             }
         }
-        self.delta_net_shape().check()
+        Ok(self.delta_net_shape().check().map_err(ComputeError::from)?)
     }
 
     fn delta_net_shape(&self) -> DeltaNetShape {
@@ -254,7 +253,7 @@ impl<B: Backend> Qwen35Model<B> {
     /// Load the model's weights onto `backend`.
     pub fn load(weights: &Weights, backend: Arc<B>) -> Result<Qwen35Model<B>, EngineError> {
         let vector = |name: &str, shape: &[usize]| -> Result<B::Tensor, EngineError> {
-            backend.tensor(&weights.vector(name, shape)?)
+            Ok(backend.tensor(&weights.vector(name, shape)?)?)
         };
         let c: Qwen35Config = Qwen35Config::from_weights(weights)?;
         let attention: usize = c.recurrent.iter().take(c.layers).filter(|r| !**r).count();
@@ -273,7 +272,9 @@ impl<B: Backend> Qwen35Model<B> {
                     .is_some_and(|i| i < c.layers),
             }
         }))?;
-        let matrix = |name: &str, columns: usize, rows: usize| load(&weights.matrix(name, columns, rows)?);
+        let matrix = |name: &str, columns: usize, rows: usize| -> Result<B::Weight, EngineError> {
+            Ok(load(&weights.matrix(name, columns, rows)?)?)
+        };
         // Place the largest projection while a contiguous allocation remains.
         let output = if separate { matrix("output.weight", h, c.vocabulary)? } else { load(&embedding)? };
         let mut layers: Vec<Layer<B>> = Vec::with_capacity(c.layers);
@@ -378,7 +379,7 @@ impl<B: Backend> Qwen35Model<B> {
         let input: AttentionInput<'_, B> =
             AttentionInput { shape, query_gate: &query_gate, keys: &keys, values: &values, selection: None };
         b.gated_attention(input, cache, &mut out)?;
-        b.matmuls(&out, n, &mut [(&w.output, y)])
+        Ok(b.matmuls(&out, n, &mut [(&w.output, y)])?)
     }
 
     fn new_state(&self, layer: &Layer<B>) -> Result<LayerState<B>, EngineError> {
@@ -472,7 +473,8 @@ impl<B: Backend> Sequence for Qwen35Sequence<B> {
     fn forward_tentative_greedy(&mut self, tokens: &[u32]) -> Result<Option<Vec<Option<u32>>>, EngineError> {
         crate::model::check_batch(tokens, self.length, self.capacity, self.model.config.vocabulary)?;
         let mut ids = Vec::new();
-        ids.try_reserve_exact(tokens.len()).map_err(|_| EngineError::Device("cannot allocate greedy ids".into()))?;
+        ids.try_reserve_exact(tokens.len())
+            .map_err(|_| EngineError::OutOfMemory("cannot allocate greedy ids".into()))?;
         ids.resize(tokens.len(), None);
         self.consume(tokens, LogitRows::Greedy(&mut ids), true)?;
         Ok(Some(ids))
@@ -539,7 +541,7 @@ impl<B: Backend> Qwen35Sequence<B> {
             let mut layers = Vec::new();
             layers
                 .try_reserve_exact(m.layers.len())
-                .map_err(|_| EngineError::Device("cannot allocate layer checkpoints".into()))?;
+                .map_err(|_| EngineError::OutOfMemory("cannot allocate layer checkpoints".into()))?;
             layers.resize_with(m.layers.len(), || None);
             Some(Undo { start: self.length, layers })
         } else {

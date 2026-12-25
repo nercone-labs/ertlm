@@ -1,4 +1,4 @@
-//! Throughput of `CPUKernels::matmul` on one tensor of a real model, for a
+//! Throughput of `HostKernels::matmul` on one tensor of a real model, for a
 //! number of tokens and threads.
 //!
 //! `matmul MODEL.gguf TENSOR TOKENS THREADS`
@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use ertlm::gguf::GGUFSplit;
-use ertlm::{CPUKernels, Matrix, Weights};
+use ertlm::{HostKernels, Matrix, Weights};
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
@@ -18,7 +18,7 @@ fn main() {
     let weights: Weights = Weights::new(split).expect("weights");
     let m: Matrix = weights.matrix(&args[2], columns, rows).expect("matrix");
     let n: usize = args[3].parse().unwrap();
-    let kernels: CPUKernels = CPUKernels::new(args[4].parse().unwrap());
+    let kernels: HostKernels = HostKernels::new(args[4].parse().unwrap());
     let x: Vec<f32> = (0..n * columns).map(|i| ((i * 37) % 101) as f32 / 50.0 - 1.0).collect();
     let mut out: Vec<f32> = vec![0.0; n * rows];
     kernels.matmul(&m, &x, n, &mut out);

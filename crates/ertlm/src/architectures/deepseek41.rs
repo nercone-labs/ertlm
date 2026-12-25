@@ -31,21 +31,20 @@
 
 use std::sync::Arc;
 
+use ertlm_compute::host::latent::{LatentCache, LatentParams};
+use ertlm_compute::operands::{Activation, HeadLayout, HeadNorm, HeadRope};
+use ertlm_compute::{Backend, ExpertMatrices, Gating, HostKernels, Matrix, Ops, Rope, Routing, SharedExpert};
 use ertlm_gguf::GGUFValue;
 use half::f16;
 use half::slice::HalfFloatSliceExt;
 use rayon::prelude::*;
 
 use super::deepseek4::DeepSeek4Config;
-use crate::backend::{Activation, Backend, HeadLayout, HeadNorm, HeadRope, SharedExpert};
 use crate::errors::EngineError;
-use crate::kernels::{CPUKernels, Ops, Rope};
-use crate::latent::{LatentCache, LatentParams};
 use crate::manifold::Manifold;
 use crate::model::{LogitRows, Model, ModelInfo, Sequence};
-use crate::moe::{ExpertMatrices, Gating, Routing};
 use crate::ngram::EngramHash;
-use crate::weights::{Matrix, Weights};
+use crate::weights::Weights;
 
 /// The shape of a `deepseek41` model.
 #[derive(Clone, Debug)]
@@ -251,10 +250,11 @@ impl<B: Backend> DeepSeek41Model<B> {
         let base: &DeepSeek4Config = &c.base;
         let b: &B = &backend;
         let matrix = |name: &str, columns: usize, rows: usize| -> Result<B::Weight, EngineError> {
-            b.weight(&weights.matrix(name, columns, rows)?)
+            Ok(b.weight(&weights.matrix(name, columns, rows)?)?)
         };
         let host = |name: &str, shape: &[usize]| weights.vector(name, shape);
-        let vector = |name: &str, shape: &[usize]| -> Result<B::Tensor, EngineError> { b.tensor(&host(name, shape)?) };
+        let vector =
+            |name: &str, shape: &[usize]| -> Result<B::Tensor, EngineError> { Ok(b.tensor(&host(name, shape)?)?) };
         let (h, d, s) = (base.hidden, base.head_dim, base.streams);
         let (ih, id) = (base.indexer_heads, base.indexer_dim);
         let hyper = |prefix: &str| -> Result<HyperWeights<B>, EngineError> {
@@ -354,7 +354,7 @@ impl<B: Backend> DeepSeek41Model<B> {
             routing.validate()?;
             let ff: usize = base.expert_feed_forward[i];
             let shared: usize = ff * base.shared_experts;
-            experts.push(ExpertMatrices::load(weights, &format!("blk.{i}.ffn"), h, ff, base.experts)?);
+            experts.push(weights.experts(&format!("blk.{i}.ffn"), h, ff, base.experts)?);
             layers.push(Layer {
                 attention_hyper: hyper(&name("hc_attn"))?,
                 ffn_hyper: hyper(&name("hc_ffn"))?,
@@ -521,7 +521,7 @@ impl SourceRows {
         position: usize,
         ratio: usize,
         w: &SourceWeightsHost<'_>,
-        kernels: &CPUKernels,
+        kernels: &HostKernels,
     ) {
         let d: usize = kv.len();
         self.pending_kv.extend_from_slice(kv);
@@ -722,7 +722,7 @@ impl<B: Backend> DeepSeek41Sequence<B> {
         let base: &DeepSeek4Config = &c.base;
         let b: &B = &m.backend;
         let layer: &Layer<B> = &m.layers[i];
-        let kernels: &CPUKernels = b.host_kernels();
+        let kernels: &HostKernels = b.host_kernels();
         let (h, d, heads) = (base.hidden, base.head_dim, base.heads);
         let ratio: usize = base.compress_ratios[i];
         let mut q_low: B::Tensor = b.zeros(n * base.q_rank)?;

@@ -67,20 +67,63 @@ Changed:
 ```
 crates/
   ertlm-gguf/        GGUF files: read (mmap) and write
-  ertlm-quant/       tensor element types: block codecs, CPU dot products
+  ertlm-quant/       tensor element types: block codecs, integer and f32 dot products
   ertlm-tokenizer/   byte-level BPE tokenizers
   ertlm-chat/        chat messages: prompt formats and output parsers
-  ertlm/             the engine library
-  ertlm-gpu/         GPU kernels, one source for Vulkan, CUDA, HIP and Metal, and their runtime
+  ertlm-device/      kernels written with Mibri, and the memory and queues of a device
+  ertlm-compute/     the arithmetic of models: the `Backend` interface, on the host and on a device
+  ertlm/             the engine: model files, architectures, sampling, generation
   ertlm-server/      HTTP API: ErtLM REST, OpenAI-compatible, Anthropic-compatible
   ertlm-cli/         the `ertlm` command
 ```
 
-Each crate stands alone. `ertlm-quant` knows nothing of GGUF; `ertlm-gguf`
-knows nothing of models (it uses `ertlm-quant` only for the element types, so
-that a tensor's type and row size are checked once, at parse time);
-`ertlm-tokenizer` and `ertlm-chat` know nothing of the engine. A GGUF writer exists next to the reader because tests build small model
+The layers from the bottom, each of which knows only those before it:
+
+1. `ertlm-quant` knows nothing of GGUF; `ertlm-gguf` knows nothing of models (it
+   uses `ertlm-quant` only for the element types, so that a tensor's type and
+   row size are checked once, at parse time). `ertlm-tokenizer` and
+   `ertlm-chat` know nothing of the engine.
+2. `ertlm-device` holds every kernel that is written with Mibri, and a safe
+   interface to them: buffers, copies, products, attention, experts. It knows
+   nothing of model files. The shapes that describe an operation
+   (`AttentionShape`, `DeltaNetShape`, `HeadLayout`, `Gating`, ...) are defined
+   here once, and every implementation takes the same ones.
+3. `ertlm-compute` defines `Backend`, the operations that models are made of,
+   and implements it twice: `HostBackend` with kernels written for the
+   processor, and `DeviceBackend` with `ertlm-device`. Everything that decides
+   where a weight lies and who computes what is here.
+4. `ertlm` holds what is about models: reading their metadata, the
+   architectures (generic over `Backend`), the sampler and the engine. No
+   module of it asks what device it runs on, except for the defaults of
+   `Engine::load`.
+
+A GGUF writer exists next to the reader because tests build small model
 files with it, and because a reader without a writer is half a codec.
+
+Before, the kernels' crate was called `ertlm-gpu`, although Mibri runs them on
+processors too, and the engine's crate held both backends: one file of 3200
+lines for the device, with the shapes defined again in both crates and
+conversions between them. A feature `gpu` left the device backend out of a
+build. It is always built now: Mibri without interfaces is small, needs
+nothing from the system and lists no devices, and the feature's conditions
+were in every architecture and test.
+
+#### Mibri on the processor
+
+Mibri compiles kernels for the processor too, so one implementation could
+serve everything. Measured on an Apple M5 with Qwen3.5 0.8B Q8_0 (512-token
+prompt, tokens per second, prompt / generation): 813 / 103 with `HostBackend`, 49 / 12
+with `DeviceBackend` on Mibri's CPU backend. The kernels for the processor use
+its integer dot products on packed blocks, Accelerate, and tiles of its caches, none of
+which a kernel made for subgroups says. A device backend also needs them: what
+does not fit on a card is computed by the host beside it. So `HostBackend`
+stays, and `--device cpu` means it.
+
+The processor as a device (feature `cpu`, `Device::processor`) is for tests. The
+engine's tests run the whole `DeviceBackend` on it, so machines without a GPU, CI's
+among them, check that code too. `DeviceOptions::in_place` set to false
+makes a device that shares the host's memory copy and move weights as a card
+does: the expert caches, copies ahead and moves run in every test run that way.
 
 ## The engine
 
@@ -95,7 +138,7 @@ implementation of a *similar* architecture.
 
 Each architecture module reads its metadata keys into a config struct (a
 missing key is an error, never a guessed default) and checks every tensor's
-shape when it maps it. The arithmetic lives in shared pieces (`CPUKernels`,
+shape when it maps it. The arithmetic lives in shared pieces (`HostKernels`,
 `Ops`, `Rope`), so an architecture module is a description plus the order in
 which shared operations run.
 
@@ -125,7 +168,7 @@ new mapping, not a new engine.
 
 ### Placement
 
-`Placement` decides where each weight lives. Every weight has a *read rate*:
+`DeviceBackend` decides where each weight lives. Every weight has a *read rate*:
 the expected bytes read per generated token.
 
 - Dense weights are read once per token: rate = size.
@@ -139,11 +182,71 @@ cache and the work buffers), then locked RAM, then the file itself
 (memory-mapped, read from SSD). Experts in VRAM form a cache that is re-ranked
 while the model runs.
 
-What exists today (`GPUBackend`):
+#### Threads and copies: what is easy to get wrong
+
+- A step of the engine runs on the host's workers, and may wait there for a copy
+  of experts that a thread is still making. So the workers' part of a copy must
+  consist of tasks that wait for nothing (`HostKernels::apart`). With a parallel
+  iterator, a worker that waited for the others of its loop took the next step
+  meanwhile and ran it on top of its own wait: the step waited for the copy, the
+  copy for the step, and the server stood still for good. It took a pass
+  that failed with the copy for its next layer under way. A test makes
+  such steps (`a_step_on_the_workers_can_wait_for_a_copy_they_make`).
+- A layer whose missing experts were copied ahead gives none of the others up
+  until its call (`ExpertCache::ahead`): they would be neither in a slot nor in
+  the copy, and the call would route on the host after all.
+- The limit of a device's memory is checked and taken in one step
+  (`Account::reserve`), as several threads and models allocate. Dropped memory counts until a
+  wait that began after the drop is over; counters that only grow keep two threads
+  that wait together from giving it back twice.
+- Work beside the main queue fails by itself. Some drivers signal its end as
+  that of any other, so `Device::check_copies` looks at every such copy.
+
+#### The reserve
+
+What stays free of weights has to hold the caches and the temporaries of the
+longest pass. The two kinds of models need different amounts, and pay
+differently for them:
+
+- With routed experts: 2.5 GiB (`DeviceOptions::DEFAULT_RESERVE`) and passes of 4096 tokens. A
+  pass copies the experts that are not on the device, so long passes cost
+  less per token.
+- Without: 1.25 GiB (`DeviceOptions::DENSE_RESERVE`) and passes of 1024. Nothing but a few
+  rows is copied for a pass, so long ones gain nothing, while every byte the
+  reserve keeps out of the device's memory is read by the host for every
+  token. Qwen3.6 27B Q4_K_M (15.7 GB on a 16 GB card, 32K context, tokens per second, prompt /
+  generation):
+
+  | Prompt | 2.5 GiB, passes of 4096 | 1.25 GiB, passes of 1024 |
+  |---|---|---|
+  | 4096 | 619 / 8.7 | 628 / 11.8 |
+  | 8192 | 586 / 8.1 | 597 / 10.5 |
+  | 16384 | 527 / 7.1 | 539 / 8.6 |
+
+  Models that fit whole read prompts as fast in passes of 1024 (0.8B, 8192 tokens:
+  10209 against 10141 tok/s).
+
+Key/value pages keep to host memory while less than `--gpu-kv-floor` (1.5 GiB)
+is free, which is always the case for a dense model that fills the card. A floor
+of 0.5 GiB measured the same at 4K and 16K (11.7 and 8.6 tok/s), and one of 0.25
+left too little for passes of 1024, so the default stays.
+
+These are estimates, and other programs take memory too. A pass that finds none
+is no failed request (`Engine::prefill`): its sequence is dropped and the prompt
+starts again, first without the prefix cache's sequences, then in passes half as
+long, down to 64 tokens. Later prompts begin with the length that worked, and
+each successful one tries an eighth more: a limit that only fell let one short
+moment slow every later prompt down, and one learned from the failure of a
+short prompt was far below what fits. Before, the same 27B with a reserve of 0.8 GiB
+answered every prompt of 2048 tokens with an error; now it runs (449 / 12.6).
+`ComputeError::OutOfMemory` is an error of its own for this: no other failure is worth a
+second try. The server answers what remains of them with 503, not 500.
+
+What exists today (`DeviceBackend`):
 
 - `Backend::weight` puts a matrix in VRAM if it fits beyond the reserve
-  (`EngineConfig::gpu_reserve`, `--gpu-reserve`, 2.5 GiB by default) and the
-  kernels know its type. Otherwise it stays memory-mapped (`GPUWeight::Host`).
+  (`DeviceOptions::reserve`, `--gpu-reserve`; see "The reserve" below) and the
+  kernels know its type. Otherwise it stays memory-mapped (`DeviceWeight::Host`).
   Weights can reuse the smallest suitable 256-byte-aligned tail of any
   persistent allocation. Counting an entire new chunk against the remaining
   budget and shortening it near the reserve prevents a small last matrix
@@ -157,12 +260,12 @@ What exists today (`GPUBackend`):
   Q4_K, Q5_K and Q6_K matrices, their rows are split. The split leaves the
   reserve intact. The first rows stay on the device. The backend reads the
   shared input back, launches the resident rows together, hands them to
-  the device (`GPU::start`: work is submitted in batches, and an unfinished
+  the device (`Device::start`: work is submitted in batches, and an unfinished
   batch would leave the GPU idle meanwhile), then computes the remaining
   rows on the CPU. From `--gpu-copy-tokens` on they are copied to the
   device instead. Setting `--gpu-copy-tokens 1` disables this row split. No
   placement state is shared across model loads.
-- For a product of fewer than `Device::DEFAULT_COPY_TOKENS` (16) tokens the CPU
+- For a product of fewer than `DeviceOptions::DEFAULT_COPY_TOKENS` (16) tokens the CPU
   multiplies it, reading the activations back for it: it reads the matrix
   from RAM faster than the bus copies it. For more tokens the matrix is
   copied to the GPU for the call and multiplied there: the CPU computes far
@@ -177,12 +280,12 @@ What exists today (`GPUBackend`):
   work frees) and the product waits for the copy; overlapping the copies
   with the layers' work is still to do. When the GPU has no memory for the
   copy, the CPU computes the product, as before. The threshold is
-  `GPUOptions::copy_tokens` (`--gpu-copy-tokens`). The pinned bytes are
+  `DeviceOptions::copy_tokens` (`--gpu-copy-tokens`). The pinned bytes are
   counted against the same RAM rule as the experts' and given back when
   the matrix is dropped; `HostMatrix` holds its pinning before the matrix,
   so that the memory is unpinned before the file's mapping can go. An architecture loads every dense
   weight before any expert, so dense weights take VRAM first.
-  `GPUOptions::keep_bytes` exempts small 16-bit matrices from Q8_0
+  `DeviceOptions::keep_bytes` exempts small 16-bit matrices from Q8_0
   compaction by original byte count. The pinned copy, stream layout and
   slot allocation use the same policy. A background move follows the
   format recorded in its destination slot.
@@ -192,7 +295,7 @@ What exists today (`GPUBackend`):
   VRAM is arbitrary; every call counts each token's choices (decayed by
   0.995 per call). During the first 24 calls of a layer, a decode pass
   may rebalance on every call. After that the interval is four calls.
-  `gpu/placement.rs` selects only the strongest candidates and weakest
+  `device/experts/ranking.rs` selects only the strongest candidates and weakest
   occupied slots needed for up to four moves in flight. It sorts this
   shortlist by count and index, preserving ties. A replacement needs
   a count over 1.25 times the incumbent's. Empty slots can be filled
@@ -232,7 +335,7 @@ What exists today (`GPUBackend`):
 
 ### Backends
 
-`Backend` (in `ertlm::backend`) is the interface every device implements. Its
+`Backend` (in `ertlm-compute`) is the interface every device implements. Its
 associated types are the device's tensor (f32 activations), weight (a matrix in
 its file's element type), KV cache and recurrent state; its operations are the
 ones the architectures need, each over `n` tokens at once: matrix products
@@ -252,11 +355,33 @@ parameter (Qwen3.5 uses SiLU, Qwen4 a sigmoid).
 
 The engine provides these execution paths:
 
-- `cpu`: weights stay memory-mapped; see "CPU kernels" below.
+- the host (`cpu`): `HostBackend`, weights stay memory-mapped; see "CPU kernels" below.
 - a GPU (features `vulkan`, `cuda`, `hip` and `metal`, all on by default):
-  `crates/ertlm-gpu`, see "GPU kernels" below. One backend serves every
+  `DeviceBackend`, see "Device kernels" below. One backend serves every
   interface. `qwen35` and `qwen4exp` run on it as a whole. The attention of
-  DeepSeek, and all of NemoChonk but its dense projections, run on the CPU.
+  DeepSeek, and all of NemoChonk but its dense projections, run on the host.
+
+`DeviceBackend` (`crates/ertlm-compute/src/device/`) is made of these parts:
+
+| Module | What it holds |
+|---|---|
+| `device.rs` | opening a device, and the operations that are one kernel |
+| `options.rs` | `DeviceOptions`: every value a user can set, and the defaults with their measurements |
+| `weights.rs`, `dense.rs` | where a matrix lies, how it is stored, products of those left to the host, splitting by rows |
+| `caches.rs` | the plan for key/value caches and their page pools |
+| `recurrent.rs` | states of Gated DeltaNets |
+| `experts.rs` | placing the experts of every layer, counting and moving them |
+| `experts/cache.rs`, `ranking.rs` | a layer's slots, giving their memory up, which experts to move |
+| `experts/copies.rs` | the one way experts get to the device (`ExpertCopy`), the threads that do it, the copy ring, copies ahead |
+| `experts/mixture.rs` | a mixture-of-experts call, routed on the device or on the host |
+
+A matrix in a buffer of the device is described by one type (`Placement`:
+offset, element type, rows, columns, row size), wherever the buffer comes
+from. Copies ahead of a layer and moves of single experts take the same path
+(`ExpertCopy::run`): from pinned memory where every matrix has a place there,
+else through staging memory. A thread that copies lets go of the device before it reports that
+the copy is queued: otherwise it could be the last one to hold the device while the
+program ends, and drivers crash when they are closed then.
 
 Considered and set aside: an operation-level graph (ggml's approach), which
 is more general but needs a graph compiler to be fast; and one engine per
@@ -424,7 +549,7 @@ IQ4_XS, whose values come from a table of 16 (about 195 ns per row, which a
 table instruction as in their packed kernels would shorten), and Q5_0/Q5_1.
 
 Small products do not enter the worker pool: below
-`CPUKernels::SERIAL_WORK` (2^17 multiply-adds; equal from 2^16 to 2^19 on
+`HostKernels::SERIAL_WORK` (2^17 multiply-adds; equal from 2^16 to 2^19 on
 the M5, 15% slower at 2^21) the calling thread computes alone, since waking
 the pool costs more than such a product (a 16 x 1024 product: 0.8 us alone,
 15 to 18 us through the pool). The activations are quantized to 8 bits only
@@ -546,9 +671,9 @@ without a full-context score vector filled mostly with negative infinities.
 The CPU backend rejects selection entries beyond their own query position
 before changing the cache.
 
-### GPU kernels
+### Device kernels
 
-`crates/ertlm-gpu` holds every GPU kernel, written once in Rust with
+`crates/ertlm-device` holds every kernel for GPUs, written once in Rust with
 [Mibri](https://github.com/nercone-dev/mibri), and a safe interface to them.
 Mibri compiles a kernel for the device when the program first runs it:
 SPIR-V for Vulkan, PTX for CUDA, a code object for HIP, MSL for Metal. No SDK
@@ -559,11 +684,12 @@ Before, the kernels were three sources: one for HIP and CUDA, one for Metal,
 and for Metal a second path through Metal 4's tensors, about 14000 lines with
 their bridges. Every architecture had fused Metal paths of its own in the
 engine, since Metal ran only matrix products beside the CPU. Now one backend
-(`ertlm::gpu`) runs every operation it has on every device.
+runs every operation it has on every device.
 
 | Module | What it holds |
 |---|---|
-| `gpu.rs` | the device, the queue of work, batches |
+| `device.rs` | the device, the queue of work, batches |
+| `shapes.rs` | the shapes that describe operations |
 | `memory.rs` | buffers, the pool of temporaries, the arena of weights, imports, copies |
 | `blocks.rs` | decoding of ggml's block formats |
 | `products.rs` | matrix products |
@@ -581,9 +707,18 @@ bounds. Kernels that read much run without Mibri's own bounds checks
 must be limited in the kernel, and rows, tokens or heads that do not exist
 must not be read, not even to throw the value away.
 
+#### Fusing small kernels
+
+Tried and set aside: one kernel for a residual's addition and the norm after it, and one for a
+feed-forward network's gate and up products with their activation, which take
+three waits per layer away. Generation of Qwen3.5 0.8B went from 258.6 to 262.2 tok/s on an RX
+9060 XT (1.4%) and was the same within noise on an M5. Larger models gain less,
+as the same few microseconds stand beside larger products. Two more kernels to keep
+right cost more than that.
+
 #### Which device
 
-`GPU::devices` lists what Mibri finds, without software renderers (llvmpipe),
+`Device::list` lists what Mibri finds, without software renderers (llvmpipe),
 which are slower than ErtLM's own CPU backend. The same card appears once
 for each interface that reaches it, Vulkan before HIP and CUDA: on the
 RX 9060 XT prompts run faster through Vulkan, and its driver compiles a
@@ -600,9 +735,9 @@ where the CPU and the GPU take turns for every token.
 #### The queue
 
 Handing work to a device costs more than most operations take, so
-operations are collected and submitted together (`GPU::BATCH`), sooner when
-the device has nothing to do (`GPU::EAGER`). Whoever computes on the host
-beside the GPU must call `GPU::start` first: without it the last few
+operations are collected and submitted together (`Device::BATCH`), sooner when
+the device has nothing to do (`Device::EAGER`). Whoever computes on the host
+beside the GPU must call `Device::start` first: without it the last few
 operations wait until something reads a result, and host and GPU work in
 turn. Copies that run beside the kernels go to a second queue; work that
 uses what they write waits for their fence.
@@ -704,23 +839,23 @@ have 8 tokens, on Apple's GPUs 2: longer ones need more registers than an M5 has
 
 - Temporaries are pooled by size class; weights are cut from chunks of
   256 MiB; experts lie in blocks that can be given up.
-- What is free on a card is what its driver says (`GPU::memory`), which knows
-  about other programs. `GPU::MARGIN` stays free. Past the card's memory
+- What is free on a card is what its driver says (`Device::memory`), which knows
+  about other programs. `Device::MARGIN` stays free. Past the card's memory
   nothing fails: the driver moves buffers to the host, and kernels that read
   them slow down several times. A limit (`--gpu-memory`) counts what every
   `GPU` on the device allocated, dropped buffers until the work that uses them
   is over. Where the device uses the host's memory only the limit counts: what
   Metal recommends unless one is given.
-- With Vulkan, Mibri takes 64 MiB (`GPU::BLOCK`) from the driver at a time for
+- With Vulkan, Mibri takes 64 MiB (`Device::BLOCK`) from the driver at a time for
   buffers of up to half of that, and a block goes back only when all of it is
   free. So blocks of experts that are smaller are sized to fill one, and are
   allocated in the opposite order of being given up.
 - Where the GPU uses the processor's memory, weights are read from the mapped
-  model file (`GPU::register`). Tensors that share a page are each imported
+  model file (`Device::register`). Tensors that share a page are each imported
   whole. Where the driver cannot import files, they are copied.
 - On cards, drivers may refuse to pin the pages of a file (Mesa's RADV takes
   only anonymous memory). Experts are then copied ahead by a thread through
-  a few buffers of host memory (`GPU::stream_behind`), while the GPU works
+  a few buffers of host memory (`Device::stream_behind`), while the GPU works
   on the layer before: as fast as from pinned pages (2048-token prompts on
   Qwen4 35B: 1330 tok/s; 709 with staging memory meant for reading back,
   which the host writes at a third of the speed).
@@ -796,13 +931,13 @@ them: 8192 tokens and 4 GiB, 16384 and 6.5 GiB: 8K 2272 and 2270 tok/s,
 of 4096), as each expert copied to the GPU serves more tokens, but a
 reserve that large stays reserved while the answer is generated (fewer
 experts on the GPU: 60 to 55 tok/s at 8K with 6.5 GiB, 36 with 11). So
-placement leaves room for passes of 4096 (GPUBackend::PLACED_PASS_TOKENS)
+placement leaves room for passes of 4096 (DeviceBackend::PLACED_PASS_TOKENS)
 and longer passes take the rest from the experts while they run:
 - A layer's expert slots are cut from a few blocks of their own
   (ExpertCache; four a layer), not from the weights' arena, so that a
   block can be freed whole. An allocation that does not fit calls a
-  reclaimer (GPU::set_reclaim), which gives up blocks, one from each
-  layer in turn (GPUExperts::give_up), plus
+  reclaimer (Device::set_reclaim), which gives up blocks, one from each
+  layer in turn (ExpertCaches::give_up), plus
   2 GiB, since a pass that runs short again waits for the GPU at each
   allocation. Whole layers given up first ran at 1193 tok/s at 64K: a
   layer with no expert on the GPU copies all of them for each pass.
@@ -864,7 +999,7 @@ prompt). What made it pay:
   need no expert) are queued and then the copy is waited for.
 - The next layer is copied ahead in passes of every size (it needs no
   memory beyond the ring): before only up to 2304 tokens.
-- The host stays at most two calls ahead (`MOE_AHEAD`; 3 and 4 measured
+- The host stays at most two calls ahead (`CALLS_AHEAD`; 3 and 4 measured
   the same).
 Qwen4 35B (tok/s, before against after): 2K 1482 / 1480, 4K 2076 / 2173, 8K
 1977 / 2094, 16K 2070 / 2090, 64K 1913 / 2007, 256K 1525 / 1599. 2K stays
@@ -875,7 +1010,7 @@ Dense f32 projections stay in f32. A half conversion of two similar
 scores can change which routes or sparse blocks are selected. The
 DeepSeek 4.1 regression fixture covers that effect over 140 tokens.
 
-Pinned host memory (`GPU::register`): matrices and experts that share a page
+Pinned host memory (`Device::register`): matrices and experts that share a page
 at their ends each pin it. HIP reported success for a range that shares
 pages with one pinned already, then unpinned the shared pages with the
 first, after which copies from the second failed ("invalid argument"; seen
@@ -947,7 +1082,7 @@ test builds a small random one and stores llama.cpp's logits for it).
   `stream_post`). The order of the Sinkhorn steps and the `[dst, src]`
   layout are easy to get wrong: the softmax runs over `dst` for each `src`,
   then the columns are normalized first.
-- Attention (`crate::latent`) keeps the keys of the last `sliding_window`
+- Attention (`ertlm_compute::host::latent`) keeps the keys of the last `sliding_window`
   positions, and for layers with a compression ratio one compressed key per
   complete block. Block `b` is positions `b*r .. (b+1)*r`, visible from its
   last position on, rotated to position `b*r`; at `r = 4` it reads the first
@@ -1023,7 +1158,7 @@ random model of `tests/deepseek41.rs` (2e-3).
 
 ### Rope scaling and metadata overrides
 
-`Yarn::read` reads `<arch>.rope.scaling.*` as llama.cpp does, and every
+`Weights::yarn` reads `<arch>.rope.scaling.*` as llama.cpp does, and every
 architecture with a rope uses it.
 - The rotation frequencies follow ggml's `rope_yarn_corr_dims`.
 - The rotated values (of queries and keys alike) are scaled by YaRN's
@@ -1036,7 +1171,7 @@ architecture with a rope uses it.
 - DeepSeek V4 cancels the factor (llama.cpp's `dsv4_rope_attn_factor`), so
   its configuration sets the magnitude back to 1.
 - The magnitude travels with the `Rope` to every implementation: the CPU
-  rotation, `GPU::heads` and the GPU indexer keys. The inverse rotation
+  rotation, `Device::heads` and the GPU indexer keys. The inverse rotation
   divides by it.
 
 Qwen3.5 files do not turn YaRN on, although Qwen documents it for contexts
@@ -1317,7 +1452,7 @@ A failed append preserves the old length and the page table for that prefix.
 A retry can overwrite any unused tail without exposing it to attention.
 Selection reuses score scratch across tokens within each worker.
 
-On a GPU (`ertlm_gpu::PagedKV`) the pages come from a `PagePool` per page
+On a GPU (`ertlm_device::PagedKV`) the pages come from a `PagePool` per page
 size, which allocates 32 MiB chunks and keeps freed pages for reuse.
 - A chunk goes to device memory while more than the floor stays free
   (`--gpu-kv-floor`, 1.5 GiB by default, for work buffers). After that it
@@ -1329,7 +1464,7 @@ size, which allocates 32 MiB chunks and keeps freed pages for reuse.
   is a fallback, not a plan.
 - Weights must not take the room first. Before loading weights, an
   architecture names the widths of its caches (`Backend::plan_kv_cache`).
-  The GPU then leaves room for the cache of `GPUOptions::kv_positions`
+  The GPU then leaves room for the cache of `DeviceOptions::kv_positions`
   positions when placing routed experts. That is the context length by
   default, capped at half of the memory the experts could take.
   - Dense weights do not give way: each is read for every token. When the

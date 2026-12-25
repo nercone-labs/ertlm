@@ -21,11 +21,12 @@
 //! each sum `+ eps`. The model's head uses `pre` alone, with one scale.
 //!
 //! These are a few numbers per token: they are computed on the host from the
-//! projection, and the backends only apply them ([`crate::backend::Backend::stream_mix`],
-//! [`crate::backend::Backend::stream_post`]).
+//! projection, and the backends only apply them ([`ertlm_compute::Backend::stream_mix`],
+//! [`ertlm_compute::Backend::stream_post`]).
+
+use ertlm_compute::Ops;
 
 use crate::errors::EngineError;
-use crate::kernels::Ops;
 
 /// The parameters of one hyper-connection.
 #[derive(Clone, Debug)]

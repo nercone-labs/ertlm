@@ -271,18 +271,6 @@ impl Dot {
         }
     }
 
-    /// Four query/gate pairs against one key. See [`Self::group_scores`].
-    #[inline]
-    pub fn four_scores(qg: &[f32], key: &[f16]) -> [f32; 4] {
-        Self::group_scores(qg, key)
-    }
-
-    /// Add weighted rows to four heads. See [`Self::group_values`].
-    #[inline]
-    pub fn four_values<const N: usize>(y: &mut [f32], weights: &[[f32; 4]; N], x: &[f16], stride: usize) {
-        Self::group_values(y, weights, x, stride)
-    }
-
     /// Add a scaled half-precision vector to an f32 accumulator:
     /// `y[i] += a * x[i]`.
     #[inline]

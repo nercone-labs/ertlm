@@ -9,10 +9,13 @@
 //! token in the prompt, Gated DeltaNet, dense and block-sparse attention
 //! (with more blocks than are kept), and experts with a shared expert.
 
+mod common;
+
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use ertlm::{Architectures, CPUBackend, CPUKernels, Device, Model, Sequence, Weights};
+use common::Devices;
+use ertlm::{AnyBackend, Architectures, DeviceOptions, HostBackend, HostKernels, Model, Sequence, Weights};
 use ertlm_gguf::{GGUFArray, GGUFLimits, GGUFSplit, GGUFValue, GGUFWriter};
 use ertlm_quant::GGMLType;
 
@@ -942,7 +945,7 @@ impl Reference {
 struct Loaded;
 
 impl Loaded {
-    fn model_on(bytes: &[u8], name: &str, device: &Device) -> Result<Arc<dyn Model>, ertlm::EngineError> {
+    fn model_on(bytes: &[u8], name: &str, device: &AnyBackend) -> Result<Arc<dyn Model>, ertlm::EngineError> {
         let path: PathBuf = std::env::temp_dir().join(format!("ertlm-test-{}-q4-{name}.gguf", std::process::id()));
         std::fs::write(&path, bytes).unwrap();
         let split: GGUFSplit = GGUFSplit::open_paths(std::slice::from_ref(&path), GGUFLimits::default()).unwrap();
@@ -958,11 +961,10 @@ impl Loaded {
     /// differences of up to 5e-2 in logits of about 0.8. On Qwen4 35B the
     /// prompt's KL divergence from llama.cpp is no larger than that of the
     /// decode path, which keeps f32 activations (see .docs/architecture.md).
-    #[cfg(feature = "gpu")]
-    const GPU_WINDOW_TOLERANCE: f32 = 8e-2;
+    const DEVICE_WINDOW_TOLERANCE: f32 = 8e-2;
 
-    fn cpu() -> Device {
-        Device::CPU(Arc::new(CPUBackend::new(CPUKernels::new(2).exact(true))))
+    fn cpu() -> AnyBackend {
+        AnyBackend::Host(Arc::new(HostBackend::new(HostKernels::new(2).exact(true))))
     }
 
     fn max_difference(a: &[f32], b: &[f64]) -> f64 {
@@ -1019,7 +1021,7 @@ fn quantized_weights_match_the_reference_with_the_same_weights() {
     let reference: Reference = Reference::random(3);
     let stored: Reference = reference.rounded(GGMLType::Q8_0);
     for exact in [true, false] {
-        let device: Device = Device::CPU(Arc::new(CPUBackend::new(CPUKernels::new(2).exact(exact))));
+        let device: AnyBackend = AnyBackend::Host(Arc::new(HostBackend::new(HostKernels::new(2).exact(exact))));
         let model: Arc<dyn Model> = Loaded::model_on(&reference.to_gguf(GGMLType::Q8_0, false), "q8", &device).unwrap();
         let mut sequence: Box<dyn Sequence> = model.new_sequence(64).unwrap();
         let got: Vec<f32> = sequence.forward(&TOKENS).unwrap();
@@ -1084,60 +1086,53 @@ fn bad_metadata_is_refused() {
     }
 }
 
-/// The same checks on the GPU, when this build has one and the machine too:
-/// with every weight on the GPU, with two experts of each layer on it (and
+/// The same checks on devices: with every weight on the device, with two experts of each layer on it (and
 /// the others computed by the CPU, and moved as they are used), and with
 /// every weight left in host memory (computed by the CPU for a few tokens,
 /// copied to the GPU for many), from the model file as it is or pinned.
-#[cfg(feature = "gpu")]
 #[test]
-fn gpu_logits_match_the_reference() {
-    let Some(info) = ertlm::GPUBackend::devices().into_iter().next() else {
-        assert!(std::env::var_os("ERTLM_REQUIRE_GPU").is_none(), "a GPU was required but none was found");
-        eprintln!("no GPU: skipping");
-        return;
-    };
+fn device_logits_match_the_reference() {
     let placements: [(&str, usize, Option<usize>, bool); 4] = [
-        ("on the GPU", Device::DEFAULT_GPU_RESERVE, None, false),
-        ("two experts per layer on the GPU", Device::DEFAULT_GPU_RESERVE, Some(2), false),
+        ("on the GPU", DeviceOptions::DEFAULT_RESERVE, None, false),
+        ("two experts per layer on the GPU", DeviceOptions::DEFAULT_RESERVE, Some(2), false),
         ("in host memory", usize::MAX, None, false),
         ("in pinned host memory", usize::MAX, None, true),
     ];
-    for (placement, reserve, limit, pin) in placements {
-        for matrix_type in [GGMLType::F32, GGMLType::Q8_0] {
-            let backend =
-                ertlm::GPUBackend::open(&info, CPUKernels::new(2).exact(true), reserve, Default::default()).unwrap();
-            let backend = backend.with_expert_limit(limit).with_pinned_experts(Some(pin));
-            let device: Device = Device::GPU(Arc::new(backend));
-            let reference: Reference = Reference::random(5);
-            let stored: Reference = reference.rounded(matrix_type);
-            let model: Arc<dyn Model> =
-                Loaded::model_on(&reference.to_gguf(matrix_type, true), "gpu", &device).unwrap();
-            let mut states: States = stored.new_states();
-            let mut one: Box<dyn Sequence> = Arc::clone(&model).new_sequence(64).unwrap();
-            let mut expected: Vec<f64> = Vec::new();
-            // Long enough for the experts to be rebalanced at least once.
-            let tokens: Vec<u32> = TOKENS.iter().chain(TOKENS.iter()).copied().collect();
-            for (position, token) in tokens.iter().enumerate() {
-                expected = stored.step(&mut states, *token, position);
-                let got: Vec<f32> = one.forward(&[*token]).unwrap();
+    for (placement, reserve, expert_limit, pin) in placements {
+        let options =
+            DeviceOptions { reserve: Some(reserve), expert_limit, pin_experts: Some(pin), ..DeviceOptions::default() };
+        Devices::each(&options, |name, device| {
+            for matrix_type in [GGMLType::F32, GGMLType::Q8_0] {
+                let reference: Reference = Reference::random(5);
+                let stored: Reference = reference.rounded(matrix_type);
+                let model: Arc<dyn Model> =
+                    Loaded::model_on(&reference.to_gguf(matrix_type, true), "gpu", device).unwrap();
+                let mut states: States = stored.new_states();
+                let mut one: Box<dyn Sequence> = Arc::clone(&model).new_sequence(64).unwrap();
+                let mut expected: Vec<f64> = Vec::new();
+                // Long enough for the experts to be rebalanced at least once.
+                let tokens: Vec<u32> = TOKENS.iter().chain(TOKENS.iter()).copied().collect();
+                for (position, token) in tokens.iter().enumerate() {
+                    expected = stored.step(&mut states, *token, position);
+                    let got: Vec<f32> = one.forward(&[*token]).unwrap();
+                    let difference: f64 = Loaded::max_difference(&got, &expected);
+                    assert!(
+                        difference < 1e-3,
+                        "{name}, {placement}, {matrix_type}, position {position}: logits differ by {difference}"
+                    );
+                }
+                // Products over many tokens round their inputs to f16 on GPUs
+                // with matrix cores (see .docs/architecture.md, GPU kernels).
+                snapshot_continues_independently(&model, &tokens, 64, Loaded::DEVICE_WINDOW_TOLERANCE);
+                let mut all: Box<dyn Sequence> = Arc::clone(&model).new_sequence(64).unwrap();
+                let got: Vec<f32> = all.forward(&tokens).unwrap();
                 let difference: f64 = Loaded::max_difference(&got, &expected);
                 assert!(
-                    difference < 1e-3,
-                    "{placement}, {matrix_type}, position {position}: logits differ by {difference}"
+                    difference < Loaded::DEVICE_WINDOW_TOLERANCE as f64,
+                    "{name}, {placement}, {matrix_type}, all at once: logits differ by {difference}"
                 );
             }
-            // Products over many tokens round their inputs to f16 on GPUs
-            // with matrix cores (see .docs/architecture.md, GPU kernels).
-            snapshot_continues_independently(&model, &tokens, 64, Loaded::GPU_WINDOW_TOLERANCE);
-            let mut all: Box<dyn Sequence> = Arc::clone(&model).new_sequence(64).unwrap();
-            let got: Vec<f32> = all.forward(&tokens).unwrap();
-            let difference: f64 = Loaded::max_difference(&got, &expected);
-            assert!(
-                difference < Loaded::GPU_WINDOW_TOLERANCE as f64,
-                "{placement}, {matrix_type}, all at once: logits differ by {difference}"
-            );
-        }
+        });
     }
 }
 
@@ -1386,7 +1381,7 @@ fn an_answer_kept_after_guesses_continues_as_one_computed_afresh() {
 fn greedy_reductions_keep_the_same_verified_prefix() {
     let reference = Reference::random_with(10, true);
     let bytes = reference.to_gguf(GGMLType::F32, true);
-    let check = |device: &Device| {
+    let check = |device: &AnyBackend| {
         let model = Loaded::model_on(&bytes, "greedy", device).unwrap();
         for count in [2, 5] {
             let mut scores = Arc::clone(&model).new_sequence(64).unwrap();
@@ -1412,15 +1407,5 @@ fn greedy_reductions_keep_the_same_verified_prefix() {
         }
     };
     check(&Loaded::cpu());
-    #[cfg(feature = "gpu")]
-    if let Some(info) = ertlm::GPUBackend::devices().first() {
-        let gpu = ertlm::GPUBackend::open(
-            info,
-            CPUKernels::new(2).exact(true),
-            Device::DEFAULT_GPU_RESERVE,
-            Default::default(),
-        )
-        .unwrap();
-        check(&Device::GPU(Arc::new(gpu)));
-    }
+    Devices::each(&DeviceOptions::default(), |_, device| check(device));
 }

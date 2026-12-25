@@ -38,7 +38,7 @@ pub enum APIErrorKind {
     /// Too many generations are running or waiting.
     Overloaded,
     Internal,
-    /// The server is closing and no longer answers.
+    /// The server is closing and no longer answers, or has no memory now.
     Unavailable,
 }
 
@@ -188,6 +188,8 @@ impl From<EngineError> for APIError {
         match e {
             EngineError::Request(m) => APIError::invalid(m),
             EngineError::Chat(e) => APIError::invalid(e.to_string()),
+            // It may fit once other requests are done.
+            EngineError::OutOfMemory(m) => APIError::new(503, APIErrorKind::Unavailable, m),
             other => APIError::internal(other.to_string()),
         }
     }

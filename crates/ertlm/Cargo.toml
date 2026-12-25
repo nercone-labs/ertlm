@@ -11,6 +11,7 @@ keywords = ["llm","inference","gguf","qwen","gpu"]
 categories = ["science"]
 
 [dependencies]
+ertlm-compute.workspace = true
 ertlm-gguf.workspace = true
 ertlm-quant.workspace = true
 ertlm-tokenizer.workspace = true
@@ -18,7 +19,6 @@ ertlm-chat.workspace = true
 half.workspace = true
 rayon.workspace = true
 serde.workspace = true
-ertlm-gpu = { workspace = true, optional = true }
 
 [dev-dependencies]
 ertlm-gguf.workspace = true
@@ -26,17 +26,14 @@ ertlm-quant.workspace = true
 
 [features]
 default = ["vulkan", "cuda", "hip", "metal"]
-# The GPU backend, through any of the interfaces below. Each looks for its
-# driver when the program runs. None needs an SDK to build.
-gpu = ["dep:ertlm-gpu"]
-vulkan = ["gpu", "ertlm-gpu/vulkan"]
-cuda = ["gpu", "ertlm-gpu/cuda"]
-hip = ["gpu", "ertlm-gpu/hip"]
-metal = ["gpu", "ertlm-gpu/metal"]
-
-[[bench]]
-name = "kernels"
-harness = false
+# What GPUs are reached through. Each looks for its driver when the program
+# runs. None needs an SDK to build.
+vulkan = ["ertlm-compute/vulkan"]
+cuda = ["ertlm-compute/cuda"]
+hip = ["ertlm-compute/hip"]
+metal = ["ertlm-compute/metal"]
+# The processor as a device: for testing the device backend without a GPU.
+cpu = ["ertlm-compute/cpu"]
 
 [[bench]]
 name = "tokenizer"

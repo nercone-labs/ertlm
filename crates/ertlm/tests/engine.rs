@@ -3,11 +3,17 @@
 //! reuses or interleaves, a request's output must be what it is alone, on a
 //! fresh engine.
 
-use std::path::{Path, PathBuf};
-use std::sync::Arc;
+mod common;
 
-use ertlm::{Engine, EngineConfig, FinishReason, GenerationRequest, GenerationResult, SamplerConfig};
-use ertlm_gguf::{GGUFArray, GGUFValue, GGUFWriter};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use common::Devices;
+use ertlm::{
+    AnyBackend, Architectures, DeviceChoice, Engine, EngineConfig, EngineError, FinishReason, GenerationRequest,
+    GenerationResult, HostKernels, Model, ModelInfo, SamplerConfig, Sequence, Weights,
+};
+use ertlm_gguf::{GGUFArray, GGUFLimits, GGUFSplit, GGUFValue, GGUFWriter};
 use ertlm_quant::GGMLType;
 use ertlm_tokenizer::ByteLevel;
 
@@ -448,4 +454,245 @@ fn complete_hit_uses_one_entry_and_cancellation_leaves_it_intact() {
     other[0] ^= 1;
     assert_eq!(Fixture::run(&cached, &other, 1).1.usage.cached_tokens, 0);
     assert_eq!(Fixture::run(&cached, prompt, 1).1.usage.cached_tokens, 0);
+}
+
+/// Where the memory of a device suffices for short passes only, a prompt that
+/// asks for long ones is answered all the same.
+#[test]
+fn a_prompt_goes_on_in_shorter_passes_when_memory_runs_out() {
+    let path = Fixture::model();
+    let prompt: Vec<u32> = (0..400).map(|i| (i * 31 + 7) % 256).collect();
+    for info in Devices::all() {
+        let config = |chunk: usize, memory: usize| {
+            let mut config = EngineConfig::new(path.clone());
+            config.threads = 2;
+            config.device = DeviceChoice::Interface(info.backend, 0);
+            config.prefill_chunk = Some(chunk);
+            config.draft_tokens = 0;
+            // (With every weight left to the host, the limit is the passes' alone.)
+            config.device_options.reserve = Some(usize::MAX);
+            config.device_options.memory = Some(memory);
+            config
+        };
+        let request =
+            GenerationRequest::new(prompt.clone(), 4, SamplerConfig { temperature: 0.0, ..SamplerConfig::default() });
+        let run = |config: &EngineConfig| {
+            let mut text = String::new();
+            let engine = Engine::load(config)?;
+            engine.generate(&request, &mut |t| {
+                text.push_str(t);
+                true
+            })?;
+            Ok::<String, EngineError>(text)
+        };
+        let whole = run(&config(512, 1 << 30)).unwrap();
+        let mut shortened = 0;
+        // Where the device uses the host's memory, a chunk of cache pages counts
+        // too: 32 MiB, and an eighth of the limit stays free.
+        let base: usize = if info.unified_memory { 36 << 20 } else { 0 };
+        for memory in (1..16).map(|i| base + (i << 18)) {
+            // One pass over the prompt, without an engine to divide it.
+            let one = AnyBackend::open(
+                DeviceChoice::Interface(info.backend, 0),
+                HostKernels::new(2),
+                config(512, memory).device_options,
+            )
+            .map_err(EngineError::from)
+            .and_then(|backend| {
+                let split = GGUFSplit::open_paths(std::slice::from_ref(&path), GGUFLimits::default())?;
+                let model = Architectures::load(&Weights::new(Arc::new(split))?, &backend)?;
+                model.new_sequence(512)?.forward(&prompt)
+            });
+            let short = run(&config(64, memory));
+            let long = run(&config(512, memory));
+            assert!(long.is_ok() || short.is_err(), "{}: {memory} bytes: {long:?}, {short:?}", info.name);
+            if let Ok(text) = long {
+                assert_eq!(text, whole, "{}: {memory} bytes", info.name);
+                shortened += usize::from(matches!(one, Err(EngineError::OutOfMemory(_))));
+            }
+        }
+        assert!(shortened > 0, "{}: no limit was too small for the whole prompt alone", info.name);
+    }
+}
+
+/// A model whose passes fail when a test says so.
+struct Faulty {
+    model: Arc<dyn Model>,
+    faults: Arc<Mutex<Faults>>,
+}
+
+#[derive(Default)]
+struct Faults {
+    /// Whether a pass of so many tokens over a sequence of a length fails.
+    memory: Option<fn(passes: usize, length: usize, tokens: usize) -> bool>,
+    /// `forward` fails once guesses were checked.
+    replay: bool,
+    checked: bool,
+    /// The tokens of every pass.
+    passes: Vec<usize>,
+}
+
+struct FaultySequence {
+    sequence: Box<dyn Sequence>,
+    faults: Arc<Mutex<Faults>>,
+}
+
+impl Model for Faulty {
+    fn info(&self) -> &ModelInfo {
+        self.model.info()
+    }
+
+    fn new_sequence(self: Arc<Self>, capacity: usize) -> Result<Box<dyn Sequence>, EngineError> {
+        let sequence = Arc::clone(&self.model).new_sequence(capacity)?;
+        Ok(Box::new(FaultySequence { sequence, faults: Arc::clone(&self.faults) }))
+    }
+}
+
+impl FaultySequence {
+    fn pass(&self, tokens: &[u32]) -> Result<(), EngineError> {
+        let mut faults = self.faults.lock().unwrap();
+        let before = faults.passes.len();
+        faults.passes.push(tokens.len());
+        match faults.memory {
+            Some(fails) if fails(before, self.sequence.len(), tokens.len()) => {
+                Err(EngineError::OutOfMemory("injected".into()))
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+/// (It cannot rewind: guesses are checked on a copy.)
+impl Sequence for FaultySequence {
+    fn len(&self) -> usize {
+        self.sequence.len()
+    }
+
+    fn capacity(&self) -> usize {
+        self.sequence.capacity()
+    }
+
+    fn forward(&mut self, tokens: &[u32]) -> Result<Vec<f32>, EngineError> {
+        self.pass(tokens)?;
+        let faults = self.faults.lock().unwrap();
+        if faults.replay && faults.checked {
+            return Err(EngineError::Device("injected".into()));
+        }
+        drop(faults);
+        self.sequence.forward(tokens)
+    }
+
+    fn advance(&mut self, tokens: &[u32]) -> Result<(), EngineError> {
+        self.pass(tokens)?;
+        self.sequence.advance(tokens)
+    }
+
+    fn forward_all(&mut self, tokens: &[u32]) -> Result<Vec<Vec<f32>>, EngineError> {
+        self.pass(tokens)?;
+        self.faults.lock().unwrap().checked = true;
+        self.sequence.forward_all(tokens)
+    }
+
+    fn snapshot(&self) -> Result<Box<dyn Sequence>, EngineError> {
+        let sequence = self.sequence.snapshot()?;
+        Ok(Box::new(FaultySequence { sequence, faults: Arc::clone(&self.faults) }))
+    }
+}
+
+impl Faulty {
+    fn engine(prefix_cache: usize, chunk: usize, lookup: usize) -> (Engine, Arc<Mutex<Faults>>) {
+        let mut config = EngineConfig::new(Fixture::model());
+        config.threads = 2;
+        config.prefix_cache = prefix_cache;
+        config.prefill_chunk = Some(chunk);
+        config.lookup_draft_tokens = lookup;
+        config.draft_tokens = 0;
+        let faults = Arc::<Mutex<Faults>>::default();
+        let shared = Arc::clone(&faults);
+        let engine = Engine::load(&config).unwrap();
+        (engine.with_model(|model| Arc::new(Faulty { model, faults: shared })).unwrap(), faults)
+    }
+
+    fn prompt(tokens: u32) -> Vec<u32> {
+        (0..tokens).map(|i| (i * 31 + 7) % 256).collect()
+    }
+}
+
+/// Memory that was short for a moment does not slow later prompts down for
+/// good, and a prompt that finds none is given up after a few attempts.
+#[test]
+fn a_shortage_of_memory_shortens_passes_for_a_while_only() {
+    let (engine, faults) = Faulty::engine(0, 256, 0);
+    let prompt = Faulty::prompt(400);
+    let passes = || std::mem::take(&mut faults.lock().unwrap().passes);
+    let (expected, _) = Fixture::run(&engine, &prompt, 1);
+    assert_eq!(passes(), [256, 144]);
+    faults.lock().unwrap().memory = Some(|_, _, tokens| tokens > 100);
+    assert_eq!(Fixture::run(&engine, &prompt, 1).0, expected);
+    assert_eq!(passes(), [256, 128, 64, 64, 64, 64, 64, 64, 16]);
+    faults.lock().unwrap().memory = None;
+    let mut prompts = 0;
+    while Fixture::run(&engine, &prompt, 1).0 == expected && passes() != [256, 144] {
+        prompts += 1;
+        assert!(prompts < 20, "the passes stay short");
+    }
+    // A short prompt's failure says nothing of long passes.
+    let (engine, faults) = Faulty::engine(0, 256, 0);
+    faults.lock().unwrap().memory = Some(|_, _, _| true);
+    let request = GenerationRequest::new(Faulty::prompt(20), 1, SamplerConfig::default());
+    assert!(matches!(engine.generate(&request, &mut |_| true), Err(EngineError::OutOfMemory(_))));
+    let request = GenerationRequest::new(prompt.clone(), 1, SamplerConfig::default());
+    assert!(matches!(engine.generate(&request, &mut |_| true), Err(EngineError::OutOfMemory(_))));
+    assert_eq!(faults.lock().unwrap().passes, [20, 256, 128, 64]);
+    *faults.lock().unwrap() = Faults::default();
+    Fixture::run(&engine, &prompt, 1);
+    assert_eq!(faults.lock().unwrap().passes, [256, 144]);
+}
+
+/// The sequences of earlier requests give their memory up before passes get
+/// shorter, and what a request computed twice does not count as reused.
+#[test]
+fn cached_sequences_make_room_and_a_second_attempt_reuses_nothing() {
+    let (engine, faults) = Faulty::engine(4, 256, 0);
+    let prompt = Faulty::prompt(400);
+    Fixture::run(&engine, &prompt[..200], 1);
+    faults.lock().unwrap().passes.clear();
+    faults.lock().unwrap().memory = Some(|passes, _, _| passes == 0);
+    let (_, result) = Fixture::run(&engine, &prompt, 1);
+    assert_eq!(result.usage.cached_tokens, 0);
+    assert_eq!(faults.lock().unwrap().passes, [200, 256, 144]);
+}
+
+/// An answer that ended within checked guesses is whole: what would only
+/// restore the sequence is not run where nothing keeps it, and cannot fail
+/// the request where something does.
+#[test]
+fn an_answer_that_is_complete_does_not_fail_afterwards() {
+    let prompt = [1u32, 2, 3, 4].repeat(8);
+    let (text, _) = Fixture::run(&Faulty::engine(0, 512, 7).0, &prompt, 120);
+    let mut inside = 0;
+    for (end, _) in text.char_indices().skip(1) {
+        for cache in [0, 4] {
+            let (engine, faults) = Faulty::engine(cache, 512, 7);
+            let sampler = SamplerConfig { temperature: 0.0, ..SamplerConfig::default() };
+            let mut request = GenerationRequest::new(prompt.clone(), 120, sampler);
+            request.ignore_end = true;
+            let shown = Mutex::new(String::new());
+            // Whoever reads the answer has enough of it at `end`.
+            let result = engine.generate(&request, &mut |piece| {
+                let mut shown = shown.lock().unwrap();
+                shown.push_str(piece);
+                let more = shown.len() < end;
+                if !more {
+                    let mut faults = faults.lock().unwrap();
+                    faults.replay = true;
+                    inside += usize::from(faults.checked);
+                }
+                more
+            });
+            assert_eq!(result.unwrap().finish_reason, FinishReason::Cancelled, "{end}, cache {cache}");
+            assert!(text.starts_with(&*shown.lock().unwrap()));
+        }
+    }
+    assert!(inside > 0, "no answer ended after guesses were checked");
 }

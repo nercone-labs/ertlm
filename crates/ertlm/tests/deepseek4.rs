@@ -9,10 +9,13 @@
 //! window shorter than the prompt, a hash-routed layer, clamped SwiGLUs,
 //! YaRN, sinks and grouped outputs.
 
+mod common;
+
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use ertlm::{Architectures, CPUBackend, CPUKernels, Device, Model, Sequence, Weights};
+use common::Devices;
+use ertlm::{AnyBackend, Architectures, DeviceOptions, HostBackend, HostKernels, Model, Sequence, Weights};
 use ertlm_gguf::{GGUFArray, GGUFLimits, GGUFSplit, GGUFValue, GGUFWriter};
 use ertlm_quant::GGMLType;
 
@@ -216,7 +219,7 @@ impl Model4 {
         out
     }
 
-    fn load(device: &Device) -> Arc<dyn Model> {
+    fn load(device: &AnyBackend) -> Arc<dyn Model> {
         // One file per call: the tests run in parallel.
         static CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let call: usize = CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -267,7 +270,7 @@ fn write_model() {
 
 #[test]
 fn snapshots_continue_independently() {
-    let device: Device = Device::CPU(Arc::new(CPUBackend::new(CPUKernels::new(2).exact(true))));
+    let device: AnyBackend = AnyBackend::Host(Arc::new(HostBackend::new(HostKernels::new(2).exact(true))));
     snapshot_continues_independently(&Model4::load(&device), &TOKENS[..40], TOKENS.len());
 }
 
@@ -275,7 +278,7 @@ fn snapshots_continue_independently() {
 fn logits_match_llama_cpp() {
     let reference: Vec<f32> = Model4::reference();
     let v: usize = Shape::VOCAB;
-    let device: Device = Device::CPU(Arc::new(CPUBackend::new(CPUKernels::new(2).exact(true))));
+    let device: AnyBackend = AnyBackend::Host(Arc::new(HostBackend::new(HostKernels::new(2).exact(true))));
     let model: Arc<dyn Model> = Model4::load(&device);
     let mut one: Box<dyn Sequence> = Arc::clone(&model).new_sequence(TOKENS.len()).unwrap();
     for (p, token) in TOKENS.iter().enumerate() {
@@ -294,41 +297,33 @@ fn logits_match_llama_cpp() {
     }
 }
 
-/// The same on the GPU, with every weight on it and with every expert on
-/// the CPU, when this build has a GPU and the machine too.
-#[cfg(feature = "gpu")]
+/// The same on devices, with every weight on them and with every expert on
+/// the host.
 #[test]
-fn gpu_logits_match_llama_cpp() {
-    let Some(info) = ertlm::GPUBackend::devices().into_iter().next() else {
-        assert!(std::env::var_os("ERTLM_REQUIRE_GPU").is_none(), "a GPU was required but none was found");
-        eprintln!("no GPU: skipping");
-        return;
-    };
+fn device_logits_match_llama_cpp() {
     let reference: Vec<f32> = Model4::reference();
     let v: usize = Shape::VOCAB;
     for limit in [None, Some(0)] {
-        let backend = ertlm::GPUBackend::open(
-            &info,
-            CPUKernels::new(2).exact(true),
-            Device::DEFAULT_GPU_RESERVE,
-            Default::default(),
-        )
-        .unwrap();
-        let device: Device = Device::GPU(Arc::new(backend.with_expert_limit(limit)));
-        let model: Arc<dyn Model> = Model4::load(&device);
-        let mut one: Box<dyn Sequence> = Arc::clone(&model).new_sequence(TOKENS.len()).unwrap();
-        for (p, token) in TOKENS.iter().enumerate() {
-            let got: Vec<f32> = one.forward(&[*token]).unwrap();
-            let difference: f32 = max_difference(&got, &reference[p * v..(p + 1) * v]);
+        let options = DeviceOptions { expert_limit: limit, ..DeviceOptions::default() };
+        Devices::each(&options, |name, device| {
+            let model: Arc<dyn Model> = Model4::load(device);
+            let mut one: Box<dyn Sequence> = Arc::clone(&model).new_sequence(TOKENS.len()).unwrap();
+            for (p, token) in TOKENS.iter().enumerate() {
+                let got: Vec<f32> = one.forward(&[*token]).unwrap();
+                let difference: f32 = max_difference(&got, &reference[p * v..(p + 1) * v]);
+                assert!(
+                    difference < 2e-3,
+                    "{name}, experts on the device at most {limit:?}, position {p}: logits differ by {difference}"
+                );
+            }
+            let mut all: Box<dyn Sequence> = Arc::clone(&model).new_sequence(TOKENS.len()).unwrap();
+            let got: Vec<f32> = all.forward(&TOKENS).unwrap();
+            let difference: f32 = max_difference(&got, &reference[(TOKENS.len() - 1) * v..]);
             assert!(
                 difference < 2e-3,
-                "experts on the GPU at most {limit:?}, position {p}: logits differ by {difference}"
+                "{name}, experts on the device at most {limit:?}, all at once: logits differ by {difference}"
             );
-        }
-        let mut all: Box<dyn Sequence> = Arc::clone(&model).new_sequence(TOKENS.len()).unwrap();
-        let got: Vec<f32> = all.forward(&TOKENS).unwrap();
-        let difference: f32 = max_difference(&got, &reference[(TOKENS.len() - 1) * v..]);
-        assert!(difference < 2e-3, "experts on the GPU at most {limit:?}, all at once: logits differ by {difference}");
+        });
     }
 }
 

@@ -1,8 +1,9 @@
 use std::sync::Arc;
 
-use crate::errors::EngineError;
-use crate::{CPUKernels, Matrix};
+use ertlm_compute::{HostKernels, HostValues, Matrix, Ops};
 use rayon::prelude::*;
+
+use crate::errors::EngineError;
 
 /// Which positions need the vocabulary projection at the end of a pass.
 pub(crate) enum LogitRows<'a> {
@@ -23,7 +24,7 @@ impl LogitRows<'_> {
         }
     }
 
-    pub(crate) fn finish<B: crate::backend::Backend>(
+    pub(crate) fn finish<B: ertlm_compute::Backend>(
         self,
         backend: &B,
         logits: B::Tensor,
@@ -36,45 +37,6 @@ impl LogitRows<'_> {
             logit_rows(backend.take_values(logits)?, vocabulary)
         }
     }
-}
-
-pub(crate) fn greedy_rows(logits: &[f32], width: usize, out: &mut [Option<u32>]) -> Result<(), EngineError> {
-    if width == 0 || width.checked_mul(out.len()) != Some(logits.len()) {
-        return Err(EngineError::Invalid("invalid greedy logit rows".into()));
-    }
-    for (id, row) in out.iter_mut().zip(logits.chunks_exact(width)) {
-        *id = crate::sampler::Sampler::greedy_token(row);
-    }
-    Ok(())
-}
-
-/// A fallible, initialized host tensor. Asking the allocator for zeroed
-/// memory lets it supply fresh pages without a separate serial fill.
-pub(crate) fn try_zeros(len: usize) -> Result<Vec<f32>, EngineError> {
-    use std::alloc::{Layout, alloc_zeroed};
-    if len == 0 {
-        return Ok(Vec::new());
-    }
-    let layout = Layout::array::<f32>(len)
-        .map_err(|_| EngineError::Device(format!("CPU tensor of {len} values is too large")))?;
-    // SAFETY: this layout is nonempty and checked against isize::MAX.
-    let ptr = unsafe { alloc_zeroed(layout) }.cast::<f32>();
-    if ptr.is_null() {
-        return Err(EngineError::Device(format!("cannot allocate {len} CPU values")));
-    }
-    // SAFETY: a successful global allocation with exactly Vec<f32>'s
-    // layout. Every element contains the valid representation of +0.0.
-    // Ownership of the full allocation passes to the vector.
-    Ok(unsafe { Vec::from_raw_parts(ptr, len, len) })
-}
-
-/// Reserve before copying large host buffers, including optional snapshots.
-pub(crate) fn try_copy<T: Clone>(src: &[T]) -> Result<Vec<T>, EngineError> {
-    let mut out = Vec::new();
-    out.try_reserve_exact(src.len())
-        .map_err(|_| EngineError::Device(format!("cannot copy {} host values", src.len())))?;
-    out.extend_from_slice(src);
-    Ok(out)
 }
 
 /// Check every id and the full range before decoding a row or changing
@@ -102,7 +64,7 @@ pub(crate) fn check_batch(
 /// Decode validated tokens directly into their residual rows. Multi-stream
 /// models share the decode across copies of the same embedding.
 pub(crate) fn embeddings(
-    kernels: &CPUKernels,
+    kernels: &HostKernels,
     matrix: &Matrix,
     tokens: &[u32],
     streams: usize,
@@ -111,7 +73,7 @@ pub(crate) fn embeddings(
     let width =
         h.checked_mul(streams).filter(|w| *w > 0).ok_or_else(|| EngineError::Invalid("embedding width".into()))?;
     let len = width.checked_mul(tokens.len()).ok_or_else(|| EngineError::Request("embedding size overflow".into()))?;
-    let mut data = try_zeros(len)?;
+    let mut data = HostValues::zeros(len)?;
     let decode = |(row, &token): (&mut [f32], &u32)| {
         let (first, others) = row.split_at_mut(h);
         matrix.decode_row(token as usize, first);
@@ -138,9 +100,9 @@ pub(crate) fn logit_rows(values: Vec<f32>, vocabulary: usize) -> Result<Vec<Vec<
     }
     let mut rows = Vec::new();
     rows.try_reserve_exact(values.len() / vocabulary)
-        .map_err(|_| EngineError::Device("cannot allocate logit rows".into()))?;
+        .map_err(|_| EngineError::OutOfMemory("cannot allocate logit rows".into()))?;
     for row in values.chunks_exact(vocabulary) {
-        rows.push(try_copy(row)?);
+        rows.push(HostValues::copy(row)?);
     }
     Ok(rows)
 }
@@ -190,7 +152,7 @@ pub trait Sequence: Send {
     /// As [`Sequence::forward`], returning just the greedy token without
     /// penalties. None means the final row has no usable logit.
     fn forward_greedy(&mut self, tokens: &[u32]) -> Result<Option<u32>, EngineError> {
-        Ok(crate::sampler::Sampler::greedy_token(&self.forward(tokens)?))
+        Ok(Ops::greedy(&self.forward(tokens)?))
     }
 
     /// Consume a nonfinal prompt chunk, keeping the same state as
@@ -224,9 +186,7 @@ pub trait Sequence: Send {
     /// None declines the pass. An unusable row is marked individually,
     /// since a rejected draft can leave later predictions unused.
     fn forward_tentative_greedy(&mut self, tokens: &[u32]) -> Result<Option<Vec<Option<u32>>>, EngineError> {
-        Ok(self
-            .forward_tentative(tokens)?
-            .map(|rows| rows.iter().map(|row| crate::sampler::Sampler::greedy_token(row)).collect()))
+        Ok(self.forward_tentative(tokens)?.map(|rows| rows.iter().map(|row| Ops::greedy(row)).collect()))
     }
 
     /// After [`Sequence::forward_tentative`], keep its first `kept` tokens
@@ -261,20 +221,6 @@ pub trait Sequence: Send {
 #[cfg(test)]
 mod batch_tests {
     use super::*;
-
-    #[test]
-    fn host_tensors_are_zeroed_and_reject_impossible_sizes() {
-        for len in [0, 1, 29, 1025, 65_537] {
-            let mut values = try_zeros(len).unwrap();
-            assert_eq!(values.len(), len);
-            assert!(values.iter().all(|v| v.to_bits() == 0));
-            values.push(7.0);
-            assert_eq!(values[len], 7.0);
-        }
-        for len in [usize::MAX, isize::MAX as usize / size_of::<f32>() + 1] {
-            assert!(matches!(try_zeros(len), Err(EngineError::Device(_))));
-        }
-    }
 
     #[test]
     fn validate_whole_batch_before_embedding() {

@@ -1,14 +1,13 @@
 use std::sync::Arc;
 
+use ertlm_compute::{Backend, HostKernels, Ops};
 use ertlm_quant::Dot;
 use half::f16;
 use half::slice::HalfFloatSliceExt;
 use rayon::prelude::*;
 
 use super::{Config, Linear};
-use crate::backend::Backend;
 use crate::errors::EngineError;
-use crate::kernels::{CPUKernels, Ops};
 use crate::weights::Weights;
 
 #[derive(Clone, Copy)]
@@ -150,7 +149,7 @@ impl<B: Backend> Attention<B> {
             return Err(EngineError::Invalid("NemoChonk attention cache is out of step".into()));
         }
         let c: AttentionConfig = self.c;
-        let kernels: &CPUKernels = b.host_kernels();
+        let kernels: &HostKernels = b.host_kernels();
         let input: B::Tensor = b.tensor(x)?;
         let [queries, keys, values, mut index_keys] =
             Linear::project_many(b, &input, n, [&self.q, &self.k, &self.v, &self.index_k])?;

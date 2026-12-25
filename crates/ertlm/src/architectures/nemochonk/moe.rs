@@ -1,11 +1,9 @@
+use ertlm_compute::{Backend, ExpertBatches, Gating, HostKernels, Matrix, Ops, Route, Routing};
 use rayon::prelude::*;
 
 use super::{Config, DenseBlock, Linear, StreamRead};
-use crate::backend::Backend;
 use crate::errors::EngineError;
-use crate::kernels::{CPUKernels, Ops};
-use crate::moe::{ExpertBatches, Gating, Route, Routing};
-use crate::weights::{Matrix, Weights};
+use crate::weights::Weights;
 
 pub(super) struct ShortcutConfig {
     latent: usize,
@@ -110,7 +108,7 @@ impl<B: Backend> Shortcut<B> {
     ) -> Result<Vec<f32>, EngineError> {
         let projected: B::Tensor = b.tensor(shortcut)?;
         let [logits, latent] = Linear::project_many(b, &projected, n, [&self.router, &self.latent_down])?;
-        let kernels: &CPUKernels = b.host_kernels();
+        let kernels: &HostKernels = b.host_kernels();
         let routes: Vec<Route> = kernels.install(|| {
             if let Some(bias) = &self.logit_bias {
                 Ok(logits.par_chunks_exact(bias.len()).map(|row| Self::logit_route(&self.routing, row, bias)).collect())

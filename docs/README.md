@@ -19,7 +19,8 @@ REST API, an OpenAI-compatible API and an Anthropic-compatible API.
 | `nemochonk` | Mistral 5 Nano and Flash Preview | text and tools; dense projections run on the chosen device, the rest on the CPU |
 
 On a GPU, weights are placed in its memory as far as they fit, keeping
-`--gpu-reserve` free (2.5 GiB by default) for caches and work buffers; the rest
+`--gpu-reserve` free (1.25 GiB for models without experts, 2.5 GiB for those with, by
+default) for caches and work buffers; the rest
 stay in RAM (memory-mapped from the file) and the CPU computes them. For a
 mixture-of-experts model the dense weights go first; the experts share what is
 left, and the ones used most are moved into GPU memory as the model runs.

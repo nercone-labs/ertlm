@@ -204,7 +204,7 @@ fn check_heads<const H: usize, const N: usize>() {
 #[test]
 #[should_panic]
 fn grouped_values_check_the_last_strided_row_before_loading() {
-    Dot::four_values(&mut [0.0; 64], &[[0.5; 4]; 4], &[f16::ZERO; 3 * 32 + 15], 32);
+    Dot::group_values(&mut [0.0; 64], &[[0.5; 4]; 4], &[f16::ZERO; 3 * 32 + 15], 32);
 }
 
 #[test]
@@ -213,7 +213,7 @@ fn grouped_value_tail_handles_unaligned_short_heads() {
     for d in [4, 8, 12, 16, 20] {
         let mut out = vec![1.0; 4 * d + 2];
         let values: Vec<f16> = (0..=d).map(|v| f16::from_f32(v as f32)).collect();
-        Dot::four_values(&mut out[1..=4 * d], &weights, &values[1..], d + 1);
+        Dot::group_values(&mut out[1..=4 * d], &weights, &values[1..], d + 1);
         assert_eq!((out[0], out[4 * d + 1]), (1.0, 1.0));
         for (head, w) in out[1..=4 * d].chunks_exact(d).zip(weights[0]) {
             for (i, v) in head.iter().enumerate() {

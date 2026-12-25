@@ -20,10 +20,10 @@ Requirements: Rust 1.98+ (edition 2024). The GPU kernels need no SDK.
 ```bash
 cargo build
 cargo test --workspace                        # every test; GPU tests run on the GPUs there are
-cargo test -p ertlm-gpu --features cpu        # the GPU kernels' tests, also on the processor
+cargo test --workspace --all-features         # the same, and the device kernels on the processor too
 cargo clippy --workspace --all-targets        # CI runs this with -D warnings
 cargo fmt --all --check                       # CI runs this
-cargo bench -p ertlm                          # the benchmarks (see testing.md)
+cargo bench -p ertlm -p ertlm-compute         # the benchmarks (see testing.md)
 ```
 
 On Apple Silicon the x86-64 kernels can be tested too (see
@@ -41,8 +41,9 @@ crates/
   ertlm-gguf/       GGUF reader (memory-mapped, bounds-checked) and writer
   ertlm-tokenizer/  byte-level BPE tokenizers from GGUF or tokenizer.json
   ertlm-chat/       chat templates (Jinja), messages, output parsers
-  ertlm/            the engine: backends, architectures, sampler, Engine
-  ertlm-gpu/        the GPU kernels, written with Mibri, and their safe interface
+  ertlm-device/     kernels written with Mibri, device memory and queues, a safe interface
+  ertlm-compute/    the Backend interface, on the host and on a device
+  ertlm/            the engine: architectures, sampler, Engine
   ertlm-server/     the HTTP APIs
   ertlm-cli/        the ertlm command
 tools/              generators of the reference data the tests compare against

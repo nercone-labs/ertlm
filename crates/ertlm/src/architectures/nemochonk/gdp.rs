@@ -1,11 +1,10 @@
 use std::sync::Arc;
 
+use ertlm_compute::{Backend, HostKernels, Ops};
 use rayon::prelude::*;
 
 use super::{Config, Linear};
-use crate::backend::Backend;
 use crate::errors::EngineError;
-use crate::kernels::{CPUKernels, Ops};
 use crate::weights::Weights;
 
 #[derive(Clone, Copy)]
@@ -112,7 +111,7 @@ impl<B: Backend> DeltaProduct<B> {
         state: &mut DeltaProductState,
     ) -> Result<Vec<f32>, EngineError> {
         use DeltaProductConfig as D;
-        let kernels: &CPUKernels = b.host_kernels();
+        let kernels: &HostKernels = b.host_kernels();
         let input: B::Tensor = b.tensor(x)?;
         let [q, k, v, gate, alpha, beta] =
             Linear::project_many(b, &input, n, [&self.q, &self.k, &self.v, &self.gate, &self.alpha, &self.beta])?;

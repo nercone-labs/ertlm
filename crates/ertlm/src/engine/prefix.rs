@@ -1,8 +1,15 @@
 //! Reuse is by exact token id. A partial match can suggest a future
 //! checkpoint, but it cannot recover recurrent state at the branch.
-use std::sync::Arc;
 
-use super::{Engine, EngineError, GenerationRequest, Prediction, Sequence, Usage, try_copy};
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+
+use ertlm_compute::HostValues;
+
+use super::prediction::Prediction;
+use super::{Engine, GenerationRequest, Usage};
+use crate::errors::EngineError;
+use crate::model::Sequence;
 
 /// Keep the inexpensive last-token checkpoint on short prompts. For a
 /// longer prompt keep the first prediction with the prompt state.
@@ -45,7 +52,7 @@ struct Hit {
 impl Prediction {
     fn duplicate(&self) -> Result<Self, EngineError> {
         Ok(match self {
-            Self::Scores(row) => Self::Scores(try_copy(row)?),
+            Self::Scores(row) => Self::Scores(HostValues::copy(row)?),
             Self::Greedy(token) => Self::Greedy(*token),
         })
     }
@@ -145,7 +152,7 @@ impl Engine {
     /// The caller holds the turn for this sequence. A failed checkpoint
     /// only costs a future cache miss.
     fn checkpoint(&self, tokens: &[u32], sequence: &dyn Sequence, kind: Kind) {
-        if let Ok(keys) = try_copy(tokens)
+        if let Ok(keys) = HostValues::copy(tokens)
             && let Ok(state) = sequence.snapshot()
         {
             self.cache.lock().unwrap_or_else(|e| e.into_inner()).insert(keys, state, kind);
@@ -167,12 +174,66 @@ impl Engine {
         }
     }
 
-    /// Return None for cancellation. Never publish an uncommitted chunk.
+    /// Passes are not made shorter than this for want of memory.
+    const SMALLEST_PASS: usize = 64;
+
+    /// Run the prompt. Returns None for cancellation.
+    ///
+    /// A pass that finds no memory leaves its sequence unusable: the prompt
+    /// starts again, first without the cached sequences, which hold memory
+    /// too, then in passes half as long each time.
     pub(super) fn prefill(
         &self,
         request: &GenerationRequest,
         greedy: bool,
         usage: &mut Usage,
+    ) -> Result<Option<Ready>, EngineError> {
+        let mut limit = self.pass_limit.load(Ordering::Relaxed);
+        let mut shortened = false;
+        // What an attempt computed itself is not reused, though a later one
+        // may find it in the cache.
+        let mut cached = usize::MAX;
+        loop {
+            let mut pass = 0;
+            let result = self.prefill_once(request, greedy, limit, usage, &mut pass);
+            cached = cached.min(usage.cached_tokens);
+            usage.cached_tokens = cached;
+            match result {
+                Err(EngineError::OutOfMemory(_)) if self.forget_cached() => {}
+                Err(EngineError::OutOfMemory(_)) if pass > Engine::SMALLEST_PASS => {
+                    limit = (pass / 2).max(Engine::SMALLEST_PASS);
+                    shortened = true;
+                }
+                Ok(Some(ready)) => {
+                    // Later prompts begin with the length that worked, and
+                    // each tries a little more: memory comes back.
+                    let next = if shortened { limit } else { limit.saturating_add(limit / 8) };
+                    self.pass_limit.store(next, Ordering::Relaxed);
+                    return Ok(Some(ready));
+                }
+                result => return result,
+            }
+        }
+    }
+
+    /// Drop every cached sequence. Whether there were any.
+    fn forget_cached(&self) -> bool {
+        let _turn = self.steps.lock();
+        let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        let any = !cache.entries.is_empty();
+        cache.clear();
+        any
+    }
+
+    /// Run the prompt in passes of at most `limit` tokens. `pass` is the
+    /// length of the last one begun. Never publishes an uncommitted chunk.
+    fn prefill_once(
+        &self,
+        request: &GenerationRequest,
+        greedy: bool,
+        limit: usize,
+        usage: &mut Usage,
+        pass: &mut usize,
     ) -> Result<Option<Ready>, EngineError> {
         let prompt = &request.prompt[..];
         let hit = if self.caching {
@@ -221,9 +282,10 @@ impl Engine {
             } else {
                 let size = if self.chunk_set { self.prefill_chunk } else { sequence.pass_tokens(self.prefill_chunk) };
                 let stop = if hit.split > pos { hit.split } else { body };
-                pos + Self::pass_length(stop - pos, size)
+                pos + Self::pass_length(stop - pos, size).min(limit)
             };
             let chunk = &prompt[pos..end];
+            *pass = chunk.len();
             if end == prompt.len() {
                 let logits = self.run(|| Prediction::forward(sequence.as_mut(), chunk, greedy))?;
                 if !logits.fits(self.info().vocabulary_size) {

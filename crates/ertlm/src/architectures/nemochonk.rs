@@ -8,16 +8,15 @@ mod moe;
 
 use std::sync::Arc;
 
+use ertlm_compute::{Backend, Matrix, Ops};
 use ertlm_gguf::{GGUFTensorInfo, GGUFValue};
 
 use self::attention::{Attention, AttentionConfig, AttentionState};
 use self::gdp::{DeltaProduct, DeltaProductConfig, DeltaProductState};
 use self::moe::{Shortcut, ShortcutConfig};
-use crate::backend::Backend;
 use crate::errors::EngineError;
-use crate::kernels::Ops;
 use crate::model::{LogitRows, Model, ModelInfo, Sequence};
-use crate::weights::{Matrix, Weights};
+use crate::weights::Weights;
 
 /// Canonical GGUF architecture identifier.
 pub const ARCHITECTURE: &str = "nemochonk";

@@ -223,7 +223,7 @@ fn values_that_are_not_numbers_are_never_chosen_and_infinity_always() {
         }
     }
     assert_eq!(Sampler::argmax(&[f32::NAN, 1.0, 2.0, 2.0]), 2);
-    assert_eq!(Sampler::largest(&[f32::NAN, -1.0, f32::NAN]), -1.0);
+    assert_eq!(ertlm::Ops::largest(&[f32::NAN, -1.0, f32::NAN]), -1.0);
 }
 
 /// The `top_k` most likely of `logits` by the definition: the largest

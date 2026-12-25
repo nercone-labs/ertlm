@@ -26,19 +26,23 @@ program nor the network.
 | `ertlm` | `engine.rs`: a prompt that continues an earlier one reuses its state (and a prompt sharing only an earlier prompt its checkpoint) and answers as on a fresh engine; requests at the same time answer as alone | the definition |
 | `ertlm` | every architecture's test: a snapshot continues exactly as a fresh sequence, whatever the original does; `forward_all` gives the logits of running token by token. `qwen4exp.rs` also: the prediction block's guesses equal the f64 reference's, generating with guesses gives the same text as without (greedy and sampled with a seed), and an answer kept in the prefix cache after guesses (of every length, ended by its length or by a stop text at each of its characters) continues as one computed afresh | the definitions |
 | `ertlm` | `sampler.rs`: draws follow the softmax, over a large vocabulary too; each truncation keeps what it defines, of what the one before left; the most likely tokens are found whatever the order of the logits (scattered, ascending, descending, tied, with values that are no numbers) and whatever the top-k, a large top-k keeps what a small one would, and a draw takes time in proportion to the vocabulary; equally likely tokens are kept by id, zeros of either sign being equal; `top_p` of 0 and 1; logits that are not numbers are never chosen, and infinity always | the definitions |
-| `ertlm` | `cpu_kernels.rs`: tiled attention against the plain softmax, RoPE coefficients, `Ops::exp` within its stated error over its whole range | f64 arithmetic |
-| `ertlm` | `qwen35.rs`, `qwen4exp.rs`, `deepseek4.rs`, `deepseek41.rs` on a GPU: the logits equal the same references | as above |
-| `ertlm-gpu` | `products.rs`: decoding equals the CPU's and reads nothing beyond the last block; products against the exact sum for every type and number of tokens, with very large and very small activations, odd addresses, padded rows and sentinels around the output | `ertlm-quant`, f64 sums |
-| `ertlm-gpu` | `attention.rs`: paged attention against the softmax in f64, dense and with selections, with pages on the device and on the host, and with scores that rise and fall steeply; forks are independent; the block indexer keeps the blocks its rule keeps | the definitions |
-| `ertlm-gpu` | `experts.rs`: routed experts against the exact SwiGLU; routes on the GPU follow the rule; lists made on the GPU and on the host give the same; bad offsets, tables and indices refused | the definitions |
-| `ertlm-gpu` | `delta.rs`: Gated DeltaNet in chunks equals token by token; the state after the first of two tokens | the recurrence |
-| `ertlm-gpu` | `tensors.rs`: elementwise operations, norms, heads, streams, the n-gram embedding and greedy choices | the definitions in f64 |
-| `ertlm-gpu` | `memory.rs`: bad sizes and buffers of another GPU refused; copies beside the main queue keep their order, fill what they should and never write memory given to another buffer; files read in place | the interface's documentation |
+| `ertlm-compute` | `host.rs`: tiled attention against the plain softmax, RoPE coefficients, `Ops::exp` within its stated error over its whole range | f64 arithmetic |
+| `ertlm` | `qwen35.rs`, `qwen4exp.rs`, `deepseek4.rs`, `deepseek41.rs` on devices: the logits equal the same references, with weights read in place and copied | as above |
+| `ertlm` | `engine.rs` on devices: where memory suffices for short passes, a prompt that asks for long ones gets the same answer | the answer without a limit |
+| `ertlm` | `engine.rs` with a model whose passes fail on demand: a shortage of memory shortens passes for a while only, the prefix cache gives way first, and a complete answer does not fail afterwards | the definitions |
+| `ertlm-compute` | unit tests: a failed or panicking copy of experts is reported once and does not stop later ones; a step on the workers can wait for a copy they make; calls of several threads equal the host's wherever experts are, while they are copied, moved and given up; the plan for caches; which experts move | the definitions |
+| `ertlm-device` | `products.rs`: decoding equals the CPU's and reads nothing beyond the last block; products against the exact sum for every type and number of tokens, with very large and very small activations, odd addresses, padded rows and sentinels around the output | `ertlm-quant`, f64 sums |
+| `ertlm-device` | `attention.rs`: paged attention against the softmax in f64, dense and with selections, with pages on the device and on the host, and with scores that rise and fall steeply; forks are independent; the block indexer keeps the blocks its rule keeps | the definitions |
+| `ertlm-device` | `experts.rs`: routed experts against the exact SwiGLU; routes on the GPU follow the rule; lists made on the GPU and on the host give the same; bad offsets, tables and indices refused | the definitions |
+| `ertlm-device` | `delta.rs`: Gated DeltaNet in chunks equals token by token; the state after the first of two tokens | the recurrence |
+| `ertlm-device` | `tensors.rs`: elementwise operations, norms, heads, streams, the n-gram embedding and greedy choices | the definitions in f64 |
+| `ertlm-device` | `device.rs`: a memory limit counts what is in use, holds for threads that allocate together, and is given back once | the interface's documentation |
+| `ertlm-device` | `memory.rs`: bad sizes and buffers of another device refused; copies beside the main queue keep their order, fill what they should and never write memory given to another buffer; files read in place | the interface's documentation |
 | `ertlm-server` | `api.rs`: status codes, shapes, stream framing and errors of the three APIs; the fields a 401 and a 405 must carry; 501 for unknown methods; `HEAD` answered as `GET` without content; requests a page could have caused refused without keys (hosts, origins, every field of either, over a connection too) and taken with them; the bound on JSON values, those inside tool calls' argument strings included; a place taken before a body is read, given back by a body that does not arrive (408), and kept by an answer until it is sent; a refusal read by a client that is still sending; an answer over HTTP/1.0 whole; a stream that ends with its last event or an error, when the server begins to close at the end and when the generation panics; unsupported OpenAI parameters refused; model ids percent-encoded; answers and streams of a closing server, including an unread response that must release the generation slot and report a short body; options that could never work refused | the OpenAI and Anthropic API references, RFC 9110, RFC 9112, RFC 3986, RFC 6454 |
 | `ertlm-server` | `bodies.rs`: the bodies of responses that wait, on a paused clock: a comment at each heartbeat and only between events, white space only before the JSON, a failure ends the body in an error, dropping a body cancels. The writer tests in `runner.rs` use a one-byte pipe and a paused clock to verify the shared shutdown deadline and exact bytes after a partial write | the HTML standard's server-sent events, RFC 8259 |
 | `ertlm-cli` | `cli.rs`: API keys that the environment names are never quietly none | the documented behaviour (`docs/cli.md`) |
 
-The kernels' tests (`crates/ertlm-gpu/tests`) run on every GPU of the machine,
+The kernels' tests (`crates/ertlm-device/tests`) run on every GPU of the machine,
 once for each interface that reaches it, and with the feature `cpu` also on
 the processor, through Mibri's CPU backend. That is how CI runs them, and it
 finds what a GPU hides: a read past a mapping ends the process there. Set
@@ -46,6 +50,13 @@ finds what a GPU hides: a read past a mapping ends the process there. Set
 `ERTLM_REQUIRE_GPU=1` to fail where no GPU is found instead of skipping. Run
 them on a GPU with matrix units and on one without (or the CPU backend, which
 has none): they take different kernels.
+
+The architectures' device tests (`crates/ertlm/tests/common`) run on the best
+GPU and, with the feature `cpu`, on the processor. On a device that shares the
+host's memory each runs twice, the second time with
+`DeviceOptions::in_place` off, which places, copies and moves weights as on a
+card. `cargo test --workspace --all-features` on a Mac or in CI therefore runs the code
+for cards too; the timing of real copies still needs a card.
 
 CUDA was tested on an AMD card through ZLUDA (v7-preview.25), with its
 directory and that of CUDA 12.9's runtime in `LD_LIBRARY_PATH`.
@@ -240,8 +251,8 @@ are negative, which makes these ties rare enough not to occur in the tests.
 
 ## Benchmarks
 
-`cargo bench -p ertlm` runs `crates/ertlm/benches`: `kernels` (unpacking and
-dot products per type, one thread), `tokenizer` (encoding and decoding on a
+`cargo bench -p ertlm-compute` runs `kernels` (unpacking and dot products per
+type, one thread), and `cargo bench -p ertlm` runs `tokenizer` (encoding and decoding on a
 synthetic vocabulary) and `model` (prompt and generation of a synthetic
 `qwen35` model). The harness (`benches/support`) has no dependencies and is
 set by environment variables:
@@ -253,7 +264,7 @@ set by environment variables:
 | `ERTLM_BENCH_ONLY` | | Only the cases whose `group/case` contains this |
 | `ERTLM_BENCH_DEVICE` | `cpu` | The device of the model benchmarks |
 
-`crates/ertlm/examples/kernels.rs` and `matmul.rs` measure the kernels on a
+`crates/ertlm-compute/examples/kernels.rs` and `crates/ertlm/examples/matmul.rs` measure the kernels on a
 real model's tensors instead, and `ertlm bench MODEL` a whole model.
 
 The kernel suite also measures packed products against unpacking plus a dot
@@ -264,7 +275,7 @@ token counts. The work unit of that case is routed expert-token pairs,
 not generated model tokens.
 
 Use `ERTLM_BENCH_ONLY=experts cargo bench -p ertlm --bench model` to isolate
-the scheduler and `ERTLM_BENCH_ONLY=attention cargo bench -p ertlm --bench kernels`
+the scheduler and `ERTLM_BENCH_ONLY=attention cargo bench -p ertlm-compute --bench kernels`
 to isolate the attention kernel.
 
 ### CPU kernel measurements (2026-12-22)
@@ -302,7 +313,7 @@ measured on the actual device. The Metal feature compiled in this
 environment; the hardware-required test could not run because no Metal
 device was accessible. The x86-64 target was compile-checked, not timed.
 
-`cargo run --release -p ertlm-gpu --example operations` measures the GPU's
+`cargo run --release -p ertlm-device --example operations` measures the GPU's
 operations at the sizes of common models, and `--example products` matrix
 products by type and size, on each GPU. Many GPUs raise their clocks only
 after some time under load (an RX 9060 XT ran the same attention in 41 and in
@@ -579,3 +590,21 @@ The NemoChonk tests compare synthetic Nano- and Flash-style logits with
 llama.cpp. The published Nano and Flash GGUF headers also supplied their
 actual Tekken vocabularies for a direct token-ID comparison. The cases
 included right-aligned numeric groups, Unicode and bracketed control text.
+
+### With Mibri 0.3.0 and the crates rearranged (2026-12-26)
+
+RX 9060 XT (16 GB) with a Ryzen 9 5900XT, Vulkan, `ertlm bench` with defaults,
+alternating runs of commit 9f05bfe ("before") and the code after it, two each,
+tokens per second, prompt / generation:
+
+| Model | Prompt | Before | After |
+|---|---|---|---|
+| Qwen4 35B UD-Q8_K_XL | 2048 | 1372, 1478 / 91, 96 | 1505, 1504 / 94, 97 |
+| | 8192 | 1980, 2033 / 92, 91 | 2038, 2036 / 97, 96 |
+| Qwen3.6 27B Q4_K_M | 2048 | 539, 631 / 9.8, 10.0 | 633, 633 / 12.7, 12.8 |
+| Qwen3.5 0.8B Q8_0 | 8192 | 10305, 10254 / 227, 227 | 10214, 10193 / 227, 229 |
+
+The 27B's gain is the smaller reserve and shorter passes of dense models (see
+"The reserve" in [architecture.md](architecture.md)). The logits against llama.cpp are the same as before
+to every digit printed (0.8B on the CPU and through Vulkan, 27B through Vulkan; worst KL 2.35e-3,
+2.38e-3 and 3.56e-3, the top token right at all 50 positions).

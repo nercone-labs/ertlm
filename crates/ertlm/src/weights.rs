@@ -1,7 +1,7 @@
 use std::collections::HashMap;
-use std::ops::Range;
 use std::sync::Arc;
 
+use ertlm_compute::{ExpertMatrices, Matrix, Yarn};
 use ertlm_gguf::{GGUFSplit, GGUFTensor, GGUFValue};
 use ertlm_quant::GGMLType;
 
@@ -28,74 +28,6 @@ pub struct Weights {
 pub struct MetadataOverride {
     pub key: String,
     pub value: GGUFValue,
-}
-
-/// A two-dimensional tensor kept in the model file (memory-mapped, never
-/// copied): `rows` rows of `columns` elements of `element_type`.
-///
-/// In GGUF a weight of a linear layer `y = W x` has its rows as outputs, so
-/// `columns` is the input size and `rows` the output size.
-#[derive(Clone)]
-pub struct Matrix {
-    split: Arc<GGUFSplit>,
-    file: usize,
-    range: Range<usize>,
-    pub name: String,
-    pub element_type: GGMLType,
-    pub rows: usize,
-    pub columns: usize,
-    pub row_bytes: usize,
-    /// Keep the GGUF format when placing a precision-sensitive projection.
-    pub(crate) preserve_type: bool,
-}
-
-impl Matrix {
-    /// The bytes of the whole matrix.
-    pub fn bytes(&self) -> &[u8] {
-        &self.split.files()[self.file].bytes()[self.range.clone()]
-    }
-
-    /// The whole mapping of the file the matrix is in, and the matrix's
-    /// bytes in it (for what handles the memory itself: pinning it for a
-    /// GPU, or telling whether matrices lie one after another).
-    pub fn mapped_range(&self) -> (&[u8], Range<usize>) {
-        (self.split.files()[self.file].bytes(), self.range.clone())
-    }
-
-    /// What keeps the file mapped, for a GPU to hold while it reads the
-    /// matrix in place.
-    #[cfg(feature = "gpu")]
-    pub(crate) fn owner(&self) -> Arc<dyn std::any::Any + Send + Sync> {
-        Arc::clone(&self.split) as Arc<dyn std::any::Any + Send + Sync>
-    }
-
-    /// The bytes of row `i`.
-    pub fn row(&self, i: usize) -> &[u8] {
-        &self.bytes()[i * self.row_bytes..(i + 1) * self.row_bytes]
-    }
-
-    /// Row `i` decoded to `f32`.
-    pub fn decode_row(&self, i: usize, out: &mut [f32]) {
-        // The row length was checked when the matrix was made, so this cannot fail.
-        self.element_type.dequantize(self.row(i), out).expect("row length checked at load");
-    }
-
-    /// The rows `range` viewed as a matrix of their own (for merged tensors).
-    pub fn rows_view(&self, range: Range<usize>) -> Matrix {
-        assert!(range.end <= self.rows && range.start <= range.end);
-        let start: usize = self.range.start + range.start * self.row_bytes;
-        Matrix {
-            split: Arc::clone(&self.split),
-            file: self.file,
-            range: start..start + range.len() * self.row_bytes,
-            name: format!("{}[{}..{}]", self.name, range.start, range.end),
-            element_type: self.element_type,
-            rows: range.len(),
-            columns: self.columns,
-            row_bytes: self.row_bytes,
-            preserve_type: self.preserve_type,
-        }
-    }
 }
 
 impl MetadataOverride {
@@ -306,36 +238,7 @@ impl Weights {
         if !as_vector && !Self::matches_shape(dims, &[columns, rows]) {
             return Err(EngineError::Invalid(format!("{name} has shape {dims:?}, expected [{columns}, {rows}]")));
         }
-        self.view(name, t, columns, rows)
-    }
-
-    /// `t` (whose shape the caller checked) as a matrix of `rows` rows of `columns`.
-    fn view(&self, name: &str, t: GGUFTensor<'_>, columns: usize, rows: usize) -> Result<Matrix, EngineError> {
-        if t.info.element_type.is_integer() {
-            return Err(EngineError::Unsupported(format!("{name} has integer type {}", t.info.element_type.name())));
-        }
-        // A GGUF tensor may be empty; no weight of a model is.
-        if columns == 0 || rows == 0 {
-            return Err(EngineError::Invalid(format!("{name} is empty ([{columns}, {rows}])")));
-        }
-        let file: usize = self
-            .split
-            .files()
-            .iter()
-            .position(|f| std::ptr::eq(f, t.file))
-            .expect("a tensor's file belongs to its split");
-        let start: usize = t.data().as_ptr() as usize - t.file.bytes().as_ptr() as usize;
-        Ok(Matrix {
-            split: Arc::clone(&self.split),
-            file,
-            preserve_type: false,
-            range: start..start + t.data().len(),
-            name: name.to_string(),
-            element_type: t.info.element_type,
-            rows,
-            columns,
-            row_bytes: t.info.row_bytes() as usize,
-        })
+        Ok(Matrix::new(&self.split, t, columns, rows)?)
     }
 
     /// The `count` matrices of a three-dimensional tensor `[columns, rows, count]`
@@ -348,7 +251,7 @@ impl Weights {
                 "{name} has shape {dims:?}, expected [{columns}, {rows}, {count}]"
             )));
         }
-        let all: Matrix = self.view(name, t, columns, rows * count)?;
+        let all: Matrix = Matrix::new(&self.split, t, columns, rows * count)?;
         Ok((0..count).map(|e| all.rows_view(e * rows..(e + 1) * rows)).collect())
     }
 
@@ -377,5 +280,98 @@ impl Weights {
         out.resize(values, 0.0);
         t.info.element_type.dequantize(t.data(), &mut out).map_err(|e| EngineError::Invalid(format!("{name}: {e}")))?;
         Ok(out)
+    }
+
+    /// The YaRN scaling that `<architecture>.rope.scaling.*` asks for, as
+    /// llama.cpp reads it: none without a type or with type "none"; for
+    /// "yarn", the factor (0 means 1), the original context (default: the
+    /// model's context length), beta_fast and beta_slow (default 32 and 1),
+    /// ext_factor (negative or missing means 1) and the attention factor
+    /// `(1 + 0.1 ln factor) * attn_factor` when ext_factor is not 0 (with
+    /// `yarn_log_multiplier` m, divided by `1 + 0.1 m ln factor`). Any other
+    /// type, a factor without a type and invalid values are errors.
+    pub fn yarn(&self) -> Result<Option<Yarn>, EngineError> {
+        let w: &Weights = self;
+        let yarn: Yarn = match w.get("rope.scaling.type") {
+            // llama.cpp would apply a factor without a type as linear scaling.
+            None if w
+                .get("rope.scaling.factor")
+                .and_then(ertlm_gguf::GGUFValue::as_f64)
+                .is_some_and(|f| f != 0.0 && f != 1.0) =>
+            {
+                return Err(EngineError::Unsupported("a rope scaling factor without a scaling type".into()));
+            }
+            None => return Ok(None),
+            Some(v) => match v.as_str() {
+                Some("none") => return Ok(None),
+                Some("yarn") => {
+                    let optional = |key: &str, default: f64| -> Result<f64, EngineError> {
+                        if w.get(key).is_some() { w.f64(key) } else { Ok(default) }
+                    };
+                    let original: usize = match w.get("rope.scaling.original_context_length") {
+                        Some(_) => w.usize("rope.scaling.original_context_length")?,
+                        None => w.usize("context_length")?,
+                    };
+                    let factor: f64 = match w.f64("rope.scaling.factor")? {
+                        0.0 => 1.0,
+                        f => f,
+                    };
+                    let ext_factor: f64 = match optional("rope.scaling.yarn_ext_factor", 1.0)? {
+                        e if e < 0.0 => 1.0,
+                        e => e,
+                    };
+                    let mscale = |m: f64| -> f64 { if factor <= 1.0 { 1.0 } else { 0.1 * m * factor.ln() + 1.0 } };
+                    // As llama.cpp: without extrapolation the stored YaRN
+                    // magnitude, otherwise HF's (mscale 1 assumed); both
+                    // times the general attention factor.
+                    let yarn_magnitude: f64 = if ext_factor == 0.0 {
+                        optional("rope.scaling.yarn_attn_factor", 1.0)?
+                    } else {
+                        let log_multiplier: f64 = optional("rope.scaling.yarn_log_multiplier", 0.0)?;
+                        let divisor: f64 = if log_multiplier != 0.0 { mscale(log_multiplier) } else { 1.0 };
+                        mscale(1.0) / divisor
+                    };
+                    let magnitude: f64 = yarn_magnitude * optional("rope.scaling.attn_factor", 1.0)?;
+                    Yarn {
+                        factor,
+                        original_context: original,
+                        beta_fast: optional("rope.scaling.yarn_beta_fast", 32.0)?,
+                        beta_slow: optional("rope.scaling.yarn_beta_slow", 1.0)?,
+                        ext_factor,
+                        magnitude,
+                    }
+                }
+                other => return Err(EngineError::Unsupported(format!("rope scaling {other:?}"))),
+            },
+        };
+        let y: &Yarn = &yarn;
+        if !(y.factor > 0.0 && y.factor.is_finite())
+            || y.original_context == 0
+            || !(y.ext_factor >= 0.0 && y.ext_factor.is_finite())
+            || !(y.magnitude > 0.0 && y.magnitude.is_finite())
+            || !y.beta_fast.is_finite()
+            || !y.beta_slow.is_finite()
+        {
+            return Err(EngineError::Invalid(format!("YaRN scaling {y:?}")));
+        }
+        Ok(Some(yarn))
+    }
+
+    /// The experts `0..count` of the merged tensors `<prefix>_{gate,up,down}_exps.weight`,
+    /// which hold `count` matrices each (`[columns, rows, count]`).
+    pub fn experts(
+        &self,
+        prefix: &str,
+        hidden: usize,
+        feed_forward: usize,
+        count: usize,
+    ) -> Result<Vec<ExpertMatrices>, EngineError> {
+        if self.has(&format!("{prefix}_gate_up_exps.weight")) {
+            return Err(EngineError::Unsupported(format!("{prefix}_gate_up_exps.weight (merged expert gate and up)")));
+        }
+        let gate: Vec<Matrix> = self.matrices(&format!("{prefix}_gate_exps.weight"), hidden, feed_forward, count)?;
+        let up: Vec<Matrix> = self.matrices(&format!("{prefix}_up_exps.weight"), hidden, feed_forward, count)?;
+        let down: Vec<Matrix> = self.matrices(&format!("{prefix}_down_exps.weight"), feed_forward, hidden, count)?;
+        Ok(gate.into_iter().zip(up).zip(down).map(|((gate, up), down)| ExpertMatrices { gate, up, down }).collect())
     }
 }

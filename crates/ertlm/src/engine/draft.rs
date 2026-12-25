@@ -1,12 +1,17 @@
 //! A separate, optional model proposes tokens. Its per-request sequence
 //! never owns the sampler, the answer, or any entry in the target's cache.
+
 use std::sync::Arc;
 
-use super::{Device, Engine, EngineError, GenerationRequest, Model, Sequence};
+use ertlm_compute::AnyBackend;
+
+use super::{Engine, GenerationRequest};
+use crate::errors::EngineError;
+use crate::model::{Model, Sequence};
 
 pub(super) struct DraftModel {
     model: Arc<dyn Model>,
-    backend: Device,
+    backend: AnyBackend,
     context: usize,
     chunk: usize,
 }
@@ -119,7 +124,7 @@ impl Draft<'_> {
         // Leave room for the current token in the target verification pass.
         guesses
             .try_reserve_exact(limit.saturating_add(1))
-            .map_err(|_| EngineError::Device("cannot allocate draft window".into()))?;
+            .map_err(|_| EngineError::OutOfMemory("cannot allocate draft window".into()))?;
         self.model.backend.host_kernels().install(|| {
             // Catch up with any accepted suffix (including prompt lookup)
             // in batches, feeding only tokens committed by the target.
@@ -139,7 +144,7 @@ impl Draft<'_> {
                 std::slice::from_ref(&token)
             } else {
                 seed.try_reserve_exact(gap.len().saturating_add(1))
-                    .map_err(|_| EngineError::Device("cannot allocate draft input".into()))?;
+                    .map_err(|_| EngineError::OutOfMemory("cannot allocate draft input".into()))?;
                 seed.extend_from_slice(gap);
                 seed.push(token);
                 &seed

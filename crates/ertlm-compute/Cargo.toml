@@ -1,0 +1,32 @@
+[package]
+name = "ertlm-compute"
+description = "The arithmetic of language models on processors and GPUs behind one interface"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+keywords = ["llm","inference","gpu","simd","moe"]
+categories = ["science","hardware-support"]
+
+[features]
+default = ["vulkan", "cuda", "hip", "metal"]
+# Each looks for its driver when the program runs. None needs an SDK to build.
+vulkan = ["ertlm-device/vulkan"]
+cuda = ["ertlm-device/cuda"]
+hip = ["ertlm-device/hip"]
+metal = ["ertlm-device/metal"]
+# The processor as a device: for testing the device backend without a GPU.
+cpu = ["ertlm-device/cpu"]
+
+[dependencies]
+ertlm-device.workspace = true
+ertlm-gguf.workspace = true
+ertlm-quant.workspace = true
+half.workspace = true
+rayon.workspace = true
+
+[[bench]]
+name = "kernels"
+harness = false

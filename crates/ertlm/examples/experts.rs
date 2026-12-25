@@ -1,4 +1,4 @@
-//! Throughput of the CPU's routed experts (`CPUBackend::experts`) on one
+//! Throughput of the CPU's routed experts (`HostBackend::experts`) on one
 //! layer of a real model: `count` experts, one token each, as a step of
 //! generation computes the experts the GPU does not hold.
 //!
@@ -9,9 +9,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
+use ertlm::compute::ExpertMatrices;
 use ertlm::gguf::GGUFSplit;
-use ertlm::moe::ExpertMatrices;
-use ertlm::{CPUBackend, CPUKernels, Weights};
+use ertlm::{HostBackend, HostKernels, Weights};
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
@@ -19,8 +19,8 @@ fn main() {
     let split: Arc<GGUFSplit> = Arc::new(GGUFSplit::open(&PathBuf::from(&args[1])).expect("model"));
     let weights: Weights = Weights::new(split).expect("weights");
     let (hidden, ff, experts, count, threads) = (number(3), number(4), number(5), number(6), number(7));
-    let all: Vec<ExpertMatrices> = ExpertMatrices::load(&weights, &args[2], hidden, ff, experts).expect("experts");
-    let cpu: CPUBackend = CPUBackend::new(CPUKernels::new(threads));
+    let all: Vec<ExpertMatrices> = weights.experts(&args[2], hidden, ff, experts).expect("experts");
+    let cpu: HostBackend = HostBackend::new(HostKernels::new(threads));
     let x: Vec<f32> = (0..hidden).map(|i| ((i * 37) % 101) as f32 / 50.0 - 1.0).collect();
     let token: [(usize, usize); 1] = [(0, 0)];
     // Every expert once first: its pages mapped, as in a model that has run

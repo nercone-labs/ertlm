@@ -9,7 +9,8 @@ pub mod qwen4exp;
 
 use std::sync::Arc;
 
-use crate::backend::Device;
+use ertlm_compute::{AnyBackend, Backend};
+
 use crate::errors::EngineError;
 use crate::model::Model;
 use crate::weights::Weights;
@@ -27,40 +28,32 @@ impl Architectures {
         nemochonk::ARCHITECTURE,
     ];
 
-    /// Load the model in `weights` onto `device` with the implementation of
+    /// Load the model in `weights` onto `backend` with the implementation of
     /// its architecture. An architecture not listed in
     /// [`Architectures::SUPPORTED`] is an error.
-    pub fn load(weights: &Weights, device: &Device) -> Result<Arc<dyn Model>, EngineError> {
-        match weights.architecture() {
-            qwen35::Qwen35Config::ARCHITECTURE => match device {
-                Device::CPU(b) => Ok(Arc::new(qwen35::Qwen35Model::load(weights, Arc::clone(b))?)),
-                #[cfg(feature = "gpu")]
-                Device::GPU(b) => Ok(Arc::new(qwen35::Qwen35Model::load(weights, Arc::clone(b))?)),
-            },
-            qwen4exp::Qwen4ExpConfig::ARCHITECTURE => match device {
-                Device::CPU(b) => Ok(Arc::new(qwen4exp::Qwen4ExpModel::load(weights, Arc::clone(b))?)),
-                #[cfg(feature = "gpu")]
-                Device::GPU(b) => Ok(Arc::new(qwen4exp::Qwen4ExpModel::load(weights, Arc::clone(b))?)),
-            },
-            deepseek4::DeepSeek4Config::ARCHITECTURE => match device {
-                Device::CPU(b) => Ok(Arc::new(deepseek4::DeepSeek4Model::load(weights, Arc::clone(b))?)),
-                #[cfg(feature = "gpu")]
-                Device::GPU(b) => Ok(Arc::new(deepseek4::DeepSeek4Model::load(weights, Arc::clone(b))?)),
-            },
-            deepseek41::DeepSeek41Config::ARCHITECTURE => match device {
-                Device::CPU(b) => Ok(Arc::new(deepseek41::DeepSeek41Model::load(weights, Arc::clone(b))?)),
-                #[cfg(feature = "gpu")]
-                Device::GPU(b) => Ok(Arc::new(deepseek41::DeepSeek41Model::load(weights, Arc::clone(b))?)),
-            },
-            nemochonk::ARCHITECTURE => match device {
-                Device::CPU(b) => Ok(Arc::new(nemochonk::NemoChonkModel::load(weights, Arc::clone(b))?)),
-                #[cfg(feature = "gpu")]
-                Device::GPU(b) => Ok(Arc::new(nemochonk::NemoChonkModel::load(weights, Arc::clone(b))?)),
-            },
-            other => Err(EngineError::Unsupported(format!(
-                "architecture {other:?} (supported: {})",
-                Architectures::SUPPORTED.join(", ")
-            ))),
+    pub fn load(weights: &Weights, backend: &AnyBackend) -> Result<Arc<dyn Model>, EngineError> {
+        match backend {
+            AnyBackend::Host(b) => Architectures::load_on(weights, Arc::clone(b)),
+            AnyBackend::Device(b) => Architectures::load_on(weights, Arc::clone(b)),
         }
+    }
+
+    /// [`Architectures::load`] onto a backend of a known type.
+    pub fn load_on<B: Backend>(weights: &Weights, backend: Arc<B>) -> Result<Arc<dyn Model>, EngineError> {
+        Ok(match weights.architecture() {
+            qwen35::Qwen35Config::ARCHITECTURE => Arc::new(qwen35::Qwen35Model::load(weights, backend)?),
+            qwen4exp::Qwen4ExpConfig::ARCHITECTURE => Arc::new(qwen4exp::Qwen4ExpModel::load(weights, backend)?),
+            deepseek4::DeepSeek4Config::ARCHITECTURE => Arc::new(deepseek4::DeepSeek4Model::load(weights, backend)?),
+            deepseek41::DeepSeek41Config::ARCHITECTURE => {
+                Arc::new(deepseek41::DeepSeek41Model::load(weights, backend)?)
+            }
+            nemochonk::ARCHITECTURE => Arc::new(nemochonk::NemoChonkModel::load(weights, backend)?),
+            other => {
+                return Err(EngineError::Unsupported(format!(
+                    "architecture {other:?} (supported: {})",
+                    Architectures::SUPPORTED.join(", ")
+                )));
+            }
+        })
     }
 }

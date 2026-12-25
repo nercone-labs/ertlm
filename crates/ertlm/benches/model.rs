@@ -7,9 +7,10 @@ mod support;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use ertlm::compute::SwiGLUJob;
 use ertlm::gguf::{GGUFArray, GGUFLimits, GGUFSplit, GGUFValue, GGUFWriter};
 use ertlm::quant::GGMLType;
-use ertlm::{Architectures, CPUKernels, Device, DeviceChoice, Matrix, Model, Sequence, SwiGLUJob, Weights};
+use ertlm::{AnyBackend, Architectures, DeviceChoice, DeviceOptions, HostKernels, Matrix, Model, Sequence, Weights};
 
 use support::{Bench, Random, Work};
 
@@ -109,16 +110,16 @@ impl Synthetic {
         path
     }
 
-    fn device() -> Device {
+    fn device() -> AnyBackend {
         let choice: DeviceChoice =
             DeviceChoice::parse(&std::env::var("ERTLM_BENCH_DEVICE").unwrap_or_else(|_| "cpu".into())).unwrap();
-        Device::open(choice, CPUKernels::new(0)).unwrap()
+        AnyBackend::open(choice, HostKernels::new(0), DeviceOptions::default()).unwrap()
     }
 }
 
 fn main() {
     let bench: Bench = Bench::new("model");
-    let device: Device = Synthetic::device();
+    let device: AnyBackend = Synthetic::device();
     let tokens: Vec<u32> = (0..128).map(|i| (i * 7919 % Synthetic::VOCAB) as u32).collect();
     for matrix_type in [GGMLType::Q8_0, GGMLType::Q4_0] {
         let name: &str = matrix_type.name();
@@ -170,7 +171,7 @@ fn main() {
             .zip(counts)
             .map(|(([gate, up, down], x), n)| SwiGLUJob { gate, up, down, x, n })
             .collect();
-        let kernels = CPUKernels::new(0);
+        let kernels = HostKernels::new(0);
         bench.run(case, Work::Tokens(counts.iter().sum::<usize>() as u64), || kernels.swiglu_experts(&jobs, None));
     }
 }

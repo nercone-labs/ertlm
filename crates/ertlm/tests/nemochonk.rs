@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use ertlm::{Architectures, CPUBackend, CPUKernels, Device, Model, Weights};
+use ertlm::{AnyBackend, Architectures, HostBackend, HostKernels, Model, Weights};
 use ertlm_gguf::{GGUFArray, GGUFLimits, GGUFSplit, GGUFValue, GGUFWriter};
 use ertlm_quant::GGMLType;
 
@@ -226,7 +226,7 @@ impl TestWeights {
 
     fn load(self) -> Result<Arc<dyn Model>, ertlm::EngineError> {
         let weights: Weights = self.open();
-        Architectures::load(&weights, &Device::CPU(Arc::new(CPUBackend::new(CPUKernels::new(2).exact(true)))))
+        Architectures::load(&weights, &AnyBackend::Host(Arc::new(HostBackend::new(HostKernels::new(2).exact(true)))))
     }
 }
 

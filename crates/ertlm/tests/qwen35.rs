@@ -7,10 +7,15 @@
 //! becomes `-exp(A_log)`, and the Gated DeltaNet value heads are reordered
 //! from grouped (head `h` reads key head `h / ratio`) to tiled (`h % key_heads`).
 
+mod common;
+
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use ertlm::{Architectures, CPUBackend, CPUKernels, Device, MetadataOverride, Model, Sequence, Weights};
+use common::Devices;
+use ertlm::{
+    AnyBackend, Architectures, DeviceOptions, HostBackend, HostKernels, MetadataOverride, Model, Sequence, Weights,
+};
 use ertlm_gguf::{GGUFArray, GGUFLimits, GGUFSplit, GGUFValue, GGUFWriter};
 use ertlm_quant::GGMLType;
 
@@ -497,10 +502,10 @@ struct Loaded;
 
 impl Loaded {
     fn model(bytes: &[u8], name: &str) -> Arc<dyn Model> {
-        Loaded::model_on(bytes, name, &Device::CPU(Arc::new(CPUBackend::new(CPUKernels::new(2)))))
+        Loaded::model_on(bytes, name, &AnyBackend::Host(Arc::new(HostBackend::new(HostKernels::new(2)))))
     }
 
-    fn model_on(bytes: &[u8], name: &str, device: &Device) -> Arc<dyn Model> {
+    fn model_on(bytes: &[u8], name: &str, device: &AnyBackend) -> Arc<dyn Model> {
         let path: PathBuf = std::env::temp_dir().join(format!("ertlm-test-{}-{name}.gguf", std::process::id()));
         std::fs::write(&path, bytes).unwrap();
         let split: GGUFSplit = GGUFSplit::open_paths(std::slice::from_ref(&path), GGUFLimits::default()).unwrap();
@@ -517,7 +522,7 @@ impl Loaded {
         std::fs::remove_file(&path).unwrap();
         let overrides: Vec<MetadataOverride> = overrides.iter().map(|o| MetadataOverride::parse(o).unwrap()).collect();
         let weights: Weights = Weights::new(Arc::new(split)).unwrap().with_overrides(&overrides).unwrap();
-        let device: Device = Device::CPU(Arc::new(CPUBackend::new(CPUKernels::new(2))));
+        let device: AnyBackend = AnyBackend::Host(Arc::new(HostBackend::new(HostKernels::new(2))));
         Architectures::load(&weights, &device).unwrap()
     }
 
@@ -707,12 +712,12 @@ fn verified_prefixes_resume_without_repeating_projections() {
     }
 }
 
-#[cfg(feature = "gpu")]
 #[test]
-fn gpu_verified_prefixes_keep_the_causal_state() {
-    let Some(device) = OnGPU::device() else { return };
-    let model = Loaded::model_on(&HFModel::random(112).to_gguf(GGMLType::F32), "gpu-rewind", &device);
-    verify_prefixes(&model, 2e-4);
+fn device_verified_prefixes_keep_the_causal_state() {
+    Devices::each(&DeviceOptions::default(), |_, device| {
+        let model = Loaded::model_on(&HFModel::random(112).to_gguf(GGMLType::F32), "gpu-rewind", device);
+        verify_prefixes(&model, 2e-4);
+    });
 }
 
 #[test]
@@ -727,81 +732,66 @@ fn capacity_and_vocabulary_are_enforced() {
     assert!(sequence.forward(&[1]).is_err());
 }
 
-/// The same checks on the GPU, when this build has one and the machine too.
-#[cfg(feature = "gpu")]
-struct OnGPU;
-
-#[cfg(feature = "gpu")]
-impl OnGPU {
-    fn device() -> Option<Device> {
-        let Some(info) = ertlm::GPUBackend::devices().into_iter().next() else {
-            assert!(std::env::var_os("ERTLM_REQUIRE_GPU").is_none(), "a GPU was required but none was found");
-            eprintln!("no GPU: skipping");
-            return None;
-        };
-        let backend =
-            ertlm::GPUBackend::open(&info, CPUKernels::new(2), Device::DEFAULT_GPU_RESERVE, Default::default())
-                .unwrap();
-        Some(Device::GPU(Arc::new(backend)))
-    }
-}
-
-#[cfg(feature = "gpu")]
+/// The same checks on devices.
 #[test]
-fn gpu_logits_match_the_reference() {
-    let Some(device) = OnGPU::device() else { return };
-    for matrix_type in [GGMLType::F32, GGMLType::Q8_0] {
-        let hf: HFModel = HFModel::random(5);
-        let model: Arc<dyn Model> = Loaded::model_on(&hf.to_gguf(matrix_type), "gpu", &device);
-        let mut states: Vec<HFState> = hf.new_state();
-        let mut one: Box<dyn Sequence> = Arc::clone(&model).new_sequence(64).unwrap();
-        let tolerance: f64 = if matrix_type == GGMLType::F32 { 1e-3 } else { 0.05 };
-        let mut expected: Vec<f64> = Vec::new();
-        for (position, token) in TOKENS.iter().enumerate() {
-            expected = hf.step(&mut states, *token as usize, position);
-            let got: Vec<f32> = one.forward(&[*token]).unwrap();
+fn device_logits_match_the_reference() {
+    Devices::each(&DeviceOptions::default(), |name, device| {
+        for matrix_type in [GGMLType::F32, GGMLType::Q8_0] {
+            let hf: HFModel = HFModel::random(5);
+            let model: Arc<dyn Model> = Loaded::model_on(&hf.to_gguf(matrix_type), "gpu", device);
+            let mut states: Vec<HFState> = hf.new_state();
+            let mut one: Box<dyn Sequence> = Arc::clone(&model).new_sequence(64).unwrap();
+            let tolerance: f64 = if matrix_type == GGMLType::F32 { 1e-3 } else { 0.05 };
+            let mut expected: Vec<f64> = Vec::new();
+            for (position, token) in TOKENS.iter().enumerate() {
+                expected = hf.step(&mut states, *token as usize, position);
+                let got: Vec<f32> = one.forward(&[*token]).unwrap();
+                let scale: f64 = expected.iter().map(|v| v.abs()).fold(1.0, f64::max);
+                let difference: f64 = Loaded::max_difference(&got, &expected);
+                assert!(
+                    difference < tolerance * scale,
+                    "{matrix_type}, position {position}: logits differ by {difference}"
+                );
+            }
+            // The whole prompt at once (the GEMM and multi-token paths).
+            let mut all: Box<dyn Sequence> = Arc::clone(&model).new_sequence(64).unwrap();
+            let long: Vec<u32> = TOKENS.iter().cycle().take(40).copied().collect();
+            let mut states: Vec<HFState> = hf.new_state();
+            for (position, token) in long.iter().enumerate() {
+                expected = hf.step(&mut states, *token as usize, position);
+            }
+            let got: Vec<f32> = all.forward(&long).unwrap();
             let scale: f64 = expected.iter().map(|v| v.abs()).fold(1.0, f64::max);
             let difference: f64 = Loaded::max_difference(&got, &expected);
             assert!(
                 difference < tolerance * scale,
-                "{matrix_type}, position {position}: logits differ by {difference}"
+                "{name}, {matrix_type}, 40 tokens at once: logits differ by {difference}"
             );
         }
-        // The whole prompt at once (the GEMM and multi-token paths).
-        let mut all: Box<dyn Sequence> = Arc::clone(&model).new_sequence(64).unwrap();
-        let long: Vec<u32> = TOKENS.iter().cycle().take(40).copied().collect();
-        let mut states: Vec<HFState> = hf.new_state();
-        for (position, token) in long.iter().enumerate() {
-            expected = hf.step(&mut states, *token as usize, position);
-        }
-        let got: Vec<f32> = all.forward(&long).unwrap();
-        let scale: f64 = expected.iter().map(|v| v.abs()).fold(1.0, f64::max);
-        let difference: f64 = Loaded::max_difference(&got, &expected);
-        assert!(difference < tolerance * scale, "{matrix_type}, 40 tokens at once: logits differ by {difference}");
-    }
+    });
 }
 
-#[cfg(feature = "gpu")]
 #[test]
-fn gpu_yarn_logits_match_the_reference() {
-    let Some(device) = OnGPU::device() else { return };
-    let mut hf: HFModel = HFModel::random(7);
-    hf.yarn = Some((4.0, 8));
-    let model: Arc<dyn Model> = Loaded::model_on(&hf.to_gguf(GGMLType::F32), "gpu-yarn", &device);
-    let tokens: Vec<u32> = TOKENS.iter().cycle().take(40).copied().collect();
-    let mut states: Vec<HFState> = hf.new_state();
-    let mut one: Box<dyn Sequence> = Arc::clone(&model).new_sequence(64).unwrap();
-    let mut expected: Vec<f64> = Vec::new();
-    for (position, token) in tokens.iter().enumerate() {
-        expected = hf.step(&mut states, *token as usize, position);
-        let got: Vec<f32> = one.forward(&[*token]).unwrap();
+fn device_yarn_logits_match_the_reference() {
+    Devices::each(&DeviceOptions::default(), |_, device| {
+        let mut hf: HFModel = HFModel::random(7);
+        hf.yarn = Some((4.0, 8));
+        let model: Arc<dyn Model> = Loaded::model_on(&hf.to_gguf(GGMLType::F32), "gpu-yarn", device);
+        let tokens: Vec<u32> = TOKENS.iter().cycle().take(40).copied().collect();
+        let mut states: Vec<HFState> = hf.new_state();
+        let mut one: Box<dyn Sequence> = Arc::clone(&model).new_sequence(64).unwrap();
+        let mut expected: Vec<f64> = Vec::new();
+        for (position, token) in tokens.iter().enumerate() {
+            expected = hf.step(&mut states, *token as usize, position);
+            let got: Vec<f32> = one.forward(&[*token]).unwrap();
+            let difference: f64 = Loaded::max_difference(&got, &expected);
+            assert!(difference < 1e-3, "position {position}: logits differ by {difference}");
+        }
+        let got: Vec<f32> = Arc::clone(&model).new_sequence(64).unwrap().forward(&tokens).unwrap();
+        let scale: f64 = expected.iter().map(|v| v.abs()).fold(1.0, f64::max);
         let difference: f64 = Loaded::max_difference(&got, &expected);
-        assert!(difference < 1e-3, "position {position}: logits differ by {difference}");
-    }
-    let got: Vec<f32> = Arc::clone(&model).new_sequence(64).unwrap().forward(&tokens).unwrap();
-    let scale: f64 = expected.iter().map(|v| v.abs()).fold(1.0, f64::max);
-    let difference: f64 = Loaded::max_difference(&got, &expected);
-    assert!(difference < 1e-3 * scale, "40 tokens at once: logits differ by {difference}");
+        assert!(difference < 1e-3 * scale, "40 tokens at once: logits differ by {difference}");
+    });
 }
 
 /// A snapshot continues exactly as the sequence it was taken from would have,
@@ -845,7 +835,7 @@ impl Broken {
         let split: GGUFSplit = GGUFSplit::open_paths(std::slice::from_ref(&path), GGUFLimits::default()).unwrap();
         std::fs::remove_file(&path).unwrap();
         let overrides: Vec<MetadataOverride> = overrides.iter().map(|o| MetadataOverride::parse(o).unwrap()).collect();
-        let device: Device = Device::CPU(Arc::new(CPUBackend::new(CPUKernels::new(2))));
+        let device: AnyBackend = AnyBackend::Host(Arc::new(HostBackend::new(HostKernels::new(2))));
         Weights::new(Arc::new(split))
             .and_then(|w| w.with_overrides(&overrides))
             .and_then(|w| Architectures::load(&w, &device))
@@ -944,7 +934,7 @@ fn a_model_with_a_weight_of_no_elements_is_refused() {
 
 #[test]
 fn a_recurrent_layer_takes_only_shapes_it_can_hold() {
-    use ertlm::backend::{DeltaNetShape, GateActivation};
+    use ertlm::compute::{DeltaNetShape, GateActivation};
     let shape =
         |key_heads: usize, value_heads: usize, key_dim: usize, value_dim: usize, conv_kernel: usize| DeltaNetShape {
             key_heads,

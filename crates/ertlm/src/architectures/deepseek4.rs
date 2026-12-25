@@ -2,7 +2,7 @@
 //!
 //! Every layer is attention then a mixture of experts, joined to a residual of
 //! `hyper_connection.count` streams by manifold-constrained hyper-connections
-//! ([`crate::manifold`]). The attention ([`crate::latent`]) has low-rank
+//! ([`crate::manifold`]). The attention ([`ertlm_compute::host::latent`]) has low-rank
 //! queries (`q_a`, normalized, `q_b`, every head RMS-normalized without a
 //! weight), one shared key/value head, a sliding window, compressed keys at
 //! the layer's `compress_ratios` (0, 4 or 128; at 4 an indexer chooses among
@@ -23,16 +23,15 @@
 
 use std::sync::Arc;
 
+use ertlm_compute::host::latent::{CompressorParams, IndexerParams, LatentCache, LatentParams};
+use ertlm_compute::operands::{Activation, HeadLayout, HeadNorm, HeadRope, LatentTensors};
+use ertlm_compute::{Backend, ExpertMatrices, Gating, Matrix, Rope, Routing, SharedExpert, Yarn};
 use ertlm_gguf::GGUFValue;
 
-use crate::backend::{Activation, Backend, HeadLayout, HeadNorm, HeadRope, LatentTensors, SharedExpert};
 use crate::errors::EngineError;
-use crate::kernels::{Rope, Yarn};
-use crate::latent::{CompressorParams, IndexerParams, LatentCache, LatentParams};
 use crate::manifold::Manifold;
 use crate::model::{LogitRows, Model, ModelInfo, Sequence};
-use crate::moe::{ExpertMatrices, Gating, Routing};
-use crate::weights::{Matrix, Weights};
+use crate::weights::Weights;
 
 /// The shape of a `deepseek4` model, read from GGUF metadata.
 #[derive(Clone, Debug)]
@@ -197,7 +196,7 @@ impl DeepSeek4Config {
         }
         // DeepSeek cancels YaRN's attention factor (as llama.cpp's
         // dsv4_rope_attn_factor does), so the rotation keeps magnitudes.
-        let yarn: Option<Yarn> = Yarn::read(w)?.map(|y| Yarn { magnitude: 1.0, ..y });
+        let yarn: Option<Yarn> = w.yarn()?.map(|y| Yarn { magnitude: 1.0, ..y });
         let swiglu_limit: Vec<f32> = w.per_layer_f64("swiglu_clamp_exp", layers)?.iter().map(|v| *v as f32).collect();
         let shared_swiglu_limit: Vec<f32> = match w.get("swiglu_clamp_shexp") {
             Some(_) => w.per_layer_f64("swiglu_clamp_shexp", layers)?.iter().map(|v| *v as f32).collect(),
@@ -338,10 +337,11 @@ impl<B: Backend> DeepSeek4Model<B> {
         let c: DeepSeek4Config = DeepSeek4Config::from_weights(weights)?;
         let b: &B = &backend;
         let matrix = |name: &str, columns: usize, rows: usize| -> Result<B::Weight, EngineError> {
-            b.weight(&weights.matrix(name, columns, rows)?)
+            Ok(b.weight(&weights.matrix(name, columns, rows)?)?)
         };
         let host = |name: &str, shape: &[usize]| weights.vector(name, shape);
-        let vector = |name: &str, shape: &[usize]| -> Result<B::Tensor, EngineError> { b.tensor(&host(name, shape)?) };
+        let vector =
+            |name: &str, shape: &[usize]| -> Result<B::Tensor, EngineError> { Ok(b.tensor(&host(name, shape)?)?) };
         let (h, d, s) = (c.hidden, c.head_dim, c.streams);
         let hyper = |prefix: &str, head: bool| -> Result<HyperWeights<B>, EngineError> {
             let mixes: usize = if head { s } else { (2 + s) * s };
@@ -486,7 +486,7 @@ impl<B: Backend> DeepSeek4Model<B> {
                 shared_limit: limit(c.shared_swiglu_limit[i]),
                 shared_width: shared,
             };
-            experts.push(ExpertMatrices::load(weights, &format!("blk.{i}.ffn"), h, ff, c.experts)?);
+            experts.push(weights.experts(&format!("blk.{i}.ffn"), h, ff, c.experts)?);
             layers.push(Layer {
                 attention_hyper: hyper(&name("hc_attn"), false)?,
                 attention,

@@ -42,7 +42,7 @@ In scope is everything in this repository:
 - the tokenizer and chat templates (`ertlm-tokenizer`, `ertlm-chat`),
   including text from users or tools that produces control tokens or escapes
   its place in the prompt;
-- the CPU and GPU kernels (`ertlm-quant`, `ertlm-gpu`) and their safe Rust
+- the CPU and GPU kernels (`ertlm-quant`, `ertlm-compute`, `ertlm-device`) and their safe Rust
   interfaces;
 - the `ertlm` command and release artifacts built from this repository.
 

@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::hash::{BuildHasher, RandomState};
 
+use ertlm_compute::Ops;
 use serde::{Deserialize, Serialize};
 
 /// How the next token is chosen from the logits.
@@ -180,17 +181,17 @@ impl Sampler {
             Self::most_likely(logits, top_k, &mut self.candidates);
             return self.sample_few();
         }
-        let max = Self::largest(logits);
+        let max = Ops::largest(logits);
         if max == f32::NEG_INFINITY {
             return None;
         }
         if self.config.temperature == 0.0 || max == f32::INFINITY {
-            return Some(Self::first(logits, max));
+            return Some(Ops::first(logits, max));
         }
         if top_k == 1 || self.config.top_p == 0.0 {
             // A non-greedy draw advances the generator even for a singleton.
             self.random.next_u64();
-            return Some(Self::first(logits, max));
+            return Some(Ops::first(logits, max));
         }
         if !truncate {
             return Some(self.sample_all(logits, max));
@@ -274,40 +275,6 @@ impl Sampler {
     /// first, equally likely ones by id.
     fn more_likely(a: &(u32, f32), b: &(u32, f32)) -> std::cmp::Ordering {
         b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal).then(a.0.cmp(&b.0))
-    }
-
-    /// The largest of `values`, NaN ignored; minus infinity when there is
-    /// no other value.
-    pub fn largest(values: &[f32]) -> f32 {
-        let mut lanes = [f32::NEG_INFINITY; Self::LANES];
-        let (chunks, rest) = values.as_chunks::<{ Self::LANES }>();
-        for chunk in chunks {
-            for (lane, v) in lanes.iter_mut().zip(chunk) {
-                // On x86 the ordered comparison can use MAXPS with
-                // the accumulator as its second operand. A NaN in the
-                // new values then leaves the numeric lane alone.
-                if cfg!(target_arch = "x86_64") {
-                    if *v > *lane {
-                        *lane = *v;
-                    }
-                } else {
-                    *lane = lane.max(*v);
-                }
-            }
-        }
-        lanes.iter().chain(rest).copied().fold(f32::NEG_INFINITY, f32::max)
-    }
-
-    /// The index of the first of `values` equal to `value`, or 0.
-    fn first(values: &[f32], value: f32) -> u32 {
-        for (index, group) in values.chunks(Self::LANES).enumerate() {
-            if !Self::skip(group, |v| v == value)
-                && let Some(at) = group.iter().position(|&v| v == value)
-            {
-                return (index * Self::LANES + at) as u32;
-            }
-        }
-        0
     }
 
     /// The sum of `weights`, in eight lanes (one running sum would wait for
@@ -417,7 +384,7 @@ impl Sampler {
         let mut target: f64 = self.random.next_f64() * blocks.iter().sum::<f64>();
         // The last token with a weight before the point, should rounding
         // leave the point just past a block or the last token.
-        let mut last: usize = Sampler::first(logits, max) as usize;
+        let mut last: usize = Ops::first(logits, max) as usize;
         for (b, mass) in blocks.iter().enumerate().filter(|(_, mass)| **mass > 0.0) {
             let start: usize = b * Sampler::BLOCK;
             let block: &[f32] = &self.weights[start..(start + Sampler::BLOCK).min(self.weights.len())];
@@ -441,7 +408,7 @@ impl Sampler {
     #[inline(always)]
     fn fill_weights(dst: &mut [f32], logits: &[f32], max: f32, temperature: f32, floor: f32) {
         for (w, &l) in dst.iter_mut().zip(logits) {
-            let weight = crate::kernels::Ops::exp((l - max) / temperature);
+            let weight = Ops::exp((l - max) / temperature);
             *w = if weight >= floor { weight } else { 0.0 };
         }
     }
@@ -507,15 +474,9 @@ impl Sampler {
         }
     }
 
-    /// Greedy selection on unmodified logits, without sampling or penalties.
-    pub(crate) fn greedy_token(logits: &[f32]) -> Option<u32> {
-        let max = Self::largest(logits);
-        (max != f32::NEG_INFINITY).then(|| Self::first(logits, max))
-    }
-
     /// The index of the largest logit (the first of equals; NaN is never
     /// the largest, and 0 when there is no other value).
     pub fn argmax(logits: &[f32]) -> u32 {
-        Sampler::first(logits, Sampler::largest(logits))
+        Ops::first(logits, Ops::largest(logits))
     }
 }
