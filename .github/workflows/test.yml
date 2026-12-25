@@ -57,6 +57,12 @@ jobs:
       rust-profile: ${{ inputs.profile || 'dev' }}
       test-rust: true
       test-rust-deny: true
+      # The packed integer kernels, where most of the unsafe code is. Miri is slow:
+      # the tests of ertlm itself take far longer and load GPU drivers.
+      test-rust-miri: true
+      rust-miri-args: -p ertlm-quant --lib --locked
+      # Miri: crossbeam (under rayon) does not pass the default Stacked Borrows model.
+      environment-variables: MIRIFLAGS=-Zmiri-tree-borrows -Zmiri-disable-isolation
       test-codeql: true
       codeql-languages: rust
       # The default --all-features: every GPU interface, and the feature cpu of

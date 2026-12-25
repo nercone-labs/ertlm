@@ -7,7 +7,7 @@ repository's `docs/`; this file records how ErtLM uses them.
 
 | Workflow | Runs on | Purpose |
 |---|---|---|
-| `test.yml` | push to `main`, pull requests, manual, and from `release.yml` | Formatting, clippy, tests, documentation, MSRV, cargo-deny, CodeQL; checks for Android and FreeBSD; feature sets |
+| `test.yml` | push to `main`, pull requests, manual, and from `release.yml` | Formatting, clippy, tests, documentation, MSRV, cargo-deny, Miri (`ertlm-quant`), CodeQL; checks for Android and FreeBSD; feature sets |
 | `bench.yml` | manual, and from `release.yml` | The benchmarks of `crates/ertlm/benches` |
 | `release.yml` | a pushed `vX.Y.Z` tag, or a published GitHub release | The Build, `test.yml` in the release profile, the shared `release.yml`, then `bench.yml` |
 
