@@ -28,7 +28,7 @@ ertlm = { path = "crates/ertlm", version = "0.1.0", default-features = false }
 ertlm-server = { path = "crates/ertlm-server", version = "0.1.0" }
 ertlm-gpu = { path = "crates/ertlm-gpu", version = "0.1.0", default-features = false }
 clap = { version = "4.6", features = ["derive"] }
-fancy-regex = "0.21"
+fancy-regex = "0.22"
 half = "2.7"
 memmap2 = "0.9"
 rayon = "1.11"
