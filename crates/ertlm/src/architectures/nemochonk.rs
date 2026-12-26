@@ -1,6 +1,5 @@
 //! Text inference for the NemoChonk Preview trunk in llama.cpp's `nemochonk` GGUF layout.
 //! The converter folds the wide-residual coefficients and groups GDP projections by update.
-//! Dense projections use the selected backend. GDP, the DSA indexer and routed experts run on the host.
 
 mod attention;
 mod gdp;
@@ -8,11 +7,11 @@ mod moe;
 
 use std::sync::Arc;
 
-use ertlm_compute::{Backend, Matrix, Ops};
+use ertlm_compute::{Activation, Backend, ExpertMatrices, Matrix, PagedKV, PagedKeys, RecurrentState, Tensor, Weight};
 use ertlm_gguf::{GGUFTensorInfo, GGUFValue};
 
-use self::attention::{Attention, AttentionConfig, AttentionState};
-use self::gdp::{DeltaProduct, DeltaProductConfig, DeltaProductState};
+use self::attention::{Attention, AttentionConfig};
+use self::gdp::{DeltaProduct, DeltaProductConfig};
 use self::moe::{Shortcut, ShortcutConfig};
 use crate::errors::EngineError;
 use crate::model::{LogitRows, Model, ModelInfo, Sequence};
@@ -22,15 +21,15 @@ use crate::weights::Weights;
 pub const ARCHITECTURE: &str = "nemochonk";
 
 /// The NemoChonk Preview text model.
-pub struct NemoChonkModel<B: Backend> {
+pub struct NemoChonkModel {
     info: ModelInfo,
-    backend: Arc<B>,
+    backend: Arc<Backend>,
     hidden: usize,
     eps: f32,
-    layers: Vec<Layer<B>>,
+    layers: Vec<Layer>,
     embedding: Matrix,
     output_read: StreamRead,
-    output: Linear<B>,
+    output: Linear,
 }
 
 struct Config {
@@ -49,38 +48,43 @@ struct LayerConfig {
     expert: usize,
 }
 
-struct Layer<B: Backend> {
+struct Layer {
     mixer_read: StreamRead,
     mixer_post: StreamPost,
-    mixer: Mixer<B>,
-    feed_forward: Option<FeedForward<B>>,
+    mixer: Mixer,
+    feed_forward: Option<FeedForward>,
 }
 
-enum Mixer<B: Backend> {
-    DeltaProduct(Box<DeltaProduct<B>>),
-    Attention(Box<Attention<B>>),
+enum Mixer {
+    DeltaProduct(Box<DeltaProduct>),
+    Attention(Box<Attention>),
 }
 
-#[derive(Clone)]
 enum MixerState {
-    DeltaProduct(DeltaProductState),
-    Attention(AttentionState),
+    DeltaProduct(RecurrentState),
+    Attention(Box<AttentionState>),
 }
 
-struct FeedForward<B: Backend> {
+/// The keys and values of an attention layer, and the keys of its indexer.
+struct AttentionState {
+    rows: PagedKV,
+    index: PagedKeys,
+}
+
+struct FeedForward {
     read: StreamRead,
     post: StreamPost,
-    block: FeedForwardBlock<B>,
+    block: FeedForwardBlock,
 }
 
-enum FeedForwardBlock<B: Backend> {
-    Dense(DenseBlock<B>),
-    Shortcut(Box<Shortcut<B>>),
+enum FeedForwardBlock {
+    Dense(Box<DenseBlock>),
+    Shortcut(Box<Shortcut>),
 }
 
 struct StreamRead {
     coeffs: Vec<f32>,
-    norm: Vec<f32>,
+    norm: Tensor,
 }
 
 struct StreamPost {
@@ -88,18 +92,18 @@ struct StreamPost {
     mix: Vec<f32>,
 }
 
-struct Linear<B: Backend> {
+struct Linear {
     rows: usize,
-    weight: B::Weight,
+    weight: Weight,
 }
 
-struct DenseBlock<B: Backend> {
-    up: Linear<B>,
-    down: Linear<B>,
+struct DenseBlock {
+    up: Linear,
+    down: Linear,
 }
 
-struct NemoChonkSequence<B: Backend> {
-    model: Arc<NemoChonkModel<B>>,
+struct NemoChonkSequence {
+    model: Arc<NemoChonkModel>,
     mixer: Vec<MixerState>,
     length: usize,
     capacity: usize,
@@ -178,78 +182,64 @@ impl Config {
     }
 }
 
-impl<B: Backend> Linear<B> {
-    fn load(w: &Weights, backend: &B, name: &str, columns: usize, rows: usize) -> Result<Linear<B>, EngineError> {
+impl Linear {
+    fn load(w: &Weights, backend: &Backend, name: &str, columns: usize, rows: usize) -> Result<Linear, EngineError> {
         let matrix: Matrix = w.matrix(name, columns, rows)?;
         Ok(Linear { rows, weight: backend.weight(&matrix)? })
     }
 
-    fn project(&self, backend: &B, input: &[f32], n: usize) -> Result<Vec<f32>, EngineError> {
-        let input: B::Tensor = backend.tensor(input)?;
-        Self::project_many(backend, &input, n, [self]).map(|[out]| out)
+    fn project(&self, backend: &Backend, input: &Tensor, n: usize) -> Result<Tensor, EngineError> {
+        Self::project_many(backend, input, n, [self]).map(|[out]| out)
     }
 
     fn project_many<const N: usize>(
-        backend: &B,
-        input: &B::Tensor,
+        backend: &Backend,
+        input: &Tensor,
         n: usize,
-        projections: [&Linear<B>; N],
-    ) -> Result<[Vec<f32>; N], EngineError> {
-        let mut outputs: Vec<B::Tensor> =
+        projections: [&Linear; N],
+    ) -> Result<[Tensor; N], EngineError> {
+        let mut outputs: Vec<Tensor> =
             projections.iter().map(|p| backend.output(n * p.rows)).collect::<Result<_, _>>()?;
-        let mut products: Vec<(&B::Weight, &mut B::Tensor)> =
+        let mut products: Vec<(&Weight, &mut Tensor)> =
             projections.iter().zip(&mut outputs).map(|(p, out)| (&p.weight, out)).collect();
         backend.matmuls(input, n, &mut products)?;
-        let result: Vec<Vec<f32>> = outputs.iter().map(|out| backend.read(out)).collect::<Result<_, _>>()?;
-        result.try_into().map_err(|_| EngineError::Invalid("NemoChonk projection count".into()))
+        outputs.try_into().map_err(|_| EngineError::Invalid("NemoChonk projection count".into()))
     }
 }
 
-impl<B: Backend> DenseBlock<B> {
+impl DenseBlock {
     fn load(
         w: &Weights,
-        backend: &B,
+        backend: &Backend,
         path: &str,
         suffix: &str,
         hidden: usize,
         width: usize,
-    ) -> Result<DenseBlock<B>, EngineError> {
+    ) -> Result<DenseBlock, EngineError> {
         Ok(DenseBlock {
             up: Linear::load(w, backend, &format!("{path}.ffn_up{suffix}.weight"), hidden, width)?,
             down: Linear::load(w, backend, &format!("{path}.ffn_down{suffix}.weight"), width, hidden)?,
         })
     }
 
-    fn activate(values: &mut [f32]) {
-        for value in values {
-            let clamped: f32 = 16.0 * (*value / 16.0).tanh().max(0.0);
-            *value = clamped * clamped;
-        }
-    }
-
-    fn run(&self, backend: &B, x: &[f32], n: usize) -> Result<Vec<f32>, EngineError> {
-        let mut up: Vec<f32> = self.up.project(backend, x, n)?;
-        Self::activate(&mut up);
+    fn run(&self, backend: &Backend, x: &Tensor, n: usize) -> Result<Tensor, EngineError> {
+        let mut up: Tensor = self.up.project(backend, x, n)?;
+        backend.activate(&mut up, 1.0, Activation::ClampedSquare)?;
         self.down.project(backend, &up, n)
     }
 }
 
 impl StreamRead {
-    fn load(w: &Weights, read: &str, norm: &str, hidden: usize) -> Result<StreamRead, EngineError> {
-        Ok(StreamRead { coeffs: w.vector(read, &[Config::STREAMS])?, norm: w.vector(norm, &[hidden])? })
+    fn load(w: &Weights, b: &Backend, read: &str, norm: &str, hidden: usize) -> Result<StreamRead, EngineError> {
+        Ok(StreamRead { coeffs: w.vector(read, &[Config::STREAMS])?, norm: b.tensor(&w.vector(norm, &[hidden])?)? })
     }
 
-    fn run(&self, residual: &[f32], eps: f32) -> Vec<f32> {
-        let hidden: usize = self.norm.len();
-        let n: usize = residual.len() / (Config::STREAMS * hidden);
-        let mut output: Vec<f32> = vec![0.0; n * hidden];
-        for (x, out) in residual.chunks_exact(Config::STREAMS * hidden).zip(output.chunks_exact_mut(hidden)) {
-            for (stream, &coeff) in x.chunks_exact(hidden).zip(&self.coeffs) {
-                Ops::axpy(out, coeff, stream);
-            }
-            Ops::rms_norm_in_place(out, &self.norm, eps);
-        }
-        output
+    fn run(&self, b: &Backend, residual: &Tensor, n: usize, eps: f32) -> Result<Tensor, EngineError> {
+        let mut mixed: Tensor = b.output(n * self.norm.len())?;
+        b.stream_mix(residual, &b.tensor(&self.coeffs.repeat(n))?, n, Config::STREAMS, &mut mixed)?;
+        let mut output: Tensor = b.output(mixed.len())?;
+        b.rms_norm(&mixed, &self.norm, eps, &mut output)?;
+        Ok(output)
     }
 }
 
@@ -261,33 +251,25 @@ impl StreamPost {
         })
     }
 
-    fn run(&self, residual: &mut [f32], block: &[f32], hidden: usize) {
-        let mut old: Vec<f32> = vec![0.0; Config::STREAMS * hidden];
-        for (row, update) in residual.chunks_exact_mut(old.len()).zip(block.chunks_exact(hidden)) {
-            old.copy_from_slice(row);
-            for (d, out) in row.chunks_exact_mut(hidden).enumerate() {
-                for (value, &u) in out.iter_mut().zip(update) {
-                    *value = self.update[d] * u;
-                }
-                let mix: &[f32] = &self.mix[d * Config::STREAMS..(d + 1) * Config::STREAMS];
-                for (stream, &coeff) in old.chunks_exact(hidden).zip(mix) {
-                    Ops::axpy(out, coeff, stream);
-                }
-            }
-        }
+    fn run(&self, b: &Backend, residual: &mut Tensor, block: &Tensor, n: usize) -> Result<(), EngineError> {
+        let (post, mix) = (b.tensor(&self.update.repeat(n))?, b.tensor(&self.mix.repeat(n))?);
+        let mut next: Tensor = b.output(residual.len())?;
+        b.stream_post(block, residual, &post, &mix, n, Config::STREAMS, &mut next)?;
+        *residual = next;
+        Ok(())
     }
 }
 
-impl<B: Backend> NemoChonkModel<B> {
+impl NemoChonkModel {
     /// Load the model's text trunk. An embedded draft, if present, is skipped.
-    pub fn load(weights: &Weights, backend: Arc<B>) -> Result<NemoChonkModel<B>, EngineError> {
+    pub fn load(weights: &Weights, backend: Arc<Backend>) -> Result<NemoChonkModel, EngineError> {
         if weights.architecture() != ARCHITECTURE {
             return Err(EngineError::Unsupported(format!("expected the {} architecture", ARCHITECTURE)));
         }
         let c: Config = Config::load(weights)?;
         let h: usize = c.hidden;
         let w: &Weights = weights;
-        let b: &B = &backend;
+        let b: &Backend = &backend;
         let info: &GGUFTensorInfo = w
             .split()
             .tensor("token_embd.weight")
@@ -297,31 +279,39 @@ impl<B: Backend> NemoChonkModel<B> {
             .ok()
             .filter(|&rows| rows > 0 && rows <= 262_144)
             .ok_or_else(|| EngineError::Invalid("invalid NemoChonk vocabulary size".into()))?;
+        // The rows are a key and a value each; every position has an index key.
+        let attention: usize = c.layers.iter().filter(|layer| !layer.recurrent).count();
+        b.plan_kv_cache(&vec![c.attention.dim(); attention], c.context)?;
+        b.plan_indexer_cache(&vec![(c.attention.index_dim(), 1); attention], c.context)?;
         let embedding: Matrix = w.matrix("token_embd.weight", h, vocab)?;
-        let output: Linear<B> = Linear::load(w, b, "output.weight", h, vocab)?;
-        let output_read: StreamRead = StreamRead::load(w, "hc_head_read.weight", "output_norm.weight", h)?;
-        let mut layers: Vec<Layer<B>> = Vec::with_capacity(c.layers.len());
+        let output: Linear = Linear::load(w, b, "output.weight", h, vocab)?;
+        let output_read: StreamRead = StreamRead::load(w, b, "hc_head_read.weight", "output_norm.weight", h)?;
+        let mut layers: Vec<Layer> = Vec::with_capacity(c.layers.len());
+        let mut experts: Vec<Vec<ExpertMatrices>> = Vec::new();
         for (i, shape) in c.layers.iter().enumerate() {
             let path: String = format!("blk.{i}");
             let mixer_read: StreamRead =
-                StreamRead::load(w, &format!("{path}.hc_attn_read.weight"), &format!("{path}.attn_norm.weight"), h)?;
+                StreamRead::load(w, b, &format!("{path}.hc_attn_read.weight"), &format!("{path}.attn_norm.weight"), h)?;
             let mixer_post: StreamPost = StreamPost::load(w, &format!("{path}.hc_attn"))?;
-            let mixer: Mixer<B> = if shape.recurrent {
-                Mixer::DeltaProduct(Box::new(DeltaProduct::load(w, b, &path, h, c.gdp)?))
+            let mixer: Mixer = if shape.recurrent {
+                Mixer::DeltaProduct(Box::new(DeltaProduct::load(w, b, &path, h, c.gdp.shape(c.eps))?))
             } else {
                 Mixer::Attention(Box::new(Attention::load(w, b, &path, h, c.attention)?))
             };
-            let block: Option<FeedForwardBlock<B>> = if shape.dense != 0 {
-                Some(FeedForwardBlock::Dense(DenseBlock::load(w, b, &path, "", h, shape.dense)?))
+            let block: Option<FeedForwardBlock> = if shape.dense != 0 {
+                Some(FeedForwardBlock::Dense(Box::new(DenseBlock::load(w, b, &path, "", h, shape.dense)?)))
             } else if shape.expert != 0 {
-                Some(FeedForwardBlock::Shortcut(Box::new(Shortcut::load(w, b, &path, h, shape.expert, &c.shortcut)?)))
+                let (shortcut, matrices) = Shortcut::load(w, b, &path, h, shape.expert, &c.shortcut)?;
+                experts.push(matrices);
+                Some(FeedForwardBlock::Shortcut(Box::new(shortcut)))
             } else {
                 None
             };
-            let feed_forward: Option<FeedForward<B>> = match block {
+            let feed_forward: Option<FeedForward> = match block {
                 Some(block) => Some(FeedForward {
                     read: StreamRead::load(
                         w,
+                        b,
                         &format!("{path}.hc_ffn_read.weight"),
                         &format!("{path}.ffn_norm.weight"),
                         h,
@@ -332,6 +322,13 @@ impl<B: Backend> NemoChonkModel<B> {
                 None => None,
             };
             layers.push(Layer { mixer_read, mixer_post, mixer, feed_forward });
+        }
+        let shortcuts = layers.iter_mut().filter_map(|layer| match &mut layer.feed_forward.as_mut()?.block {
+            FeedForwardBlock::Shortcut(shortcut) => Some(shortcut),
+            FeedForwardBlock::Dense(_) => None,
+        });
+        for (shortcut, placed) in shortcuts.zip(b.experts(experts)?) {
+            shortcut.experts = Some(placed);
         }
         let info: ModelInfo = ModelInfo {
             architecture: ARCHITECTURE.to_string(),
@@ -344,7 +341,7 @@ impl<B: Backend> NemoChonkModel<B> {
     }
 }
 
-impl<B: Backend> Model for NemoChonkModel<B> {
+impl Model for NemoChonkModel {
     fn info(&self) -> &ModelInfo {
         &self.info
     }
@@ -355,48 +352,56 @@ impl<B: Backend> Model for NemoChonkModel<B> {
                 "NemoChonk sequence capacity {capacity} is outside the model context"
             )));
         }
+        let b: &Backend = &self.backend;
         let mixer: Vec<MixerState> = self
             .layers
             .iter()
-            .map(|layer| match &layer.mixer {
-                Mixer::DeltaProduct(gdp) => MixerState::DeltaProduct(gdp.new_state()),
-                Mixer::Attention(_) => MixerState::Attention(AttentionState::default()),
+            .map(|layer| -> Result<MixerState, EngineError> {
+                Ok(match &layer.mixer {
+                    Mixer::DeltaProduct(gdp) => MixerState::DeltaProduct(b.recurrent_state(&gdp.shape)?),
+                    Mixer::Attention(attention) => MixerState::Attention(Box::new(AttentionState {
+                        rows: b.kv_cache(attention.c.dim())?,
+                        index: b.key_cache(attention.c.index_dim())?,
+                    })),
+                })
             })
-            .collect();
+            .collect::<Result<_, _>>()?;
         Ok(Box::new(NemoChonkSequence { model: self, mixer, length: 0, capacity, failed: false }))
     }
 }
 
-impl<B: Backend> NemoChonkSequence<B> {
-    fn run(&mut self, tokens: &[u32], output: LogitRows<'_>) -> Result<Vec<f32>, EngineError> {
-        let m: &NemoChonkModel<B> = &self.model;
-        let b: &B = &m.backend;
+impl NemoChonkSequence {
+    fn run(&mut self, tokens: &[u32], output: LogitRows<'_>) -> Result<Vec<Vec<f32>>, EngineError> {
+        let m: &NemoChonkModel = &self.model;
+        let b: &Backend = &m.backend;
         let n: usize = tokens.len();
         let h: usize = m.hidden;
-        let mut residual = crate::model::embeddings(b.host_kernels(), &m.embedding, tokens, Config::STREAMS)?;
+        let mut residual: Tensor = b.embeddings(&m.embedding, tokens, Config::STREAMS)?;
 
         for (layer, cache) in m.layers.iter().zip(&mut self.mixer) {
-            let shortcut: Option<Vec<f32>> = match layer.feed_forward.as_ref().map(|f| &f.block) {
-                Some(FeedForwardBlock::Shortcut(experts)) => Some(experts.read.run(&residual, m.eps)),
+            let shortcut: Option<Tensor> = match layer.feed_forward.as_ref().map(|f| &f.block) {
+                Some(FeedForwardBlock::Shortcut(experts)) => Some(experts.read.run(b, &residual, n, m.eps)?),
                 _ => None,
             };
-            let input: Vec<f32> = layer.mixer_read.run(&residual, m.eps);
-            let update: Vec<f32> = match (&layer.mixer, cache) {
-                (Mixer::DeltaProduct(gdp), MixerState::DeltaProduct(state)) => gdp.run(b, &input, n, m.eps, state)?,
-                (Mixer::Attention(attn), MixerState::Attention(state)) => attn.run(b, &input, n, self.length, state)?,
+            let input: Tensor = layer.mixer_read.run(b, &residual, n, m.eps)?;
+            let update: Tensor = match (&layer.mixer, cache) {
+                (Mixer::DeltaProduct(gdp), MixerState::DeltaProduct(state)) => gdp.run(b, &input, n, state)?,
+                (Mixer::Attention(attn), MixerState::Attention(state)) => {
+                    attn.run(b, &input, n, self.length, &mut state.rows, &mut state.index)?
+                }
                 _ => return Err(EngineError::Invalid("NemoChonk mixer state mismatch".into())),
             };
-            layer.mixer_post.run(&mut residual, &update, h);
+            layer.mixer_post.run(b, &mut residual, &update, n)?;
             if let Some(ffn) = &layer.feed_forward {
-                let input: Vec<f32> = ffn.read.run(&residual, m.eps);
-                let update: Vec<f32> = match (&ffn.block, shortcut) {
+                let input: Tensor = ffn.read.run(b, &residual, n, m.eps)?;
+                let update: Tensor = match (&ffn.block, shortcut) {
                     (FeedForwardBlock::Dense(mlp), _) => mlp.run(b, &input, n)?,
                     (FeedForwardBlock::Shortcut(experts), Some(shortcut)) => {
                         experts.run(b, &input, &shortcut, n, m.eps)?
                     }
                     _ => return Err(EngineError::Invalid("NemoChonk MoE shortcut missing".into())),
                 };
-                ffn.post.run(&mut residual, &update, h);
+                ffn.post.run(b, &mut residual, &update, n)?;
             }
         }
 
@@ -405,11 +410,13 @@ impl<B: Backend> NemoChonkSequence<B> {
             b.finish_pass()?;
             return Ok(Vec::new());
         }
-        let out_input: Vec<f32> = m.output_read.run(&residual[(n - rows) * Config::STREAMS * h..], m.eps);
-        m.output.project(b, &out_input, rows)
+        let row: usize = Config::STREAMS * h;
+        let last: Tensor = b.slice(&residual, (n - rows) * row, rows * row)?;
+        let logits: Tensor = m.output.project(b, &m.output_read.run(b, &last, rows, m.eps)?, rows)?;
+        output.finish(b, logits, m.info.vocabulary_size)
     }
 
-    fn consume(&mut self, tokens: &[u32], output: LogitRows<'_>) -> Result<Vec<f32>, EngineError> {
+    fn consume(&mut self, tokens: &[u32], output: LogitRows<'_>) -> Result<Vec<Vec<f32>>, EngineError> {
         if self.failed {
             return Err(EngineError::Invalid("NemoChonk sequence failed part-way through inference".into()));
         }
@@ -419,7 +426,7 @@ impl<B: Backend> NemoChonkSequence<B> {
         if tokens.iter().any(|&token| token as usize >= self.model.info.vocabulary_size) {
             return Err(EngineError::Request("token outside the NemoChonk vocabulary".into()));
         }
-        let result: Result<Vec<f32>, EngineError> = self.run(tokens, output);
+        let result: Result<Vec<Vec<f32>>, EngineError> = self.run(tokens, output);
         if result.is_ok() {
             self.length += tokens.len();
         } else {
@@ -429,7 +436,7 @@ impl<B: Backend> NemoChonkSequence<B> {
     }
 }
 
-impl<B: Backend> Sequence for NemoChonkSequence<B> {
+impl Sequence for NemoChonkSequence {
     fn len(&self) -> usize {
         self.length
     }
@@ -443,21 +450,34 @@ impl<B: Backend> Sequence for NemoChonkSequence<B> {
     }
 
     fn forward(&mut self, tokens: &[u32]) -> Result<Vec<f32>, EngineError> {
-        self.consume(tokens, LogitRows::Last)
+        Ok(self.consume(tokens, LogitRows::Last)?.remove(0))
     }
 
     fn forward_all(&mut self, tokens: &[u32]) -> Result<Vec<Vec<f32>>, EngineError> {
-        let logits: Vec<f32> = self.consume(tokens, LogitRows::All)?;
-        crate::model::logit_rows(logits, self.model.info.vocabulary_size)
+        self.consume(tokens, LogitRows::All)
     }
 
     fn snapshot(&self) -> Result<Box<dyn Sequence>, EngineError> {
         if self.failed {
             return Err(EngineError::Invalid("cannot snapshot a failed NemoChonk sequence".into()));
         }
+        let b: &Backend = &self.model.backend;
+        let mixer: Vec<MixerState> = self
+            .mixer
+            .iter()
+            .map(|state| -> Result<MixerState, EngineError> {
+                Ok(match state {
+                    MixerState::DeltaProduct(state) => MixerState::DeltaProduct(b.park_recurrent_state(state)?),
+                    MixerState::Attention(state) => {
+                        let AttentionState { rows, index } = &**state;
+                        MixerState::Attention(Box::new(AttentionState { rows: rows.fork(), index: index.fork() }))
+                    }
+                })
+            })
+            .collect::<Result<_, _>>()?;
         Ok(Box::new(NemoChonkSequence {
             model: Arc::clone(&self.model),
-            mixer: self.mixer.clone(),
+            mixer,
             length: self.length,
             capacity: self.capacity,
             failed: false,

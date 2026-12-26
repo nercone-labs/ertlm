@@ -4,18 +4,22 @@ mod common;
 
 use common::Fixture;
 use ertlm_device::{
-    DeviceBuffer, DeviceRoutes, ExpertJob, ExpertLists, ExpertRouting, ExpertShape, ExpertWeights, Gating,
+    DeviceBuffer, DeviceRoutes, ExpertGate, ExpertJob, ExpertLists, ExpertRouting, ExpertShape, ExpertWeights, Gating,
 };
 use ertlm_quant::GGMLType;
 
 #[test]
 fn expert_views_reject_unaligned_offsets_before_launch() {
     Fixture::each(|device| {
+        // (A processor reads words from any address.)
+        if device.is_processor() {
+            return;
+        }
         let w = device.zeros(32 * 32 * 4 + 64).unwrap();
         let x = device.zeros(32 * 9 * 4).unwrap();
         let mut y = device.upload_f32(&[123.0; 32 * 9]).unwrap();
         for ty in [GGMLType::F32, GGMLType::F16, GGMLType::BF16, GGMLType::Q8_0] {
-            let shape = ExpertShape { hidden: 32, ff: 32, gate_type: ty.id(), down_type: ty.id() };
+            let shape = ExpertShape { hidden: 32, ff: 32, gate_type: ty, down_type: ty };
             for n in [1, 9] {
                 let rows: Vec<_> = (0..n).collect();
                 for i in 0..3 {
@@ -26,7 +30,11 @@ fn expert_views_reject_unaligned_offsets_before_launch() {
                         rows: &rows,
                         targets: &rows,
                     };
-                    assert!(device.moe_experts(shape, &[job], &x, n, None, &mut y, n).is_err());
+                    assert!(
+                        device
+                            .moe_experts(shape, &[job], &x, n, ExpertGate::SwiGLU { limit: None }, &mut y, n)
+                            .is_err()
+                    );
                 }
             }
         }
@@ -48,6 +56,7 @@ fn routes_on_the_gpu_follow_the_routing_rule() {
             normalize_epsilon: None,
             scale: 1.0,
             bias: None,
+            bias_on_logits: false,
         };
         let routes: DeviceRoutes = device.moe_route(&lb, n, &rule, None).unwrap();
         let ids: Vec<i32> = routes.ids().download_f32(n * k).unwrap().iter().map(|v| v.to_bits() as i32).collect();
@@ -84,6 +93,7 @@ fn routes_of_very_negative_logits_keep_their_order() {
                 normalize_epsilon: None,
                 scale: 1.0,
                 bias: None,
+                bias_on_logits: false,
             };
             let routes = device.moe_route(&device.upload_f32(&logits).unwrap(), 1, &rule, None).unwrap();
             let ids: Vec<u32> = routes.ids().download_f32(2).unwrap().iter().map(|v| v.to_bits()).collect();
@@ -115,7 +125,7 @@ fn experts_from_gpu_lists_equal_experts_from_host_lists() {
             }
             out
         };
-        let shape = ExpertShape { hidden, ff, gate_type: GGMLType::Q8_0.id(), down_type: GGMLType::Q8_0.id() };
+        let shape = ExpertShape { hidden, ff, gate_type: GGMLType::Q8_0, down_type: GGMLType::Q8_0 };
         let stored: Vec<[DeviceBuffer; 3]> = (0..experts as u64)
             .map(|e| {
                 [
@@ -138,11 +148,14 @@ fn experts_from_gpu_lists_equal_experts_from_host_lists() {
             normalize_epsilon: None,
             scale: 1.0,
             bias: None,
+            bias_on_logits: false,
         };
         let routes: DeviceRoutes = device.moe_route(&lb, n, &rule, None).unwrap();
         let lists: ExpertLists = device.expert_lists(&routes).unwrap();
         let mut from_gpu: DeviceBuffer = device.zeros(n * k * hidden * 4).unwrap();
-        device.moe_experts_listed(shape, &weights, &lists, &xb, None, &mut from_gpu, n * k).unwrap();
+        device
+            .moe_experts_listed(shape, &weights, &lists, &xb, ExpertGate::SwiGLU { limit: None }, &mut from_gpu, n * k)
+            .unwrap();
         let ids: Vec<usize> = routes.ids().download_f32(n * k).unwrap().iter().map(|v| v.to_bits() as usize).collect();
         let mut per_expert: Vec<(Vec<usize>, Vec<usize>)> = vec![(Vec::new(), Vec::new()); experts];
         for (slot, e) in ids.iter().enumerate() {
@@ -160,7 +173,7 @@ fn experts_from_gpu_lists_equal_experts_from_host_lists() {
             })
             .collect();
         let mut from_host: DeviceBuffer = device.zeros(n * k * hidden * 4).unwrap();
-        device.moe_experts(shape, &jobs, &xb, n, None, &mut from_host, n * k).unwrap();
+        device.moe_experts(shape, &jobs, &xb, n, ExpertGate::SwiGLU { limit: None }, &mut from_host, n * k).unwrap();
         let (a, b) = (from_gpu.download_f32(n * k * hidden).unwrap(), from_host.download_f32(n * k * hidden).unwrap());
         assert!(a.iter().any(|v| *v != 0.0));
         for (i, (p, q)) in a.iter().zip(&b).enumerate() {
@@ -192,7 +205,7 @@ fn routed_experts_equal_the_exact_swiglu() {
             GGMLType::Q8_0.dequantize(bytes, &mut out).unwrap();
             out
         };
-        let shape = ExpertShape { hidden, ff, gate_type: GGMLType::Q8_0.id(), down_type: GGMLType::Q8_0.id() };
+        let shape = ExpertShape { hidden, ff, gate_type: GGMLType::Q8_0, down_type: GGMLType::Q8_0 };
         let blocks: Vec<[Vec<u8>; 3]> = (0..experts as u64)
             .map(|e| [q8(ff, hidden, 200 + 3 * e), q8(ff, hidden, 201 + 3 * e), q8(hidden, ff, 202 + 3 * e)])
             .collect();
@@ -227,9 +240,10 @@ fn routed_experts_equal_the_exact_swiglu() {
             row.chunks(32).map(|b| b.iter().fold(0.0f64, |m, v| m.max(v.abs())) / 254.0).collect()
         };
         let silu = |g: f64| g / (1.0 + (-g).exp());
-        for limit in [None, Some(1.0f32)] {
+        let swiglu = |limit| ExpertGate::SwiGLU { limit };
+        for gate in [swiglu(None), swiglu(Some(1.0f32)), ExpertGate::ClampedSquare] {
             let mut out: DeviceBuffer = device.zeros(n * k * hidden * 4).unwrap();
-            device.moe_experts(shape, &jobs, &xb, n, limit, &mut out, n * k).unwrap();
+            device.moe_experts(shape, &jobs, &xb, n, gate, &mut out, n * k).unwrap();
             let got: Vec<f32> = out.download_f32(n * k * hidden).unwrap();
             for t in 0..n {
                 let xt: Vec<f64> = x[t * hidden..(t + 1) * hidden].iter().map(|v| *v as f64).collect();
@@ -252,9 +266,16 @@ fn routed_experts_equal_the_exact_swiglu() {
                             (value, rounding + 1e-4 * magnitude + 1e-6)
                         };
                         let ((g, eg), (u, eu)) = (product(wg), product(wu));
-                        let (g, u) = match limit {
-                            Some(l) => (g.min(l as f64), u.clamp(-l as f64, l as f64)),
-                            None => (g, u),
+                        let (g, u) = match gate {
+                            ExpertGate::SwiGLU { limit: Some(l) } => (g.min(l as f64), u.clamp(-l as f64, l as f64)),
+                            ExpertGate::SwiGLU { limit: None } => (g, u),
+                            ExpertGate::ClampedSquare => {
+                                let bounded = |u: f64| 16.0 * (u / 16.0).tanh().max(0.0);
+                                h[r] = bounded(u).powi(2);
+                                // tanh' is at most 1.
+                                dh[r] = eu * (2.0 * bounded(u) + eu) + 1e-5 * h[r];
+                                continue;
+                            }
                         };
                         h[r] = silu(g) * u;
                         // silu' lies in (-0.1, 1.1); clamping moves nothing further.
@@ -282,7 +303,7 @@ fn routed_experts_equal_the_exact_swiglu() {
                         let g: f64 = got[(t * k + j) * hidden + i] as f64;
                         assert!(
                             (g - value).abs() <= bound,
-                            "limit {limit:?} t={t} slot {j} row {i}: {g} vs {value} (bound {bound})"
+                            "{gate:?} t={t} slot {j} row {i}: {g} vs {value} (bound {bound})"
                         );
                     }
                 }

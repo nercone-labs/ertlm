@@ -3,15 +3,12 @@
 
 use std::sync::Arc;
 
-use ertlm_compute::AnyBackend;
-
 use super::{Engine, GenerationRequest};
 use crate::errors::EngineError;
 use crate::model::{Model, Sequence};
 
 pub(super) struct DraftModel {
     model: Arc<dyn Model>,
-    backend: AnyBackend,
     context: usize,
     chunk: usize,
 }
@@ -77,7 +74,6 @@ impl DraftModel {
         }
         Ok(Self {
             model: draft.model,
-            backend: draft.backend,
             context: draft.context_length.min(target.context_length),
             chunk: draft.prefill_chunk,
         })
@@ -101,7 +97,7 @@ impl DraftModel {
             if request.cancelled() {
                 return None;
             }
-            self.backend.host_kernels().install(|| sequence.advance(prompt)).ok()?;
+            sequence.advance(prompt).ok()?;
         }
         Some(Draft { model: self, sequence, branch: None, window: Window::new() })
     }
@@ -125,47 +121,45 @@ impl Draft<'_> {
         guesses
             .try_reserve_exact(limit.saturating_add(1))
             .map_err(|_| EngineError::OutOfMemory("cannot allocate draft window".into()))?;
-        self.model.backend.host_kernels().install(|| {
-            // Catch up with any accepted suffix (including prompt lookup)
-            // in batches, feeding only tokens committed by the target.
-            let Some(mut gap) = history.get(self.sequence.len()..) else {
-                return Err(EngineError::Invalid("draft ran past the verified prefix".into()));
-            };
-            while gap.len() >= self.model.chunk {
-                let (batch, rest) = gap.split_at(self.model.chunk);
-                self.sequence.advance(batch)?;
-                if request.cancelled() {
-                    return Ok(guesses);
-                }
-                gap = rest;
-            }
-            let mut seed = Vec::new();
-            let input = if gap.is_empty() {
-                std::slice::from_ref(&token)
-            } else {
-                seed.try_reserve_exact(gap.len().saturating_add(1))
-                    .map_err(|_| EngineError::OutOfMemory("cannot allocate draft input".into()))?;
-                seed.extend_from_slice(gap);
-                seed.push(token);
-                &seed
-            };
-            let Some(mut next) = self.sequence.forward_greedy(input)? else {
+        // Catch up with any accepted suffix (including prompt lookup)
+        // in batches, feeding only tokens committed by the target.
+        let Some(mut gap) = history.get(self.sequence.len()..) else {
+            return Err(EngineError::Invalid("draft ran past the verified prefix".into()));
+        };
+        while gap.len() >= self.model.chunk {
+            let (batch, rest) = gap.split_at(self.model.chunk);
+            self.sequence.advance(batch)?;
+            if request.cancelled() {
                 return Ok(guesses);
-            };
-            guesses.push(next);
-            if limit > 1
-                && !request.cancelled()
-                && let Ok(mut branch) = self.sequence.snapshot()
-            {
-                while guesses.len() < limit && !request.cancelled() {
-                    let Some(id) = branch.forward_greedy(&[next])? else { break };
-                    next = id;
-                    guesses.push(next);
-                }
-                self.branch = Some(branch);
             }
-            Ok(guesses)
-        })
+            gap = rest;
+        }
+        let mut seed = Vec::new();
+        let input = if gap.is_empty() {
+            std::slice::from_ref(&token)
+        } else {
+            seed.try_reserve_exact(gap.len().saturating_add(1))
+                .map_err(|_| EngineError::OutOfMemory("cannot allocate draft input".into()))?;
+            seed.extend_from_slice(gap);
+            seed.push(token);
+            &seed
+        };
+        let Some(mut next) = self.sequence.forward_greedy(input)? else {
+            return Ok(guesses);
+        };
+        guesses.push(next);
+        if limit > 1
+            && !request.cancelled()
+            && let Ok(mut branch) = self.sequence.snapshot()
+        {
+            while guesses.len() < limit && !request.cancelled() {
+                let Some(id) = branch.forward_greedy(&[next])? else { break };
+                next = id;
+                guesses.push(next);
+            }
+            self.branch = Some(branch);
+        }
+        Ok(guesses)
     }
 
     pub(super) fn commit(&mut self, end: usize, proposed: usize, accepted: usize) {

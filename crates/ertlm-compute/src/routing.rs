@@ -1,21 +1,22 @@
 //! Mixtures of experts: routing tokens to experts, and the experts' weights.
 //!
-//! The routing is the same on every backend and runs on the host: its input
-//! is one row of logits per token (a few hundred values), and its output
-//! decides which weights are read, which the host has to know anyway to
-//! place the work.
+//! Tokens are routed on the host where it has to know which weights are read, to
+//! place the work: the input is one row of logits per token (a few hundred
+//! values). Else the device routes them itself, by the same rule.
 
-use rayon::prelude::*;
+use ertlm_device::ExpertGate;
 
 use crate::error::ComputeError;
-use crate::host::ops::Ops;
 use crate::matrix::Matrix;
 use crate::operands::Gating;
+use crate::ops::Ops;
+use crate::workers::Workers;
 
-/// The weights of one SwiGLU expert: `down(silu(gate x) * up x)`.
+/// The weights of one expert (see [`ExpertGate`]).
 #[derive(Clone)]
 pub struct ExpertMatrices {
-    pub gate: Matrix,
+    /// `None` for experts that have none.
+    pub gate: Option<Matrix>,
     pub up: Matrix,
     pub down: Matrix,
 }
@@ -36,8 +37,11 @@ pub struct Routing {
     pub scale: f32,
     /// Added to the gated scores for the choice only (not to the weights).
     pub bias: Option<Vec<f32>>,
-    /// The SwiGLU limit of the experts (see [`crate::backend::Backend::swiglu`]).
-    pub swiglu_limit: Option<f32>,
+    /// Whether the bias is added to the logits, by which the experts are then
+    /// chosen.
+    pub bias_on_logits: bool,
+    /// What the experts do.
+    pub gate: ExpertGate,
 }
 
 /// The choice for one token: `(expert, weight)`, best first.
@@ -53,14 +57,24 @@ pub struct ExpertBatches {
 }
 
 impl ExpertMatrices {
-    /// The gate, up and down matrices.
+    /// The gate, up and down matrices: `up` in the place of a gate that does
+    /// not exist.
     pub fn parts(&self) -> [&Matrix; 3] {
-        [&self.gate, &self.up, &self.down]
+        [self.gate.as_ref().unwrap_or(&self.up), &self.up, &self.down]
     }
 
-    /// Bytes of the three matrices.
+    /// Those of [`ExpertMatrices::parts`] that exist, with their places there.
+    pub fn distinct(&self) -> impl Iterator<Item = (usize, &Matrix)> {
+        self.parts().into_iter().enumerate().skip(usize::from(self.gate.is_none()))
+    }
+
+    pub fn matrices(&self) -> impl Iterator<Item = &Matrix> {
+        self.distinct().map(|(_, m)| m)
+    }
+
+    /// Bytes of the matrices.
     pub fn bytes(&self) -> usize {
-        self.parts().iter().map(|m| m.bytes().len()).sum()
+        self.matrices().map(|m| m.bytes().len()).sum()
     }
 }
 
@@ -93,8 +107,9 @@ impl Routing {
     pub fn route(&self, logits: &[f32]) -> Route {
         assert_eq!(logits.len(), self.experts);
         let scores: Vec<f32> = self.scores(logits);
+        let given: &[f32] = if self.bias_on_logits { logits } else { &scores };
         let biased: Option<Vec<f32>> =
-            self.bias.as_ref().map(|bias| scores.iter().zip(bias).map(|(s, b)| s + b).collect());
+            self.bias.as_ref().map(|bias| given.iter().zip(bias).map(|(s, b)| s + b).collect());
         let choice: &[f32] = biased.as_deref().unwrap_or(&scores);
         // Best first; equal scores in increasing expert order.
         let mut order: Vec<usize> = (0..self.experts).collect();
@@ -144,10 +159,14 @@ impl Routing {
     }
 
     /// The routes of `n` tokens from `n` rows of logits, or to the `fixed`
-    /// experts (`n` rows of `top_k`, each below `experts`). Tokens are
-    /// routed in parallel (on the current rayon pool) from
-    /// [`Routing::PARALLEL_TOKENS`] tokens; the result does not depend on it.
-    pub fn routes(&self, logits: &[f32], n: usize, fixed: Option<&[usize]>) -> Result<Vec<Route>, ComputeError> {
+    /// experts (`n` rows of `top_k`, each below `experts`).
+    pub fn routes(
+        &self,
+        workers: &Workers,
+        logits: &[f32],
+        n: usize,
+        fixed: Option<&[usize]>,
+    ) -> Result<Vec<Route>, ComputeError> {
         self.validate()?;
         if n.checked_mul(self.experts) != Some(logits.len()) {
             return Err(ComputeError::Invalid("router logits size".into()));
@@ -164,17 +183,23 @@ impl Routing {
                 Some(f) => self.fixed_route(row, &f[t * self.top_k..(t + 1) * self.top_k]),
             }
         };
-        if n >= Routing::PARALLEL_TOKENS {
-            Ok((0..n).into_par_iter().map(route).collect())
-        } else {
-            Ok((0..n).map(route).collect())
+        if n < Routing::PARALLEL_TOKENS {
+            return Ok((0..n).map(route).collect());
         }
+        let mut routes = vec![Route::new(); n];
+        let parts = routes.chunks_mut(Routing::PARALLEL_TOKENS).enumerate();
+        workers.each(parts, |(part, routes)| {
+            for (i, own) in routes.iter_mut().enumerate() {
+                *own = route(part * Routing::PARALLEL_TOKENS + i);
+            }
+        });
+        Ok(routes)
     }
 
-    /// Tokens from which [`Routing::routes`] works in parallel: a token's
-    /// route takes a few microseconds (a sort of its experts' scores), and
-    /// 8192 tokens of 256 experts took 26 ms on one core.
-    pub const PARALLEL_TOKENS: usize = 64;
+    /// Tokens that a thread routes at once: a token takes a few microseconds (a
+    /// sort of its experts' scores), and 8192 tokens of 256 experts took 26 ms on
+    /// one core.
+    const PARALLEL_TOKENS: usize = 128;
 }
 
 impl ExpertBatches {
@@ -196,6 +221,7 @@ mod tests {
 
     #[test]
     fn routes_reject_inconsistent_shapes_before_chunking() {
+        let workers = Workers::new(Some(2));
         let mut rule = Routing {
             experts: 2,
             top_k: 1,
@@ -204,15 +230,16 @@ mod tests {
             normalize_epsilon: None,
             scale: 1.0,
             bias: None,
-            swiglu_limit: None,
+            bias_on_logits: false,
+            gate: ExpertGate::SwiGLU { limit: None },
         };
-        assert!(rule.routes(&[], usize::MAX / 2 + 1, None).is_err());
-        assert!(rule.routes(&[0.0; 2], 1, Some(&[2])).is_err());
-        assert!(rule.routes(&[0.0; 2], 1, Some(&[])).is_err());
-        assert!(rule.routes(&[], 0, None).unwrap().is_empty());
+        assert!(rule.routes(&workers, &[], usize::MAX / 2 + 1, None).is_err());
+        assert!(rule.routes(&workers, &[0.0; 2], 1, Some(&[2])).is_err());
+        assert!(rule.routes(&workers, &[0.0; 2], 1, Some(&[])).is_err());
+        assert!(rule.routes(&workers, &[], 0, None).unwrap().is_empty());
         rule.top_k = 0;
-        assert!(rule.routes(&[0.0; 2], 1, None).is_err());
+        assert!(rule.routes(&workers, &[0.0; 2], 1, None).is_err());
         rule.experts = 0;
-        assert!(rule.routes(&[], 1, None).is_err());
+        assert!(rule.routes(&workers, &[], 1, None).is_err());
     }
 }

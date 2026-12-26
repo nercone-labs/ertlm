@@ -128,7 +128,7 @@ impl Fixture {
 
     fn engine_of(path: PathBuf) -> Arc<Engine> {
         let mut config: EngineConfig = EngineConfig::new(path.clone());
-        config.threads = 2;
+        config.device_options.threads = Some(2);
         let engine: Engine = Engine::load(&config).unwrap();
         std::fs::remove_file(&path).unwrap();
         Arc::new(engine)

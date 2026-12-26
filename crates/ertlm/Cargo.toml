@@ -16,8 +16,6 @@ ertlm-gguf.workspace = true
 ertlm-quant.workspace = true
 ertlm-tokenizer.workspace = true
 ertlm-chat.workspace = true
-half.workspace = true
-rayon.workspace = true
 serde.workspace = true
 
 [dev-dependencies]
@@ -32,8 +30,6 @@ vulkan = ["ertlm-compute/vulkan"]
 cuda = ["ertlm-compute/cuda"]
 hip = ["ertlm-compute/hip"]
 metal = ["ertlm-compute/metal"]
-# The processor as a device: for testing the device backend without a GPU.
-cpu = ["ertlm-compute/cpu"]
 
 [[bench]]
 name = "tokenizer"

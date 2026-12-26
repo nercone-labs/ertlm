@@ -287,7 +287,7 @@ impl Engine {
             let chunk = &prompt[pos..end];
             *pass = chunk.len();
             if end == prompt.len() {
-                let logits = self.run(|| Prediction::forward(sequence.as_mut(), chunk, greedy))?;
+                let logits = Prediction::forward(sequence.as_mut(), chunk, greedy)?;
                 if !logits.fits(self.info().vocabulary_size) {
                     return Err(EngineError::Invalid("the model returned an invalid prompt prediction".into()));
                 }
@@ -300,7 +300,7 @@ impl Engine {
                 }
                 return Ok(Some(Ready { sequence, logits }));
             }
-            self.run(|| sequence.advance(chunk))?;
+            sequence.advance(chunk)?;
             pos = end;
             if pos == hit.split {
                 self.checkpoint(&prompt[..pos], sequence.as_ref(), Kind::Shared);

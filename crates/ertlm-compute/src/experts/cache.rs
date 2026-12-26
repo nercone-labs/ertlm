@@ -8,10 +8,10 @@ use ertlm_device::{Device, SharedBuffer};
 
 use super::copies::Copying;
 use super::layout::{ExpertLayout, ExpertParts};
-use crate::device::weights::MatrixRef;
 use crate::error::ComputeError;
 use crate::lock::Locked;
 use crate::routing::Route;
+use crate::weights::MatrixRef;
 
 /// The slots of one layer, each the memory of one expert.
 ///
@@ -24,7 +24,8 @@ pub(super) struct ExpertCache {
     pub resident: Vec<Option<usize>>,
     pub counts: Vec<f64>,
     pub calls: u64,
-    pub layout: ExpertLayout,
+    /// Of the experts in the slots, unless they are the file's.
+    pub layout: Option<ExpertLayout>,
     /// From one slot of a block to the next.
     pub slot_bytes: usize,
     pub group: usize,
@@ -175,7 +176,7 @@ impl ExpertCache {
 /// need it. (The list's lock is never held while a cache is locked: a step
 /// may hold a cache while an allocation of its reclaims memory here.)
 #[derive(Default)]
-pub(in crate::device) struct ExpertCaches {
+pub(crate) struct ExpertCaches {
     layers: Mutex<Vec<Weak<Mutex<ExpertCache>>>>,
 }
 

@@ -2,16 +2,16 @@
 
 use ertlm_device::{Device, DeviceBuffer, ExpertShape, ExpertWeights};
 
-use crate::device::DeviceBackend;
-use crate::device::weights::{MatrixRef, Placement};
+use crate::backend::Backend;
 use crate::routing::ExpertMatrices;
+use crate::weights::{MatrixRef, Placement};
 
 /// The places of an expert's gate, up and down matrices in one buffer.
 pub(super) type ExpertLayout = [Placement; 3];
 
 /// The matrices of an expert, wherever the device holds them.
 #[derive(Clone, Copy)]
-pub(in crate::device) struct ExpertParts<'a> {
+pub(crate) struct ExpertParts<'a> {
     pub gate: MatrixRef<'a>,
     pub up: MatrixRef<'a>,
     pub down: MatrixRef<'a>,
@@ -50,7 +50,7 @@ impl<'a> ExpertParts<'a> {
     }
 }
 
-impl DeviceBackend {
+impl Backend {
     /// Matrices of experts start at multiples of this, for the kernels'
     /// vector reads.
     const EXPERT_ALIGNMENT: usize = 256;
@@ -59,11 +59,14 @@ impl DeviceBackend {
     /// a buffer, and where the next one can start.
     pub(super) fn expert_layout(&self, expert: &ExpertMatrices, offset: usize) -> (ExpertLayout, usize) {
         let mut at = offset;
-        let layout = expert.parts().map(|m| {
-            let place = self.place(m, at);
-            at = (at + place.bytes()).next_multiple_of(DeviceBackend::EXPERT_ALIGNMENT);
-            place
-        });
+        let mut layout = [self.place(expert.parts()[0], at); 3];
+        for (part, m) in expert.distinct() {
+            layout[part] = self.place(m, at);
+            at = (at + layout[part].bytes()).next_multiple_of(Backend::EXPERT_ALIGNMENT);
+        }
+        if expert.gate.is_none() {
+            layout[0] = layout[1];
+        }
         (layout, at)
     }
 

@@ -28,9 +28,11 @@ use std::sync::Arc;
 use ertlm_compute::operands::{
     Activation, AttentionInput, AttentionShape, BlockSelectShape, DeltaNetShape, HeadLayout, NgramMixInput, NgramShape,
 };
-use ertlm_compute::{Backend, ExpertMatrices, Gating, Matrix, Rope, Routing, SharedExpert};
+use ertlm_compute::{
+    Backend, BlockSelection, ExpertGate, ExpertMatrices, Experts, Gating, Matrix, PagedIndexer, PagedKV,
+    RecurrentState, Rope, Routing, SharedExpert, Tensor, Weight,
+};
 use ertlm_gguf::GGUFValue;
-use rayon::prelude::*;
 
 pub use self::config::{NgramConfig, Qwen4ExpConfig};
 use super::delta::{DeltaNetWeights, DeltaUndo};
@@ -38,149 +40,148 @@ use crate::errors::EngineError;
 use crate::model::{LogitRows, Model, ModelInfo, Sequence};
 use crate::weights::Weights;
 
-struct HyperWeights<B: Backend> {
-    norm: B::Tensor,
-    down: B::Weight,
-    up: B::Weight,
+struct HyperWeights {
+    norm: Tensor,
+    down: Weight,
+    up: Weight,
     /// The per-stream weights of the block's output (none for the final mix).
-    inject: Option<B::Weight>,
+    inject: Option<Weight>,
 }
 
-struct IndexerWeights<B: Backend> {
-    query: B::Weight,
-    key: B::Weight,
-    query_norm: B::Tensor,
-    key_norm: B::Tensor,
+struct IndexerWeights {
+    query: Weight,
+    key: Weight,
+    query_norm: Tensor,
+    key_norm: Tensor,
     block: usize,
 }
 
-struct AttentionWeights<B: Backend> {
+struct AttentionWeights {
     /// Per head: the query, then the output gate (`2 * head_dim` rows).
-    query_gate: B::Weight,
-    key: B::Weight,
-    value: B::Weight,
-    output: B::Weight,
-    query_norm: B::Tensor,
-    key_norm: B::Tensor,
-    indexer: Option<IndexerWeights<B>>,
+    query_gate: Weight,
+    key: Weight,
+    value: Weight,
+    output: Weight,
+    query_norm: Tensor,
+    key_norm: Tensor,
+    indexer: Option<IndexerWeights>,
 }
 
-struct NgramWeights<B: Backend> {
-    key: B::Weight,
-    value: B::Weight,
-    key_norm: B::Tensor,
-    query_norm: B::Tensor,
-    conv_norm: B::Tensor,
+struct NgramWeights {
+    key: Weight,
+    value: Weight,
+    key_norm: Tensor,
+    query_norm: Tensor,
+    conv_norm: Tensor,
     /// Tap-major: tap `k` of every channel, then tap `k + 1`.
-    conv: B::Tensor,
+    conv: Tensor,
 }
 
-struct SharedWeights<B: Backend> {
-    gate: B::Weight,
-    up: B::Weight,
-    down: B::Weight,
+struct SharedWeights {
+    gate: Weight,
+    up: Weight,
+    down: Weight,
     /// One row: the logit of the shared expert's sigmoid gate.
-    router: B::Weight,
+    router: Weight,
 }
 
-enum FeedForward<B: Backend> {
-    Dense {
-        gate: B::Weight,
-        up: B::Weight,
-        down: B::Weight,
-    },
-    MoE {
-        router: B::Weight,
-        experts: B::Experts,
-        shared: SharedWeights<B>,
-    },
+struct Mixture {
+    router: Weight,
+    experts: Experts,
+    shared: SharedWeights,
+}
+
+enum FeedForward {
+    /// Gate, up and down.
+    Dense(Box<[Weight; 3]>),
+    MoE(Box<Mixture>),
     /// Only while loading: experts not yet placed.
     Pending,
 }
 
-enum Mixer<B: Backend> {
-    Attention(AttentionWeights<B>),
-    DeltaNet(DeltaNetWeights<B>),
+enum Mixer {
+    Attention(AttentionWeights),
+    DeltaNet(DeltaNetWeights),
 }
 
-struct Layer<B: Backend> {
-    ngram: Option<NgramWeights<B>>,
-    mixer_hyper: HyperWeights<B>,
-    mixer: Mixer<B>,
-    ffn_hyper: HyperWeights<B>,
-    ffn: FeedForward<B>,
+struct Layer {
+    ngram: Option<NgramWeights>,
+    mixer_hyper: HyperWeights,
+    mixer: Mixer,
+    ffn_hyper: HyperWeights,
+    ffn: FeedForward,
 }
 
 /// The multi-token-prediction block: a layer like the others, fed per
 /// stream with `eh_proj([norm(embedding of x_p) ; norm(h_{p-1})_s])`, where
 /// `h_{p-1}` is the main model's residual at the previous position (one RMS
 /// norm over all its streams), with its own head mix and the shared output.
-struct MTPWeights<B: Backend> {
-    layer: Layer<B>,
-    eh_proj: B::Weight,
-    enorm: B::Tensor,
-    hnorm: B::Tensor,
-    head: HyperWeights<B>,
+struct MTPWeights {
+    layer: Layer,
+    eh_proj: Weight,
+    enorm: Tensor,
+    hnorm: Tensor,
+    head: HyperWeights,
 }
 
 /// A loaded `qwen4exp` model on a backend.
-pub struct Qwen4ExpModel<B: Backend> {
+pub struct Qwen4ExpModel {
     config: Qwen4ExpConfig,
     info: ModelInfo,
-    backend: Arc<B>,
+    backend: Arc<Backend>,
     /// The embedding tables stay in the model file: a forward pass decodes
     /// only the rows of its tokens.
     embedding: Matrix,
     ngram_table: Option<(Matrix, f32)>,
-    layers: Vec<Layer<B>>,
+    layers: Vec<Layer>,
     /// The multi-token-prediction block, if used.
-    mtp: Option<MTPWeights<B>>,
-    head_hyper: HyperWeights<B>,
-    output: B::Weight,
+    mtp: Option<MTPWeights>,
+    head_hyper: HyperWeights,
+    output: Weight,
     routing: Routing,
     rope: Rope,
 }
 
-enum LayerState<B: Backend> {
-    Attention { cache: B::KVCache, indexer: Option<B::IndexerCache> },
-    DeltaNet(B::RecurrentState),
+enum LayerState {
+    Attention { cache: PagedKV, indexer: Option<Box<PagedIndexer>> },
+    DeltaNet(RecurrentState),
 }
 
 /// The prediction block's state: its caches over the positions fed so far,
 /// and the main model's last residual row (`h` of the next pair).
-struct MTPState<B: Backend> {
-    state: LayerState<B>,
-    previous: B::Tensor,
+struct MTPState {
+    state: LayerState,
+    previous: Tensor,
 }
 
 /// What [`Sequence::rewind`] needs after a tentative pass of `tokens` from
 /// position `start`: the recurrent states before the pass and the layers'
 /// inputs during it (to run the recurrences again over the tokens kept), and
 /// the same for the n-gram convolution; attention caches are truncated.
-type NgramUndo<B> = (<B as Backend>::Tensor, <B as Backend>::Tensor, <B as Backend>::Tensor, <B as Backend>::Tensor);
+type NgramUndo = (Tensor, Tensor, Tensor, Tensor);
 
-struct Undo<B: Backend> {
+struct Undo {
     start: usize,
     tokens: Vec<u32>,
     recent: Vec<u32>,
     /// One entry per layer. Attention layers need only a truncation.
-    delta_nets: Vec<Option<DeltaUndo<B>>>,
+    delta_nets: Vec<Option<DeltaUndo>>,
     /// The n-gram convolution's history before, and its inputs: key, value
     /// and the residual it was added to.
-    ngram: Option<NgramUndo<B>>,
+    ngram: Option<NgramUndo>,
     /// The final residual of every token (for the prediction block's `h`).
-    residual: Option<B::Tensor>,
+    residual: Option<Tensor>,
 }
 
 /// One token sequence run through a [`Qwen4ExpModel`].
-pub struct Qwen4ExpSequence<B: Backend> {
-    model: Arc<Qwen4ExpModel<B>>,
-    states: Vec<LayerState<B>>,
-    mtp: Option<MTPState<B>>,
+pub struct Qwen4ExpSequence {
+    model: Arc<Qwen4ExpModel>,
+    states: Vec<LayerState>,
+    mtp: Option<MTPState>,
     /// Whether the prediction block follows the tokens (see `enable_drafts`).
     drafting: bool,
     /// The convolution history of the n-gram embedding.
-    ngram_history: Option<B::Tensor>,
+    ngram_history: Option<Tensor>,
     /// The last tokens, which the n-gram hash of the next ones reads.
     recent: Vec<u32>,
     length: usize,
@@ -189,7 +190,7 @@ pub struct Qwen4ExpSequence<B: Backend> {
     broken: bool,
     states_touched: bool,
     /// After a tentative pass, what rewinding it needs.
-    undo: Option<Undo<B>>,
+    undo: Option<Undo>,
 }
 
 /// A merged tensor of two matrices that read the same input, or the two on
@@ -214,13 +215,13 @@ impl Merged {
     }
 }
 
-impl<B: Backend> Qwen4ExpModel<B> {
+impl Qwen4ExpModel {
     /// Load the model's weights onto `backend`: every dense weight first,
     /// then the routed experts, so that a backend which runs out of memory
     /// places experts, not dense weights, elsewhere.
-    pub fn load(weights: &Weights, backend: Arc<B>) -> Result<Qwen4ExpModel<B>, EngineError> {
+    pub fn load(weights: &Weights, backend: Arc<Backend>) -> Result<Qwen4ExpModel, EngineError> {
         let c: Qwen4ExpConfig = Qwen4ExpConfig::from_weights(weights)?;
-        let b: &B = &backend;
+        let b: &Backend = &backend;
         // Every attention layer (the prediction block's too) keeps a cache.
         let attention: usize = c.recurrent.iter().filter(|r| !**r).count();
         b.plan_kv_cache(&vec![c.kv_heads * c.head_dim; attention], c.context_length)?;
@@ -232,29 +233,29 @@ impl<B: Backend> Qwen4ExpModel<B> {
             .map(|(_, block)| (c.indexer_dim, *block))
             .collect();
         b.plan_indexer_cache(&indexers, c.context_length)?;
-        let matrix = |name: &str, columns: usize, rows: usize| -> Result<B::Weight, EngineError> {
+        let matrix = |name: &str, columns: usize, rows: usize| -> Result<Weight, EngineError> {
             Ok(b.weight(&weights.matrix(name, columns, rows)?)?)
         };
-        let vector = |name: &str, shape: &[usize]| -> Result<B::Tensor, EngineError> {
+        let vector = |name: &str, shape: &[usize]| -> Result<Tensor, EngineError> {
             Ok(b.tensor(&weights.vector(name, shape)?)?)
         };
         let (h, hc) = (c.hidden, c.residual_width());
         // A per-stream weight, stored flat or as [hidden, streams].
-        let stream_vector = |name: &str| -> Result<B::Tensor, EngineError> {
+        let stream_vector = |name: &str| -> Result<Tensor, EngineError> {
             Ok(b.tensor(&weights.vector_of(name, &[&[hc], &[h, c.streams]])?)?)
         };
         // These updates feed the residual streams in every block. Retain
         // narrow up-projections in their trained format during GPU placement.
-        let hyper_up = |name: &str| -> Result<B::Weight, EngineError> {
+        let hyper_up = |name: &str| -> Result<Weight, EngineError> {
             let mut w = weights.matrix(name, c.low_rank, hc)?;
             w.preserve_type = c.low_rank <= 256;
             Ok(b.weight(&w)?)
         };
-        let hyper = |prefix: &str, inject: bool| -> Result<HyperWeights<B>, EngineError> {
-            let norm: B::Tensor = stream_vector(&format!("{prefix}_norm.weight"))?;
-            let up: B::Weight = hyper_up(&format!("{prefix}_up.weight"))?;
+        let hyper = |prefix: &str, inject: bool| -> Result<HyperWeights, EngineError> {
+            let norm: Tensor = stream_vector(&format!("{prefix}_norm.weight"))?;
+            let up: Weight = hyper_up(&format!("{prefix}_up.weight"))?;
             if !inject {
-                let down: B::Weight = matrix(&format!("{prefix}_down.weight"), hc, c.low_rank)?;
+                let down: Weight = matrix(&format!("{prefix}_down.weight"), hc, c.low_rank)?;
                 return Ok(HyperWeights { norm, down, up, inject: None });
             }
             let (down, inject) = Merged::load(
@@ -269,11 +270,11 @@ impl<B: Backend> Qwen4ExpModel<B> {
             Ok(HyperWeights { norm, down: b.weight(&down)?, up, inject: Some(b.weight(&inject)?) })
         };
         // Every dense weight first; the experts of each layer are placed after.
-        let mut pending: Vec<(Layer<B>, Option<Vec<ExpertMatrices>>)> = Vec::with_capacity(c.layers);
-        let mut moe_parts: Vec<Option<(B::Weight, SharedWeights<B>)>> = Vec::with_capacity(c.layers);
+        let mut pending: Vec<(Layer, Option<Vec<ExpertMatrices>>)> = Vec::with_capacity(c.layers);
+        let mut moe_parts: Vec<Option<(Weight, SharedWeights)>> = Vec::with_capacity(c.layers);
         for i in 0..c.layers + usize::from(c.mtp) {
             let name = |s: &str| format!("blk.{i}.{s}");
-            let mixer: Mixer<B> = if c.recurrent[i] {
+            let mixer: Mixer = if c.recurrent[i] {
                 let inner: usize = c.value_heads * c.state_dim;
                 let (qkv, gate) = Merged::load(
                     weights,
@@ -328,7 +329,7 @@ impl<B: Backend> Qwen4ExpModel<B> {
                         weights.matrix(&name("attn_v.weight"), h, kv)?,
                     )
                 };
-                let indexer: Option<IndexerWeights<B>> = match c.blocks[i] {
+                let indexer: Option<IndexerWeights> = match c.blocks[i] {
                     0 => None,
                     block => Some(IndexerWeights {
                         query: matrix(&name("indexer.q_proj.weight"), h, c.indexer_heads * c.indexer_dim)?,
@@ -348,7 +349,7 @@ impl<B: Backend> Qwen4ExpModel<B> {
                     indexer,
                 })
             };
-            let ngram: Option<NgramWeights<B>> = match &c.ngram {
+            let ngram: Option<NgramWeights> = match &c.ngram {
                 Some((layer, n)) if *layer == i => {
                     let stored: Vec<f32> = weights
                         .vector_of(&name("ple_conv1d.weight"), &[&[n.conv_kernel, 1, hc], &[n.conv_kernel, hc]])?;
@@ -366,17 +367,17 @@ impl<B: Backend> Qwen4ExpModel<B> {
                 _ => None,
             };
             let ff: usize = c.feed_forward[i];
-            let (ffn, experts): (Option<FeedForward<B>>, Option<Vec<ExpertMatrices>>) = if c.experts == 0 {
+            let (ffn, experts): (Option<FeedForward>, Option<Vec<ExpertMatrices>>) = if c.experts == 0 {
                 moe_parts.push(None);
-                let dense = FeedForward::Dense {
-                    gate: matrix(&name("ffn_gate.weight"), h, ff)?,
-                    up: matrix(&name("ffn_up.weight"), h, ff)?,
-                    down: matrix(&name("ffn_down.weight"), ff, h)?,
-                };
-                (Some(dense), None)
+                let dense = Box::new([
+                    matrix(&name("ffn_gate.weight"), h, ff)?,
+                    matrix(&name("ffn_up.weight"), h, ff)?,
+                    matrix(&name("ffn_down.weight"), ff, h)?,
+                ]);
+                (Some(FeedForward::Dense(dense)), None)
             } else {
                 let sf: usize = c.shared_feed_forward;
-                let shared: SharedWeights<B> = SharedWeights {
+                let shared: SharedWeights = SharedWeights {
                     gate: matrix(&name("ffn_gate_shexp.weight"), h, sf)?,
                     up: matrix(&name("ffn_up_shexp.weight"), h, sf)?,
                     down: matrix(&name("ffn_down_shexp.weight"), sf, h)?,
@@ -397,12 +398,12 @@ impl<B: Backend> Qwen4ExpModel<B> {
             ));
         }
         let embedding: Matrix = weights.matrix("token_embd.weight", h, c.vocabulary)?;
-        let output: B::Weight = if weights.has("output.weight") {
+        let output: Weight = if weights.has("output.weight") {
             matrix("output.weight", h, c.vocabulary)?
         } else {
             b.weight(&embedding)?
         };
-        let head_hyper: HyperWeights<B> = hyper("output_hc", false)?;
+        let head_hyper: HyperWeights = hyper("output_hc", false)?;
         let ngram_table: Option<(Matrix, f32)> = match &c.ngram {
             None => None,
             Some((_, n)) => {
@@ -426,12 +427,12 @@ impl<B: Backend> Qwen4ExpModel<B> {
         // The prediction block's own dense weights before any expert, like
         // every dense weight (they would otherwise find no GPU memory left).
         #[allow(clippy::type_complexity)]
-        let mtp_parts: Option<(B::Weight, B::Tensor, B::Tensor, HyperWeights<B>)> = match c.mtp {
+        let mtp_parts: Option<(Weight, Tensor, Tensor, HyperWeights)> = match c.mtp {
             false => None,
             true => {
                 let l: usize = c.layers;
                 let name = |t: &str| format!("blk.{l}.nextn.{t}");
-                let head: HyperWeights<B> = HyperWeights {
+                let head: HyperWeights = HyperWeights {
                     norm: stream_vector(&name("hc_head_norm.weight"))?,
                     down: matrix(&name("hc_head_down.weight"), hc, c.low_rank)?,
                     up: hyper_up(&name("hc_head_up.weight"))?,
@@ -447,26 +448,23 @@ impl<B: Backend> Qwen4ExpModel<B> {
         };
         // Now the experts of every layer at once, so the backend can share
         // what memory is left between the layers.
-        let (pending, experts): (Vec<Layer<B>>, Vec<Option<Vec<ExpertMatrices>>>) = pending.into_iter().unzip();
+        let (pending, experts): (Vec<Layer>, Vec<Option<Vec<ExpertMatrices>>>) = pending.into_iter().unzip();
         let mut placed = b.experts(experts.into_iter().flatten().collect())?.into_iter();
-        let mut layers: Vec<Layer<B>> = Vec::with_capacity(c.layers);
+        let mut layers: Vec<Layer> = Vec::with_capacity(c.layers);
         for (mut layer, parts) in pending.into_iter().zip(moe_parts) {
             if let Some((router, shared)) = parts {
-                let experts: B::Experts = placed.next().expect("one set of experts per mixture-of-experts layer");
-                layer.ffn = FeedForward::MoE { router, experts, shared };
+                let experts: Experts = placed.next().expect("one set of experts per mixture-of-experts layer");
+                layer.ffn = FeedForward::MoE(Box::new(Mixture { router, experts, shared }));
             }
             layers.push(layer);
         }
-        let mtp: Option<MTPWeights<B>> = match mtp_parts {
-            None => None,
-            Some((eh_proj, enorm, hnorm, head)) => Some(MTPWeights {
-                layer: layers.pop().expect("the prediction layer was loaded last"),
-                eh_proj,
-                enorm,
-                hnorm,
-                head,
-            }),
-        };
+        let mtp: Option<MTPWeights> = mtp_parts.map(|(eh_proj, enorm, hnorm, head)| MTPWeights {
+            layer: layers.pop().expect("the prediction layer was loaded last"),
+            eh_proj,
+            enorm,
+            hnorm,
+            head,
+        });
         let routing: Routing = Routing {
             experts: c.experts.max(1),
             top_k: c.experts_used.max(1),
@@ -475,7 +473,8 @@ impl<B: Backend> Qwen4ExpModel<B> {
             normalize_epsilon: None,
             scale: 1.0,
             bias: None,
-            swiglu_limit: None,
+            bias_on_logits: false,
+            gate: ExpertGate::SwiGLU { limit: None },
         };
         if c.experts > 0 {
             routing.validate()?;
@@ -513,13 +512,13 @@ impl<B: Backend> Qwen4ExpModel<B> {
     /// per stream (`n` rows of `streams`), if the mix has them.
     fn hyper_mix(
         &self,
-        w: &HyperWeights<B>,
-        residual: &B::Tensor,
+        w: &HyperWeights,
+        residual: &Tensor,
         n: usize,
-    ) -> Result<(B::Tensor, Option<B::Tensor>), EngineError> {
+    ) -> Result<(Tensor, Option<Tensor>), EngineError> {
         let c: &Qwen4ExpConfig = &self.config;
-        let b: &B = &self.backend;
-        let mut normed: B::Tensor = b.output(n * c.residual_width())?;
+        let b: &Backend = &self.backend;
+        let mut normed: Tensor = b.output(n * c.residual_width())?;
         b.group_rms_norm(residual, &w.norm, c.hidden, c.eps, &mut normed)?;
         self.hyper_mix_normed(w, &normed, n)
     }
@@ -527,19 +526,19 @@ impl<B: Backend> Qwen4ExpModel<B> {
     /// [`Qwen4Exp::hyper_mix`] of a residual already normalized by `w.norm`.
     fn hyper_mix_normed(
         &self,
-        w: &HyperWeights<B>,
-        normed: &B::Tensor,
+        w: &HyperWeights,
+        normed: &Tensor,
         n: usize,
-    ) -> Result<(B::Tensor, Option<B::Tensor>), EngineError> {
+    ) -> Result<(Tensor, Option<Tensor>), EngineError> {
         let c: &Qwen4ExpConfig = &self.config;
-        let b: &B = &self.backend;
+        let b: &Backend = &self.backend;
         let streams: usize = c.streams;
         let scale: f32 = 1.0 / streams as f32;
-        let mut low: B::Tensor = b.output(n * c.low_rank)?;
-        let mut inject: Option<B::Tensor> = None;
+        let mut low: Tensor = b.output(n * c.low_rank)?;
+        let mut inject: Option<Tensor> = None;
         match &w.inject {
             Some(weight) => {
-                let mut weights: B::Tensor = b.output(n * streams)?;
+                let mut weights: Tensor = b.output(n * streams)?;
                 b.matmuls(normed, n, &mut [(&w.down, &mut low), (weight, &mut weights)])?;
                 b.activate(&mut weights, scale, Activation::Identity)?;
                 inject = Some(weights);
@@ -547,31 +546,31 @@ impl<B: Backend> Qwen4ExpModel<B> {
             None => b.matmuls(normed, n, &mut [(&w.down, &mut low)])?,
         }
         b.activate(&mut low, scale, Activation::SiLU)?;
-        let mut mixed: B::Tensor = b.output(n * c.hidden)?;
+        let mut mixed: Tensor = b.output(n * c.hidden)?;
         b.hyper_up_mix(&low, &w.up, normed, n, streams, c.hidden, &mut mixed)?;
         Ok((mixed, inject))
     }
 
     fn attention(
         &self,
-        w: &AttentionWeights<B>,
-        x: &B::Tensor,
+        w: &AttentionWeights,
+        x: &Tensor,
         n: usize,
         start: usize,
-        cache: &mut B::KVCache,
-        indexer: Option<&mut B::IndexerCache>,
-    ) -> Result<B::Tensor, EngineError> {
+        cache: &mut PagedKV,
+        indexer: Option<&mut PagedIndexer>,
+    ) -> Result<Tensor, EngineError> {
         let c: &Qwen4ExpConfig = &self.config;
-        let b: &B = &self.backend;
+        let b: &Backend = &self.backend;
         let (hd, heads, kv_heads) = (c.head_dim, c.heads, c.kv_heads);
-        let mut query_gate: B::Tensor = b.output(n * 2 * heads * hd)?;
-        let mut keys: B::Tensor = b.output(n * kv_heads * hd)?;
-        let mut values: B::Tensor = b.output(n * kv_heads * hd)?;
-        let selection: Option<B::Selection> = match (&w.indexer, indexer) {
+        let mut query_gate: Tensor = b.output(n * 2 * heads * hd)?;
+        let mut keys: Tensor = b.output(n * kv_heads * hd)?;
+        let mut values: Tensor = b.output(n * kv_heads * hd)?;
+        let selection: Option<BlockSelection> = match (&w.indexer, indexer) {
             (Some(iw), Some(icache)) => {
                 let (ih, id) = (c.indexer_heads, c.indexer_dim);
-                let mut queries: B::Tensor = b.output(n * ih * id)?;
-                let mut raw_keys: B::Tensor = b.output(n * id)?;
+                let mut queries: Tensor = b.output(n * ih * id)?;
+                let mut raw_keys: Tensor = b.output(n * id)?;
                 b.matmuls(
                     x,
                     n,
@@ -607,9 +606,9 @@ impl<B: Backend> Qwen4ExpModel<B> {
         let key_heads: HeadLayout =
             HeadLayout { n, heads: kv_heads, row: kv_heads * hd, stride: hd, offset: 0, width: hd };
         b.head_norm_rope(&mut keys, key_heads, &w.key_norm, c.eps, &self.rope, start)?;
-        let mut out: B::Tensor = b.output(n * heads * hd)?;
+        let mut out: Tensor = b.output(n * heads * hd)?;
         let shape: AttentionShape = AttentionShape { n, start, heads, kv_heads, head_dim: hd };
-        let input: AttentionInput<'_, B> = AttentionInput {
+        let input: AttentionInput<'_> = AttentionInput {
             shape,
             query_gate: &query_gate,
             keys: &keys,
@@ -617,7 +616,7 @@ impl<B: Backend> Qwen4ExpModel<B> {
             selection: selection.as_ref(),
         };
         b.gated_attention(input, cache, &mut out)?;
-        let mut y: B::Tensor = b.output(n * c.hidden)?;
+        let mut y: Tensor = b.output(n * c.hidden)?;
         b.matmuls(&out, n, &mut [(&w.output, &mut y)])?;
         Ok(y)
     }
@@ -628,40 +627,38 @@ impl<B: Backend> Qwen4ExpModel<B> {
 
     fn swiglu(
         &self,
-        x: &B::Tensor,
+        x: &Tensor,
         n: usize,
-        gate: &B::Weight,
-        up: &B::Weight,
-        down: &B::Weight,
+        gate: &Weight,
+        up: &Weight,
+        down: &Weight,
         ff: usize,
-    ) -> Result<B::Tensor, EngineError> {
-        let b: &B = &self.backend;
-        let mut g: B::Tensor = b.output(n * ff)?;
-        let mut u: B::Tensor = b.output(n * ff)?;
+    ) -> Result<Tensor, EngineError> {
+        let b: &Backend = &self.backend;
+        let mut g: Tensor = b.output(n * ff)?;
+        let mut u: Tensor = b.output(n * ff)?;
         b.matmuls(x, n, &mut [(gate, &mut g), (up, &mut u)])?;
         b.swiglu(&mut g, &u, None)?;
-        let mut y: B::Tensor = b.output(n * self.config.hidden)?;
+        let mut y: Tensor = b.output(n * self.config.hidden)?;
         b.matmuls(&g, n, &mut [(down, &mut y)])?;
         Ok(y)
     }
 
-    fn feed_forward(
-        &self,
-        ffn: &FeedForward<B>,
-        x: &B::Tensor,
-        n: usize,
-        layer: usize,
-    ) -> Result<B::Tensor, EngineError> {
+    fn feed_forward(&self, ffn: &FeedForward, x: &Tensor, n: usize, layer: usize) -> Result<Tensor, EngineError> {
         let c: &Qwen4ExpConfig = &self.config;
-        let b: &B = &self.backend;
+        let b: &Backend = &self.backend;
         match ffn {
-            FeedForward::Dense { gate, up, down } => self.swiglu(x, n, gate, up, down, c.feed_forward[layer]),
-            FeedForward::MoE { router, experts, shared } => {
-                let mut logits: B::Tensor = b.output(n * c.experts)?;
-                let mut shared_logit: B::Tensor = b.output(n)?;
+            FeedForward::Dense(weights) => {
+                let [gate, up, down] = &**weights;
+                self.swiglu(x, n, gate, up, down, c.feed_forward[layer])
+            }
+            FeedForward::MoE(mixture) => {
+                let Mixture { router, experts, shared } = &**mixture;
+                let mut logits: Tensor = b.output(n * c.experts)?;
+                let mut shared_logit: Tensor = b.output(n)?;
                 b.matmuls(x, n, &mut [(router, &mut logits), (&shared.router, &mut shared_logit)])?;
-                let mut y: B::Tensor = b.output(n * c.hidden)?;
-                let shared: SharedExpert<'_, B> = SharedExpert {
+                let mut y: Tensor = b.output(n * c.hidden)?;
+                let shared: SharedExpert<'_> = SharedExpert {
                     gate: &shared.gate,
                     up: &shared.up,
                     down: &shared.down,
@@ -677,7 +674,7 @@ impl<B: Backend> Qwen4ExpModel<B> {
     }
 
     /// The n-gram embedding rows of `tokens`, after `recent`.
-    fn ngram_embedding(&self, tokens: &[u32], recent: &[u32]) -> Result<Vec<f32>, EngineError> {
+    fn ngram_embedding(&self, tokens: &[u32], recent: &[u32]) -> Result<Tensor, EngineError> {
         let (Some((_, n)), Some((table, scale))) = (&self.config.ngram, &self.ngram_table) else {
             unreachable!("only called for a model with an n-gram embedding");
         };
@@ -685,30 +682,28 @@ impl<B: Backend> Qwen4ExpModel<B> {
         // are looked up in parallel (the table's rows are scattered over a
         // large mapping: one at a time, 4096 tokens took 0.18 s).
         let history: Vec<u32> = recent.iter().chain(tokens).copied().collect();
-        let mut out: Vec<f32> = vec![0.0; tokens.len() * self.config.hidden];
-        // (On the backend's workers: outside them, a parallel iterator would
-        // start rayon's own pool, a thread per CPU whatever was configured.)
-        self.backend.host_kernels().install(|| {
-            out.par_chunks_mut(self.config.hidden).zip(tokens.par_iter()).enumerate().for_each(|(t, (row, token))| {
-                for (h, index) in n.hash.rows(*token, &history[..recent.len() + t]).into_iter().enumerate() {
-                    table.decode_row(index as usize, &mut row[h * n.dim..(h + 1) * n.dim]);
-                }
-            });
-        });
+        let rows: Vec<u32> = tokens
+            .iter()
+            .enumerate()
+            .flat_map(|(t, token)| n.hash.rows(*token, &history[..recent.len() + t]))
+            .map(|row| u32::try_from(row).map_err(|_| EngineError::Invalid("n-gram table row".into())))
+            .collect::<Result<_, _>>()?;
+        // (The rows of a token's heads together are as long as a hidden state.)
+        let mut out = self.backend.embeddings(table, &rows, 1)?;
         if *scale != 1.0 {
-            out.iter_mut().for_each(|v| *v *= scale);
+            self.backend.activate(&mut out, *scale, Activation::Identity)?;
         }
         Ok(out)
     }
 
-    fn new_state(&self, layer: &Layer<B>) -> Result<LayerState<B>, EngineError> {
+    fn new_state(&self, layer: &Layer) -> Result<LayerState, EngineError> {
         let c: &Qwen4ExpConfig = &self.config;
-        let b: &B = &self.backend;
+        let b: &Backend = &self.backend;
         Ok(match &layer.mixer {
             Mixer::Attention(w) => LayerState::Attention {
                 cache: b.kv_cache(c.kv_heads * c.head_dim)?,
                 indexer: match &w.indexer {
-                    Some(iw) => Some(b.indexer_cache(&BlockSelectShape {
+                    Some(iw) => Some(Box::new(b.indexer_cache(&BlockSelectShape {
                         n: 0,
                         start: 0,
                         heads: c.indexer_heads,
@@ -716,7 +711,7 @@ impl<B: Backend> Qwen4ExpModel<B> {
                         block: iw.block,
                         top_blocks: c.indexer_top_k / iw.block,
                         eps: c.eps,
-                    })?),
+                    })?)),
                     None => None,
                 },
             },
@@ -724,12 +719,12 @@ impl<B: Backend> Qwen4ExpModel<B> {
         })
     }
 
-    fn copy_state(b: &B, s: &LayerState<B>) -> Result<LayerState<B>, EngineError> {
+    fn copy_state(b: &Backend, s: &LayerState) -> Result<LayerState, EngineError> {
         Ok(match s {
             LayerState::Attention { cache, indexer } => LayerState::Attention {
                 cache: b.fork_kv_cache(cache)?,
                 indexer: match indexer {
-                    Some(i) => Some(b.copy_indexer_cache(i)?),
+                    Some(i) => Some(Box::new(b.copy_indexer_cache(i)?)),
                     None => None,
                 },
             },
@@ -746,28 +741,28 @@ impl<B: Backend> Qwen4ExpModel<B> {
     #[allow(clippy::too_many_arguments)]
     fn layer(
         &self,
-        layer: &Layer<B>,
+        layer: &Layer,
         index: usize,
-        residual: &mut B::Tensor,
+        residual: &mut Tensor,
         n: usize,
         start: usize,
-        state: &mut LayerState<B>,
-        keep: Option<&mut Option<DeltaUndo<B>>>,
-        normed: Option<B::Tensor>,
-        next_norm: Option<&B::Tensor>,
-    ) -> Result<Option<B::Tensor>, EngineError> {
-        let b: &B = &self.backend;
+        state: &mut LayerState,
+        keep: Option<&mut Option<DeltaUndo>>,
+        normed: Option<Tensor>,
+        next_norm: Option<&Tensor>,
+    ) -> Result<Option<Tensor>, EngineError> {
+        let b: &Backend = &self.backend;
         let streams: usize = self.config.streams;
-        if let FeedForward::MoE { experts, .. } = &layer.ffn {
-            let _complete: bool = b.prepare_experts(experts, n, false)?;
+        if let FeedForward::MoE(mixture) = &layer.ffn {
+            let _complete: bool = b.prepare_experts(&mixture.experts, n, false)?;
         }
         let (x, inject) = match normed {
             Some(normed) => self.hyper_mix_normed(&layer.mixer_hyper, &normed, n)?,
             None => self.hyper_mix(&layer.mixer_hyper, residual, n)?,
         };
-        let mixed: B::Tensor = match (&layer.mixer, state) {
+        let mixed: Tensor = match (&layer.mixer, state) {
             (Mixer::Attention(w), LayerState::Attention { cache, indexer }) => {
-                self.attention(w, &x, n, start, cache, indexer.as_mut())?
+                self.attention(w, &x, n, start, cache, indexer.as_deref_mut())?
             }
             (Mixer::DeltaNet(w), LayerState::DeltaNet(state)) => {
                 let mut out = b.output(n * w.hidden)?;
@@ -781,8 +776,8 @@ impl<B: Backend> Qwen4ExpModel<B> {
         // before the block runs).
         let (x, inject) = {
             let c: &Qwen4ExpConfig = &self.config;
-            let mut normed: B::Tensor = b.output(n * c.residual_width())?;
-            let combine: B::Tensor = inject.expect("a layer's mix has weights");
+            let mut normed: Tensor = b.output(n * c.residual_width())?;
+            let combine: Tensor = inject.expect("a layer's mix has weights");
             b.hyper_combine_norm(
                 residual,
                 &mixed,
@@ -796,13 +791,13 @@ impl<B: Backend> Qwen4ExpModel<B> {
             drop(mixed);
             self.hyper_mix_normed(&layer.ffn_hyper, &normed, n)?
         };
-        let ffn: B::Tensor = self.feed_forward(&layer.ffn, &x, n, index)?;
+        let ffn: Tensor = self.feed_forward(&layer.ffn, &x, n, index)?;
         drop(x);
-        let combine: B::Tensor = inject.expect("a layer's mix has weights");
+        let combine: Tensor = inject.expect("a layer's mix has weights");
         match next_norm {
             Some(norm) => {
                 let c: &Qwen4ExpConfig = &self.config;
-                let mut next: B::Tensor = b.output(n * c.residual_width())?;
+                let mut next: Tensor = b.output(n * c.residual_width())?;
                 b.hyper_combine_norm(residual, &ffn, &combine, streams, norm, c.hidden, c.eps, &mut next)?;
                 Ok(Some(next))
             }
@@ -815,27 +810,21 @@ impl<B: Backend> Qwen4ExpModel<B> {
 
     /// Project the embedding and the preceding residual for the MTP layer.
     /// When following the trunk, reuse its already uploaded embeddings.
-    fn mtp_input(
-        &self,
-        w: &MTPWeights<B>,
-        h: &B::Tensor,
-        embedded: &B::Tensor,
-        n: usize,
-    ) -> Result<B::Tensor, EngineError> {
+    fn mtp_input(&self, w: &MTPWeights, h: &Tensor, embedded: &Tensor, n: usize) -> Result<Tensor, EngineError> {
         let c = &self.config;
-        let b: &B = &self.backend;
+        let b: &Backend = &self.backend;
         let (d, s) = (c.hidden, c.streams);
-        let mut e: B::Tensor = b.output(n * d)?;
+        let mut e: Tensor = b.output(n * d)?;
         b.rms_norm(embedded, &w.enorm, c.eps, &mut e)?;
-        let mut hn: B::Tensor = b.output(n * s * d)?;
+        let mut hn: Tensor = b.output(n * s * d)?;
         b.rms_norm(h, &w.hnorm, c.eps, &mut hn)?;
         // Per token and stream: [embedding ; that stream of h].
-        let mut pairs: B::Tensor = b.output(n * s * 2 * d)?;
+        let mut pairs: Tensor = b.output(n * s * 2 * d)?;
         for st in 0..s {
             b.copy_columns(&e, d, 0, &mut pairs, s * 2 * d, st * 2 * d, n, d)?;
             b.copy_columns(&hn, s * d, st * d, &mut pairs, s * 2 * d, st * 2 * d + d, n, d)?;
         }
-        let mut residual: B::Tensor = b.output(n * s * d)?;
+        let mut residual: Tensor = b.output(n * s * d)?;
         b.matmuls(&pairs, n * s, &mut [(&w.eh_proj, &mut residual)])?;
         Ok(residual)
     }
@@ -844,11 +833,11 @@ impl<B: Backend> Qwen4ExpModel<B> {
     /// output and feed-forward network are needed only when making a guess.
     fn follow_mtp(
         &self,
-        w: &MTPWeights<B>,
-        residual: &B::Tensor,
+        w: &MTPWeights,
+        residual: &Tensor,
         n: usize,
         start: usize,
-        state: &mut LayerState<B>,
+        state: &mut LayerState,
     ) -> Result<(), EngineError> {
         let (Mixer::Attention(attn), LayerState::Attention { cache, indexer }) = (&w.layer.mixer, state) else {
             return Err(EngineError::Invalid("the prediction block needs an attention cache".into()));
@@ -856,7 +845,7 @@ impl<B: Backend> Qwen4ExpModel<B> {
         let (x, _) = self.hyper_mix(&w.layer.mixer_hyper, residual, n)?;
         if attn.indexer.is_some() {
             // Also advance the raw keys of the sparse indexer.
-            self.attention(attn, &x, n, start, cache, indexer.as_mut())?;
+            self.attention(attn, &x, n, start, cache, indexer.as_deref_mut())?;
             return Ok(());
         }
         let c = &self.config;
@@ -873,10 +862,10 @@ impl<B: Backend> Qwen4ExpModel<B> {
 
     /// Keep the first `len` positions of an attention layer's caches.
     fn truncate_attention(
-        b: &B,
-        w: &AttentionWeights<B>,
-        cache: &mut B::KVCache,
-        indexer: Option<&mut B::IndexerCache>,
+        b: &Backend,
+        w: &AttentionWeights,
+        cache: &mut PagedKV,
+        indexer: Option<&mut PagedIndexer>,
         len: usize,
     ) -> Result<(), EngineError> {
         b.truncate_kv_cache(cache, len)?;
@@ -898,18 +887,18 @@ impl<B: Backend> Qwen4ExpModel<B> {
     }
 }
 
-impl<B: Backend> Model for Qwen4ExpModel<B> {
+impl Model for Qwen4ExpModel {
     fn info(&self) -> &ModelInfo {
         &self.info
     }
 
     fn new_sequence(self: Arc<Self>, capacity: usize) -> Result<Box<dyn Sequence>, EngineError> {
-        let states: Vec<LayerState<B>> = self.layers.iter().map(|l| self.new_state(l)).collect::<Result<_, _>>()?;
-        let ngram_history: Option<B::Tensor> = match self.ngram_shape() {
+        let states: Vec<LayerState> = self.layers.iter().map(|l| self.new_state(l)).collect::<Result<_, _>>()?;
+        let ngram_history: Option<Tensor> = match self.ngram_shape() {
             Some(s) => Some(self.backend.zeros(s.history_rows() * s.channels())?),
             None => None,
         };
-        let mtp: Option<MTPState<B>> = match &self.mtp {
+        let mtp: Option<MTPState> = match &self.mtp {
             Some(w) => Some(MTPState {
                 state: self.new_state(&w.layer)?,
                 previous: self.backend.zeros(self.config.residual_width())?,
@@ -932,13 +921,13 @@ impl<B: Backend> Model for Qwen4ExpModel<B> {
     }
 }
 
-impl<B: Backend> Sequence for Qwen4ExpSequence<B> {
+impl Sequence for Qwen4ExpSequence {
     fn len(&self) -> usize {
         self.length
     }
 
     fn pass_tokens(&self, chunk: usize) -> usize {
-        self.model.backend.pass_tokens(chunk, Qwen4ExpSequence::<B>::LONGEST_PASS)
+        self.model.backend.pass_tokens(chunk, Qwen4ExpSequence::LONGEST_PASS)
     }
 
     fn capacity(&self) -> usize {
@@ -949,14 +938,14 @@ impl<B: Backend> Sequence for Qwen4ExpSequence<B> {
         if self.broken {
             return Err(EngineError::Invalid("the sequence failed earlier and cannot be copied".into()));
         }
-        let b: &B = &self.model.backend;
-        let states: Vec<LayerState<B>> =
+        let b: &Backend = &self.model.backend;
+        let states: Vec<LayerState> =
             self.states.iter().map(|s| Qwen4ExpModel::copy_state(b, s)).collect::<Result<_, _>>()?;
-        let ngram_history: Option<B::Tensor> = match (&self.ngram_history, self.model.ngram_shape()) {
+        let ngram_history: Option<Tensor> = match (&self.ngram_history, self.model.ngram_shape()) {
             (Some(h), Some(s)) => Some(b.slice(h, 0, s.history_rows() * s.channels())?),
             _ => None,
         };
-        let mtp: Option<MTPState<B>> = match &self.mtp {
+        let mtp: Option<MTPState> = match &self.mtp {
             Some(m) => Some(MTPState {
                 state: Qwen4ExpModel::copy_state(b, &m.state)?,
                 previous: b.slice(&m.previous, 0, self.model.config.residual_width())?,
@@ -1040,12 +1029,12 @@ impl<B: Backend> Sequence for Qwen4ExpSequence<B> {
         if !self.drafting {
             return Ok(Vec::new());
         }
-        let m: Arc<Qwen4ExpModel<B>> = Arc::clone(&self.model);
+        let m: Arc<Qwen4ExpModel> = Arc::clone(&self.model);
         let (Some(w), Some(mtp)) = (&m.mtp, self.mtp.as_mut()) else { return Ok(Vec::new()) };
         if self.broken || count == 0 {
             return Ok(Vec::new());
         }
-        let b: &B = &m.backend;
+        let b: &Backend = &m.backend;
         let c: &Qwen4ExpConfig = &m.config;
         let start: usize = self.length;
         let count = count.min(self.capacity.saturating_sub(start).saturating_sub(1));
@@ -1066,7 +1055,7 @@ impl<B: Backend> Sequence for Qwen4ExpSequence<B> {
                 let mut residual = m.mtp_input(w, h, &b.tensor(&embedded)?, 1)?;
                 m.layer(&w.layer, c.layers, &mut residual, 1, start + k, &mut mtp.state, None, None, None)?;
                 let (x, _) = m.hyper_mix(&w.head, &residual, 1)?;
-                let mut logits: B::Tensor = b.output(c.vocabulary)?;
+                let mut logits: Tensor = b.output(c.vocabulary)?;
                 b.matmuls(&x, 1, &mut [(&m.output, &mut logits)])?;
                 let mut candidate = [None];
                 b.greedy(logits, c.vocabulary, &mut candidate)?;
@@ -1079,7 +1068,7 @@ impl<B: Backend> Sequence for Qwen4ExpSequence<B> {
         })();
         // The guesses leave nothing behind in the prediction block's caches.
         if let (LayerState::Attention { cache, indexer }, Mixer::Attention(aw)) = (&mut mtp.state, &w.layer.mixer)
-            && let Err(error) = Qwen4ExpModel::truncate_attention(b, aw, cache, indexer.as_mut(), start)
+            && let Err(error) = Qwen4ExpModel::truncate_attention(b, aw, cache, indexer.as_deref_mut(), start)
         {
             // A failed rollback is different from a missed prediction.
             // Never reuse a sequence whose draft cache is out of sync.
@@ -1090,7 +1079,7 @@ impl<B: Backend> Sequence for Qwen4ExpSequence<B> {
     }
 }
 
-impl<B: Backend> Qwen4ExpSequence<B> {
+impl Qwen4ExpSequence {
     /// The longest prompt pass (where the GPU has the memory; see
     /// Sequence::pass_tokens). Measured on Qwen4 35B (16 GB card) in passes
     /// of 4096, 8192 and 16384 tokens: 32K prompt 2069, 2163, 2237 tok/s;
@@ -1126,29 +1115,28 @@ impl<B: Backend> Qwen4ExpSequence<B> {
     }
 }
 
-impl<B: Backend> Qwen4ExpSequence<B> {
+impl Qwen4ExpSequence {
     /// Consume the tokens and project just the requested rows.
     /// With `record`, keep what rewinding the pass needs in `self.undo`.
     fn run(&mut self, tokens: &[u32], output: LogitRows<'_>, record: bool) -> Result<Vec<Vec<f32>>, EngineError> {
-        let m: &Qwen4ExpModel<B> = &self.model;
+        let m: &Qwen4ExpModel = &self.model;
         let c: &Qwen4ExpConfig = &m.config;
-        let b: &B = &m.backend;
+        let b: &Backend = &m.backend;
         let n = crate::model::check_batch(tokens, self.length, self.capacity, c.vocabulary)?;
         let (h, streams) = (c.hidden, c.streams);
         // Copy the streams on the backend so just one crosses to it.
-        let embedded = crate::model::embeddings(b.host_kernels(), &m.embedding, tokens, 1)?;
-        let ngram: Option<B::Tensor> = match &c.ngram {
-            Some(_) => Some(b.tensor_owned(m.ngram_embedding(tokens, &self.recent)?)?),
+        let embedded = b.embeddings(&m.embedding, tokens, 1)?;
+        let ngram: Option<Tensor> = match &c.ngram {
+            Some(_) => Some(m.ngram_embedding(tokens, &self.recent)?),
             None => None,
         };
-        let embedded = b.tensor_owned(embedded)?;
-        let mut residual: B::Tensor = b.output(n * streams * h)?;
+        let mut residual: Tensor = b.output(n * streams * h)?;
         for st in 0..streams {
             b.copy_columns(&embedded, h, 0, &mut residual, streams * h, st * h, n, h)?;
         }
         // An argument or embedding failure leaves the previous undo usable.
         self.undo = None;
-        let mut undo: Option<Undo<B>> = record.then(|| Undo {
+        let mut undo: Option<Undo> = record.then(|| Undo {
             start: self.length,
             tokens: tokens.to_vec(),
             recent: self.recent.clone(),
@@ -1157,32 +1145,32 @@ impl<B: Backend> Qwen4ExpSequence<B> {
             residual: None,
         });
         self.states_touched = true;
-        let mut normed: Option<B::Tensor> = None;
+        let mut normed: Option<Tensor> = None;
         for (i, (layer, state)) in m.layers.iter().zip(self.states.iter_mut()).enumerate() {
             // The next layer's experts are copied while this layer runs, so
             // the bus does not wait for this layer's work; only when this
             // layer's own copy is complete, as the rest of it would queue
             // behind the next layer's.
-            if let (FeedForward::MoE { experts, .. }, Some(FeedForward::MoE { experts: next, .. })) =
+            if let (FeedForward::MoE(mixture), Some(FeedForward::MoE(next))) =
                 (&layer.ffn, m.layers.get(i + 1).map(|l| &l.ffn))
-                && b.prepare_experts(experts, n, false)?
+                && b.prepare_experts(&mixture.experts, n, false)?
             {
-                b.prepare_experts(next, n, true)?;
+                b.prepare_experts(&next.experts, n, true)?;
             }
             if let (Some(w), Some(embedding), Some(history), Some(shape)) =
                 (&layer.ngram, &ngram, self.ngram_history.as_mut(), m.ngram_shape())
             {
-                let before: Option<(B::Tensor, B::Tensor)> = match &undo {
+                let before: Option<(Tensor, Tensor)> = match &undo {
                     Some(_) => Some((
                         b.slice(history, 0, shape.history_rows() * shape.channels())?,
                         b.slice(&residual, 0, n * c.residual_width())?,
                     )),
                     None => None,
                 };
-                let mut key: B::Tensor = b.output(n * c.residual_width())?;
-                let mut value: B::Tensor = b.output(n * h)?;
+                let mut key: Tensor = b.output(n * c.residual_width())?;
+                let mut value: Tensor = b.output(n * h)?;
                 b.matmuls(embedding, n, &mut [(&w.key, &mut key), (&w.value, &mut value)])?;
-                let input: NgramMixInput<'_, B> = NgramMixInput {
+                let input: NgramMixInput<'_> = NgramMixInput {
                     n,
                     shape,
                     key: &key,
@@ -1199,7 +1187,7 @@ impl<B: Backend> Qwen4ExpSequence<B> {
             }
             // The next layer's mix is normalized while this layer's output is
             // added, unless an n-gram embedding changes the residual between.
-            let next_norm: Option<&B::Tensor> =
+            let next_norm: Option<&Tensor> =
                 m.layers.get(i + 1).filter(|l| l.ngram.is_none()).map(|l| &l.mixer_hyper.norm);
             match undo.as_mut() {
                 Some(u) => {
@@ -1226,7 +1214,7 @@ impl<B: Backend> Qwen4ExpSequence<B> {
         // of the position before it.
         if let Some(mtp) = self.mtp.as_mut().filter(|_| self.drafting) {
             let wide: usize = c.residual_width();
-            let mut h: B::Tensor = b.output(n * wide)?;
+            let mut h: Tensor = b.output(n * wide)?;
             b.copy_columns(&mtp.previous, wide, 0, &mut h, n * wide, 0, 1, wide)?;
             if n > 1 {
                 b.copy_columns(&residual, n * wide, 0, &mut h, n * wide, wide, 1, (n - 1) * wide)?;
@@ -1260,7 +1248,7 @@ impl<B: Backend> Qwen4ExpSequence<B> {
             debug_assert_eq!(rows, n);
             u.residual = Some(last);
         }
-        let mut logits: B::Tensor = b.output(rows * c.vocabulary)?;
+        let mut logits: Tensor = b.output(rows * c.vocabulary)?;
         b.matmuls(&final_norm, rows, &mut [(&m.output, &mut logits)])?;
         let logits = output.finish(b, logits, c.vocabulary)?;
         self.undo = undo;
@@ -1279,15 +1267,15 @@ impl<B: Backend> Qwen4ExpSequence<B> {
         if kept == n {
             return Ok(());
         }
-        let m: Arc<Qwen4ExpModel<B>> = Arc::clone(&self.model);
-        let (c, b): (&Qwen4ExpConfig, &B) = (&m.config, &m.backend);
+        let m: Arc<Qwen4ExpModel> = Arc::clone(&self.model);
+        let (c, b): (&Qwen4ExpConfig, &Backend) = (&m.config, &m.backend);
         let end: usize = u.start + kept;
-        let first_rows = |t: &B::Tensor, width: usize| b.slice(t, 0, kept * width);
+        let first_rows = |t: &Tensor, width: usize| b.slice(t, 0, kept * width);
         for ((layer, state), saved) in m.layers.iter().zip(self.states.iter_mut()).zip(u.delta_nets) {
             match (state, saved, &layer.mixer) {
                 (LayerState::DeltaNet(r), Some(saved), Mixer::DeltaNet(w)) => w.restore(b, r, saved, kept)?,
                 (LayerState::Attention { cache, indexer }, None, Mixer::Attention(w)) => {
-                    Qwen4ExpModel::truncate_attention(b, w, cache, indexer.as_mut(), end)?;
+                    Qwen4ExpModel::truncate_attention(b, w, cache, indexer.as_deref_mut(), end)?;
                 }
                 _ => return Err(EngineError::Invalid("a layer's saved state does not match it".into())),
             }
@@ -1296,7 +1284,7 @@ impl<B: Backend> Qwen4ExpSequence<B> {
             (u.ngram, self.ngram_history.as_mut(), m.ngram_shape(), m.layers.iter().find_map(|l| l.ngram.as_ref()))
         {
             *own = history;
-            let input: NgramMixInput<'_, B> = NgramMixInput {
+            let input: NgramMixInput<'_> = NgramMixInput {
                 n: kept,
                 shape,
                 key: &first_rows(&key, c.residual_width())?,
@@ -1306,7 +1294,7 @@ impl<B: Backend> Qwen4ExpSequence<B> {
                 conv_norm: &w.conv_norm,
                 conv: &w.conv,
             };
-            let mut scratch: B::Tensor = first_rows(&hidden, c.residual_width())?;
+            let mut scratch: Tensor = first_rows(&hidden, c.residual_width())?;
             b.ngram_mix(input, own, &mut scratch)?;
         }
         if let Some(mtp) = self.mtp.as_mut().filter(|_| self.drafting) {
@@ -1315,7 +1303,7 @@ impl<B: Backend> Qwen4ExpSequence<B> {
             else {
                 return Err(EngineError::Invalid("the prediction block cannot rewind".into()));
             };
-            Qwen4ExpModel::truncate_attention(b, w, cache, indexer.as_mut(), end)?;
+            Qwen4ExpModel::truncate_attention(b, w, cache, indexer.as_deref_mut(), end)?;
             let wide: usize = c.residual_width();
             mtp.previous = b.slice(&residual, (kept - 1) * wide, wide)?;
         }

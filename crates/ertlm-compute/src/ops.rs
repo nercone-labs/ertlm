@@ -1,8 +1,4 @@
-use ertlm_quant::Dot;
-
-use crate::operands::Activation;
-
-/// Element-wise and per-vector operations of transformer layers.
+/// Arithmetic of the host on values of its own: scores, logits and copies.
 pub struct Ops;
 
 impl Ops {
@@ -12,73 +8,6 @@ impl Ops {
     pub const EXP_MAX: f32 = 88.37626;
     const LN2_HIGH: f32 = 0.693_359_4;
     const LN2_LOW: f32 = -2.121_944_4e-4;
-
-    /// Attention over half-precision cache rows with an optional sink logit.
-    /// Keep a running softmax and numerator, processing tiles of cache rows
-    /// so scratch space does not grow with the context length.
-    pub fn attention_f16<'a>(
-        dot: &Dot,
-        query: &[f32],
-        rows: impl Iterator<Item = (&'a [half::f16], &'a [half::f16])>,
-        sink: Option<f32>,
-        out: &mut [f32],
-    ) {
-        const TILE: usize = 64;
-        let scale: f32 = (query.len() as f32).sqrt().recip();
-        let mut rows = rows;
-        let mut max: f32 = sink.unwrap_or(f32::NEG_INFINITY);
-        let mut total: f32 = match sink {
-            None | Some(f32::NEG_INFINITY) => 0.0,
-            Some(s) if s.is_finite() => 1.0,
-            Some(_) => f32::NAN,
-        };
-        let mut tile: [(&[half::f16], f32); TILE] = [(&[], 0.0); TILE];
-        let mut seen: bool = false;
-        out.fill(0.0);
-        loop {
-            let mut count: usize = 0;
-            let mut next_max: f32 = max;
-            for slot in &mut tile {
-                let Some((key, value)) = rows.next() else { break };
-                let score: f32 = dot.f32_f16(query, key) * scale;
-                next_max = next_max.max(score);
-                *slot = (value, score);
-                count += 1;
-            }
-            if count == 0 {
-                break;
-            }
-            seen = true;
-            // A leading tile containing only masked logits has no mass.
-            // Avoid -inf - -inf before a later tile supplies a finite maximum.
-            if next_max == f32::NEG_INFINITY {
-                if tile[..count].iter().any(|(_, score)| score.is_nan()) {
-                    out.fill(f32::NAN);
-                    return;
-                }
-                continue;
-            }
-            if next_max > max {
-                let rescale: f32 = (max - next_max).exp();
-                total *= rescale;
-                out.iter_mut().for_each(|v| *v *= rescale);
-                max = next_max;
-            }
-            // (The tile's weights in one loop, which the compiler makes
-            // several at a time, then each row's values.)
-            let mut weights: [f32; TILE] = [0.0; TILE];
-            for (weight, (_, score)) in weights.iter_mut().zip(&tile[..count]) {
-                *weight = Ops::exp(*score - max);
-            }
-            for (weight, (v, _)) in weights.iter().zip(&tile[..count]) {
-                total += *weight;
-                Dot::axpy_f16(out, *weight, v);
-            }
-        }
-        if seen {
-            out.iter_mut().for_each(|v| *v /= total);
-        }
-    }
 
     /// `target.copy_from_slice(source)` for data that will not be read again
     /// soon (copies into memory a device reads): with AVX2, through stores
@@ -115,37 +44,6 @@ impl Ops {
         }
         let tail: usize = head + body * 32;
         target[tail..].copy_from_slice(&source[tail..]);
-    }
-
-    /// `out = x / rms(x) * w`, with `rms(x) = sqrt(mean(x²) + eps)`.
-    pub fn rms_norm(x: &[f32], w: &[f32], eps: f32, out: &mut [f32]) {
-        let scale: f32 = Ops::rms_scale(x, eps);
-        for ((o, v), g) in out.iter_mut().zip(x).zip(w) {
-            *o = v * scale * g;
-        }
-    }
-
-    /// `x = x / rms(x) * w` in place.
-    pub fn rms_norm_in_place(x: &mut [f32], w: &[f32], eps: f32) {
-        let scale: f32 = Ops::rms_scale(x, eps);
-        for (v, g) in x.iter_mut().zip(w) {
-            *v = *v * scale * g;
-        }
-    }
-
-    /// `1 / sqrt(mean(x²) + eps)`, accumulated in `f64`.
-    pub fn rms_scale(x: &[f32], eps: f32) -> f32 {
-        let sum: f64 = x.iter().map(|v| (*v as f64) * (*v as f64)).sum();
-        (1.0 / (sum / x.len() as f64 + eps as f64).sqrt()) as f32
-    }
-
-    /// `x = x / sqrt(sum(x²) + eps)`.
-    pub fn l2_normalize(x: &mut [f32], eps: f32) {
-        let sum: f64 = x.iter().map(|v| (*v as f64) * (*v as f64)).sum();
-        let scale: f32 = (1.0 / (sum + eps as f64).sqrt()) as f32;
-        for v in x.iter_mut() {
-            *v *= scale;
-        }
     }
 
     /// `e^x` to within 2e-7 of its value, written with operations a compiler
@@ -195,44 +93,9 @@ impl Ops {
         1.0 / (1.0 + Ops::exp(-x))
     }
 
-    #[inline(always)]
-    pub fn silu(x: f32) -> f32 {
-        x * Ops::sigmoid(x)
-    }
-
-    /// `f(x)` for an [`Activation`].
-    pub fn activate(x: f32, f: Activation) -> f32 {
-        match f {
-            Activation::Identity => x,
-            Activation::SiLU => Ops::silu(x),
-            Activation::Sigmoid => Ops::sigmoid(x),
-        }
-    }
-
-    /// `sign(x) * sqrt(max(|x|, 1e-6))`, with `sign(0) = 0`.
-    pub fn signed_sqrt(x: f32) -> f32 {
-        if x == 0.0 { 0.0 } else { x.signum() * x.abs().max(1e-6).sqrt() }
-    }
-
     /// `ln(1 + e^x)`, without overflow for large `x` (the same cut-off as PyTorch).
     pub fn softplus(x: f32) -> f32 {
         if x > 20.0 { x } else { x.exp().ln_1p() }
-    }
-
-    /// `gate = silu(gate) * up`, the gated unit of a SwiGLU feed-forward block.
-    pub fn swiglu(gate: &mut [f32], up: &[f32]) {
-        for (g, u) in gate.iter_mut().zip(up) {
-            *g = Ops::silu(*g) * u;
-        }
-    }
-
-    /// [`Ops::swiglu`] with DeepSeek V4's limit: `silu(min(gate, limit)) * clamp(up, -limit, limit)`.
-    pub fn swiglu_limited(gate: &mut [f32], up: &[f32], limit: f32) {
-        for (g, u) in gate.iter_mut().zip(up) {
-            // (`min` would hide a NaN.)
-            let gate: f32 = if *g > limit { limit } else { *g };
-            *g = Ops::silu(gate) * u.clamp(-limit, limit);
-        }
     }
 
     /// Softmax in place; returns nothing for an empty slice.

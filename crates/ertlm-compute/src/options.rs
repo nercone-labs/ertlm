@@ -2,7 +2,7 @@ use std::path::PathBuf;
 
 use ertlm_device::KVType;
 
-/// How a [`DeviceBackend`](super::DeviceBackend) places and stores what a model needs.
+/// How a [`Backend`](crate::Backend) places, stores and computes what a model needs.
 #[derive(Clone, Debug)]
 pub struct DeviceOptions {
     /// Bytes of GPU memory kept free for caches and work buffers when
@@ -57,6 +57,11 @@ pub struct DeviceOptions {
     pub prefill_tokens: Option<usize>,
     /// The most bytes of the GPU's memory to take. `None` takes what is free.
     pub memory: Option<usize>,
+    /// Threads of the processor (`None`: as many as it runs at once).
+    pub threads: Option<usize>,
+    /// Never round the inputs of the processor's products to eight bits, which it
+    /// does for a few tokens because it is several times as fast.
+    pub exact: bool,
     /// A directory for the kernels compiled for HIP, so that later runs need
     /// not compile them again. `None` writes nothing.
     pub cache: Option<PathBuf>,
@@ -125,6 +130,8 @@ impl Default for DeviceOptions {
             kv_positions: None,
             prefill_tokens: None,
             memory: None,
+            threads: None,
+            exact: false,
             cache: None,
             in_place: true,
             expert_limit: None,

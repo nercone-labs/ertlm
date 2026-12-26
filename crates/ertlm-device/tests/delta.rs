@@ -13,7 +13,9 @@ use ertlm_device::{DeltaNetArguments, DeltaNetShape, Device, DeviceBuffer, GateA
 #[test]
 fn two_token_delta_checkpoints_match_separate_steps() {
     Fixture::each(|device| {
-        for (dim, vd, taps) in [(8, 7, 1), (16, 17, 2), (32, 31, 3), (64, 128, 4), (128, 128, 4), (256, 13, 6)] {
+        for (dim, vd, taps) in
+            [(8, 7, 1), (16, 17, 2), (32, 31, 3), (64, 128, 4), (128, 128, 4), (256, 13, 6), (12, 9, 3), (96, 40, 4)]
+        {
             let (kh, vh) = (2, 4);
             let width = kh * dim * 2 + vh * vd;
             let hist = (taps - 1) * width;
@@ -29,6 +31,8 @@ fn two_token_delta_checkpoints_match_separate_steps() {
                     key_dim: dim,
                     value_dim: vd,
                     conv_kernel: taps,
+                    updates: 1,
+                    decay_min: None,
                     eps: 1e-6,
                     gate: if taps % 2 == 0 { GateActivation::Sigmoid } else { GateActivation::SiLU },
                 },
@@ -81,6 +85,7 @@ fn delta_net_in_chunks_equals_token_by_token() {
         delta_net_in_chunks(device, [2, 4, 128, 128], 4, 100);
         delta_net_in_chunks(device, [1, 3, 64, 96], 3, 37);
         delta_net_in_chunks(device, [2, 2, 32, 200], 2, 64);
+        delta_net_in_chunks(device, [1, 2, 48, 33], 3, 40);
     });
 }
 
@@ -118,6 +123,8 @@ fn delta_net_in_chunks(device: &Arc<Device>, sizes: [usize; 4], taps: usize, n: 
                 key_dim,
                 value_dim,
                 conv_kernel: taps,
+                updates: 1,
+                decay_min: None,
                 eps: 1e-6,
                 gate: GateActivation::Sigmoid,
             },
@@ -149,4 +156,101 @@ fn delta_net_in_chunks(device: &Arc<Device>, sizes: [usize; 4], taps: usize, n: 
     assert!(worst(&all, &one) < 1e-4, "outputs differ by {}", worst(&all, &one));
     assert!(worst(&sa, &sb) < 1e-4, "states differ by {}", worst(&sa, &sb));
     assert!(worst(&ha, &hb) == 0.0, "histories differ");
+}
+
+/// Several updates for each token, bounded decays and a norm after the gate
+/// (Gated DeltaProduct), against the definition in f64, in one call and two.
+#[test]
+fn delta_products_equal_their_definition() {
+    Fixture::each(|device| {
+        let (heads, d, vd, taps, updates, n) = (3usize, 16usize, 12usize, 4usize, 3usize, 7usize);
+        let shape = DeltaNetShape {
+            key_heads: heads,
+            value_heads: heads,
+            key_dim: d,
+            value_dim: vd,
+            conv_kernel: taps,
+            updates,
+            decay_min: Some(-0.4),
+            eps: 1e-5,
+            gate: GateActivation::SiLUFirst,
+        };
+        let channels = shape.channels();
+        assert_eq!(channels, heads * (d + updates * (d + vd)));
+        let wide = |values: &[f32]| -> Vec<f64> { values.iter().map(|v| f64::from(*v)).collect() };
+        let make = |length: usize, seed: u64| Fixture::random(length, seed);
+        let (qkv, z) = (make(n * channels, 1), make(n * heads * vd, 2));
+        let (alpha, beta) = (make(n * heads, 3), make(n * heads * updates, 4));
+        let a: Vec<f32> = make(heads, 5).iter().map(|v| -v.abs()).collect();
+        let (bias, norm, conv) = (make(heads, 6), make(heads * vd, 7), make(taps * channels, 8));
+        let (history, state) = (make((taps - 1) * channels, 9), make(heads * d * vd, 10));
+
+        let silu = |x: f64| x / (1.0 + (-x).exp());
+        let mut memory = wide(&state);
+        let mut expected: Vec<f64> = Vec::new();
+        let inputs = [wide(&history), wide(&qkv)].concat();
+        for t in 0..n {
+            let mut row: Vec<f64> = (0..channels)
+                .map(|c| {
+                    silu((0..taps).map(|j| inputs[(t + j) * channels + c] * f64::from(conv[j * channels + c])).sum())
+                })
+                .collect();
+            for head in row[..(1 + updates) * heads * d].chunks_mut(d) {
+                let length = (head.iter().map(|v| v * v).sum::<f64>() + 1e-6).sqrt();
+                head.iter_mut().for_each(|v| *v /= length);
+            }
+            for h in 0..heads {
+                let decay = f64::from(a[h]) * (f64::from(alpha[t * heads + h]) + f64::from(bias[h])).exp().ln_1p();
+                let own = &mut memory[h * d * vd..][..d * vd];
+                own.iter_mut().for_each(|v| *v *= decay.clamp(-0.4, 0.0).exp());
+                for update in 0..updates {
+                    let of = update * heads + h;
+                    let key = &row[(heads + of) * d..][..d];
+                    let value = &row[(1 + updates) * heads * d + of * vd..][..vd];
+                    let weight = 1.0 / (1.0 + (-f64::from(beta[t * heads * updates + of])).exp());
+                    for c in 0..vd {
+                        let seen: f64 = (0..d).map(|r| key[r] * own[r * vd + c]).sum();
+                        (0..d).for_each(|r| own[r * vd + c] += key[r] * (value[c] - seen) * weight);
+                    }
+                }
+                let gated: Vec<f64> = (0..vd)
+                    .map(|c| {
+                        let sum: f64 = (0..d).map(|r| row[h * d + r] * own[r * vd + c]).sum();
+                        sum / (d as f64).sqrt() * silu(f64::from(z[(t * heads + h) * vd + c]))
+                    })
+                    .collect();
+                let scale = (gated.iter().map(|v| v * v).sum::<f64>() / vd as f64 + 1e-5).sqrt().recip();
+                expected.extend(gated.iter().zip(&norm[h * vd..]).map(|(v, w)| v * scale * f64::from(*w)));
+            }
+        }
+
+        let up = |values: &[f32]| device.upload_f32(values).unwrap();
+        let (conv, a, bias, norm) = (up(&conv), up(&a), up(&bias), up(&norm));
+        for cut in [0, 3] {
+            let (mut history, mut state) = (up(&history), up(&state));
+            let mut got = Vec::new();
+            for (from, to) in [(0, cut), (cut, n)].into_iter().filter(|(from, to)| to > from) {
+                let part = |values: &[f32]| up(&values[from * values.len() / n..to * values.len() / n]);
+                let (qkv, z, alpha, beta) = (part(&qkv), part(&z), part(&alpha), part(&beta));
+                let arguments = DeltaNetArguments {
+                    n: to - from,
+                    shape,
+                    qkv: &qkv,
+                    z: &z,
+                    alpha: &alpha,
+                    beta: &beta,
+                    conv: &conv,
+                    a: &a,
+                    dt_bias: &bias,
+                    norm: &norm,
+                };
+                let mut out = device.alloc((to - from) * heads * vd * 4).unwrap();
+                device.delta_net(arguments, &mut history, &mut state, &mut out, None).unwrap();
+                got.extend(out.download_f32((to - from) * heads * vd).unwrap());
+            }
+            for (i, (got, expected)) in got.iter().zip(&expected).enumerate() {
+                assert!((f64::from(*got) - expected).abs() < 1e-4, "cut {cut} value {i}: {got} for {expected}");
+            }
+        }
+    });
 }

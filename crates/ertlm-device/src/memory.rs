@@ -670,7 +670,9 @@ impl Device {
 
     fn host_memory(&self, bytes: usize, location: MemoryLocation) -> Result<HostMemory, DeviceError> {
         let buffer = self.driver.buffer_in::<u8>(bytes, location)?;
-        let counted = self.info().unified_memory.then(|| Counted::new(&self.account, bytes));
+        // (On a card this is its own memory where the host can write to that.)
+        let is_own = self.info().unified_memory || location == MemoryLocation::DeviceWrite;
+        let counted = is_own.then(|| Counted::new(&self.account, bytes));
         Ok(HostMemory { buffer, counted })
     }
 
@@ -730,7 +732,8 @@ impl Device {
             // SAFETY: whole pages of the caller's mapping, which stays valid
             // for as long as the registration holds the range.
             let memory = unsafe { self.driver.import(NonNull::slice_from_raw_parts(pointer, end - start)) }?;
-            let counted = unified.then(|| Counted::new(&self.account, end - start));
+            // (The processor pages a file in and out as it likes.)
+            let counted = (unified && !self.is_processor()).then(|| Counted::new(&self.account, end - start));
             let range = Arc::new(ImportedRange { start, end, memory, _counted: counted, _owner: owner.clone() });
             imported.push(Arc::downgrade(&range));
             ranges.push(range);
@@ -906,8 +909,8 @@ impl Device {
             let group = &pieces[first..first + count];
             let slot = stream.next;
             if slot == stream.parts.len() {
-                // (Only written by the host, which such memory is fastest for.)
-                let memory = self.host_memory(Device::STREAM_PART, MemoryLocation::HostWrite)?;
+                // (Only written by the host.)
+                let memory = self.host_memory(Device::STREAM_PART, MemoryLocation::DeviceWrite)?;
                 stream.parts.push((memory, None));
             }
             stream.next = (slot + 1) % Stream::PARTS;
@@ -1187,7 +1190,7 @@ impl DeviceBuffer {
         for (i, chunk) in data.chunks(Staging::PART).enumerate() {
             let slot = staging.next;
             if slot == staging.parts.len() {
-                let memory = self.device.host_memory(Staging::PART, MemoryLocation::HostWrite)?;
+                let memory = self.device.host_memory(Staging::PART, MemoryLocation::DeviceWrite)?;
                 staging.parts.push((memory, None));
             }
             staging.next = (slot + 1) % Staging::PARTS;

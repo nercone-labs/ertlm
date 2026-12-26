@@ -58,21 +58,6 @@ fn every_type_decodes_like_ggml() {
 }
 
 #[test]
-fn row_dot_equals_decoded_dot() {
-    let dot: ertlm_quant::Dot = ertlm_quant::Dot::default();
-    for record in Record::all() {
-        if record.expected.iter().any(|v: &f32| !v.is_finite()) {
-            continue;
-        }
-        let x: Vec<f32> = (0..record.expected.len()).map(|i: usize| ((i * 7919) % 97) as f32 / 97.0 - 0.5).collect();
-        let want: f64 = record.expected.iter().zip(&x).map(|(a, b)| *a as f64 * *b as f64).sum();
-        let got: f32 = dot.row(record.element_type, &record.blocks, &x);
-        let scale: f64 = record.expected.iter().zip(&x).map(|(a, b)| (*a as f64 * *b as f64).abs()).sum::<f64>();
-        assert!((got as f64 - want).abs() <= 1e-5 * scale.max(1e-30), "{}: {got} vs {want}", record.element_type);
-    }
-}
-
-#[test]
 fn float_rows_decode_as_their_elements_do() {
     // Rows longer than any internal tile, with every kind of value.
     let values: Vec<f32> = (0..1000)

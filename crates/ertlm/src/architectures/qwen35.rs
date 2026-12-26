@@ -15,7 +15,7 @@
 use std::sync::Arc;
 
 use ertlm_compute::operands::{AttentionInput, AttentionShape, DeltaNetShape, GateActivation, HeadLayout};
-use ertlm_compute::{Backend, ComputeError, Matrix, Rope, Yarn};
+use ertlm_compute::{Backend, ComputeError, Matrix, PagedKV, RecurrentState, Rope, Tensor, Weight, Yarn};
 
 use super::delta::{DeltaNetWeights, DeltaUndo};
 use crate::errors::EngineError;
@@ -51,58 +51,58 @@ pub struct Qwen35Config {
     pub recurrent: Vec<bool>,
 }
 
-struct AttentionWeights<B: Backend> {
+struct AttentionWeights {
     /// Per head: the query, then the output gate (`2 * head_dim` rows).
-    query_gate: B::Weight,
-    key: B::Weight,
-    value: B::Weight,
-    output: B::Weight,
-    query_norm: B::Tensor,
-    key_norm: B::Tensor,
+    query_gate: Weight,
+    key: Weight,
+    value: Weight,
+    output: Weight,
+    query_norm: Tensor,
+    key_norm: Tensor,
 }
 
-enum Mixer<B: Backend> {
-    Attention(AttentionWeights<B>),
-    DeltaNet(DeltaNetWeights<B>),
+enum Mixer {
+    Attention(Box<AttentionWeights>),
+    DeltaNet(Box<DeltaNetWeights>),
 }
 
-struct Layer<B: Backend> {
-    input_norm: B::Tensor,
-    mixer: Mixer<B>,
-    post_norm: B::Tensor,
-    ffn_gate: B::Weight,
-    ffn_up: B::Weight,
-    ffn_down: B::Weight,
+struct Layer {
+    input_norm: Tensor,
+    mixer: Mixer,
+    post_norm: Tensor,
+    ffn_gate: Weight,
+    ffn_up: Weight,
+    ffn_down: Weight,
 }
 
 /// A loaded `qwen35` model on a backend.
-pub struct Qwen35Model<B: Backend> {
+pub struct Qwen35Model {
     config: Qwen35Config,
     info: ModelInfo,
-    backend: Arc<B>,
+    backend: Arc<Backend>,
     /// The embedding table stays in the model file: a forward pass decodes
     /// only the rows of its tokens.
     embedding: Matrix,
-    layers: Vec<Layer<B>>,
-    output_norm: B::Tensor,
-    output: B::Weight,
+    layers: Vec<Layer>,
+    output_norm: Tensor,
+    output: Weight,
     rope: Rope,
 }
 
-enum LayerState<B: Backend> {
-    Attention(B::KVCache),
-    DeltaNet(B::RecurrentState),
+enum LayerState {
+    Attention(PagedKV),
+    DeltaNet(RecurrentState),
 }
 
-struct Undo<B: Backend> {
+struct Undo {
     start: usize,
-    layers: Vec<Option<DeltaUndo<B>>>,
+    layers: Vec<Option<DeltaUndo>>,
 }
 
 /// One token sequence run through a [`Qwen35Model`].
-pub struct Qwen35Sequence<B: Backend> {
-    model: Arc<Qwen35Model<B>>,
-    states: Vec<LayerState<B>>,
+pub struct Qwen35Sequence {
+    model: Arc<Qwen35Model>,
+    states: Vec<LayerState>,
     length: usize,
     capacity: usize,
     /// Set when a forward pass failed part-way: some layers' states then
@@ -110,7 +110,7 @@ pub struct Qwen35Sequence<B: Backend> {
     broken: bool,
     /// Whether the running forward pass has begun changing states.
     states_touched: bool,
-    undo: Option<Undo<B>>,
+    undo: Option<Undo>,
 }
 
 impl Qwen35Config {
@@ -233,6 +233,8 @@ impl Qwen35Config {
 
     fn delta_net_shape(&self) -> DeltaNetShape {
         DeltaNetShape {
+            updates: 1,
+            decay_min: None,
             key_heads: self.key_heads,
             value_heads: self.value_heads,
             key_dim: self.key_dim,
@@ -249,10 +251,10 @@ impl Qwen35Config {
     }
 }
 
-impl<B: Backend> Qwen35Model<B> {
+impl Qwen35Model {
     /// Load the model's weights onto `backend`.
-    pub fn load(weights: &Weights, backend: Arc<B>) -> Result<Qwen35Model<B>, EngineError> {
-        let vector = |name: &str, shape: &[usize]| -> Result<B::Tensor, EngineError> {
+    pub fn load(weights: &Weights, backend: Arc<Backend>) -> Result<Qwen35Model, EngineError> {
+        let vector = |name: &str, shape: &[usize]| -> Result<Tensor, EngineError> {
             Ok(backend.tensor(&weights.vector(name, shape)?)?)
         };
         let c: Qwen35Config = Qwen35Config::from_weights(weights)?;
@@ -272,17 +274,17 @@ impl<B: Backend> Qwen35Model<B> {
                     .is_some_and(|i| i < c.layers),
             }
         }))?;
-        let matrix = |name: &str, columns: usize, rows: usize| -> Result<B::Weight, EngineError> {
+        let matrix = |name: &str, columns: usize, rows: usize| -> Result<Weight, EngineError> {
             Ok(load(&weights.matrix(name, columns, rows)?)?)
         };
         // Place the largest projection while a contiguous allocation remains.
         let output = if separate { matrix("output.weight", h, c.vocabulary)? } else { load(&embedding)? };
-        let mut layers: Vec<Layer<B>> = Vec::with_capacity(c.layers);
+        let mut layers: Vec<Layer> = Vec::with_capacity(c.layers);
         for i in 0..c.layers {
             let name = |s: &str| format!("blk.{i}.{s}");
-            let mixer: Mixer<B> = if c.recurrent[i] {
+            let mixer: Mixer = if c.recurrent[i] {
                 let inner: usize = c.value_heads * c.value_dim;
-                Mixer::DeltaNet(DeltaNetWeights {
+                Mixer::DeltaNet(Box::new(DeltaNetWeights {
                     shape: c.delta_net_shape(),
                     hidden: h,
                     qkv: matrix(&name("attn_qkv.weight"), h, c.conv_channels())?,
@@ -302,16 +304,16 @@ impl<B: Backend> Qwen35Model<B> {
                     })?,
                     norm: vector(&name("ssm_norm.weight"), &[c.value_dim])?,
                     output: matrix(&name("ssm_out.weight"), inner, h)?,
-                })
+                }))
             } else {
-                Mixer::Attention(AttentionWeights {
+                Mixer::Attention(Box::new(AttentionWeights {
                     query_gate: matrix(&name("attn_q.weight"), h, 2 * c.heads * c.head_dim)?,
                     key: matrix(&name("attn_k.weight"), h, c.kv_heads * c.head_dim)?,
                     value: matrix(&name("attn_v.weight"), h, c.kv_heads * c.head_dim)?,
                     output: matrix(&name("attn_output.weight"), c.heads * c.head_dim, h)?,
                     query_norm: vector(&name("attn_q_norm.weight"), &[c.head_dim])?,
                     key_norm: vector(&name("attn_k_norm.weight"), &[c.head_dim])?,
-                })
+                }))
             };
             layers.push(Layer {
                 input_norm: vector(&name("attn_norm.weight"), &[h])?,
@@ -355,34 +357,34 @@ impl<B: Backend> Qwen35Model<B> {
 
     fn attention(
         &self,
-        w: &AttentionWeights<B>,
-        x: &B::Tensor,
+        w: &AttentionWeights,
+        x: &Tensor,
         n: usize,
         start: usize,
-        cache: &mut B::KVCache,
-        y: &mut B::Tensor,
+        cache: &mut PagedKV,
+        y: &mut Tensor,
     ) -> Result<(), EngineError> {
         let c: &Qwen35Config = &self.config;
-        let b: &B = &self.backend;
+        let b: &Backend = &self.backend;
         let (hd, heads, kv_heads) = (c.head_dim, c.heads, c.kv_heads);
-        let mut query_gate: B::Tensor = b.output(n * 2 * heads * hd)?;
-        let mut keys: B::Tensor = b.output(n * kv_heads * hd)?;
-        let mut values: B::Tensor = b.output(n * kv_heads * hd)?;
+        let mut query_gate: Tensor = b.output(n * 2 * heads * hd)?;
+        let mut keys: Tensor = b.output(n * kv_heads * hd)?;
+        let mut values: Tensor = b.output(n * kv_heads * hd)?;
         b.matmuls(x, n, &mut [(&w.query_gate, &mut query_gate), (&w.key, &mut keys), (&w.value, &mut values)])?;
         let queries: HeadLayout = HeadLayout { n, heads, row: 2 * heads * hd, stride: 2 * hd, offset: 0, width: hd };
         b.head_norm_rope(&mut query_gate, queries, &w.query_norm, c.eps, &self.rope, start)?;
         let key_heads: HeadLayout =
             HeadLayout { n, heads: kv_heads, row: kv_heads * hd, stride: hd, offset: 0, width: hd };
         b.head_norm_rope(&mut keys, key_heads, &w.key_norm, c.eps, &self.rope, start)?;
-        let mut out: B::Tensor = b.output(n * heads * hd)?;
+        let mut out: Tensor = b.output(n * heads * hd)?;
         let shape: AttentionShape = AttentionShape { n, start, heads, kv_heads, head_dim: hd };
-        let input: AttentionInput<'_, B> =
+        let input: AttentionInput<'_> =
             AttentionInput { shape, query_gate: &query_gate, keys: &keys, values: &values, selection: None };
         b.gated_attention(input, cache, &mut out)?;
         Ok(b.matmuls(&out, n, &mut [(&w.output, y)])?)
     }
 
-    fn new_state(&self, layer: &Layer<B>) -> Result<LayerState<B>, EngineError> {
+    fn new_state(&self, layer: &Layer) -> Result<LayerState, EngineError> {
         let c: &Qwen35Config = &self.config;
         Ok(match layer.mixer {
             Mixer::Attention(_) => LayerState::Attention(self.backend.kv_cache(c.kv_heads * c.head_dim)?),
@@ -391,7 +393,7 @@ impl<B: Backend> Qwen35Model<B> {
     }
 }
 
-impl<B: Backend> Model for Qwen35Model<B> {
+impl Model for Qwen35Model {
     fn info(&self) -> &ModelInfo {
         &self.info
     }
@@ -400,7 +402,7 @@ impl<B: Backend> Model for Qwen35Model<B> {
         if self.config.conv_kernel == 0 {
             return Err(EngineError::Invalid("convolution kernel of size 0".into()));
         }
-        let states: Vec<LayerState<B>> = self.layers.iter().map(|l| self.new_state(l)).collect::<Result<_, _>>()?;
+        let states: Vec<LayerState> = self.layers.iter().map(|l| self.new_state(l)).collect::<Result<_, _>>()?;
         Ok(Box::new(Qwen35Sequence {
             model: self,
             states,
@@ -413,7 +415,7 @@ impl<B: Backend> Model for Qwen35Model<B> {
     }
 }
 
-impl<B: Backend> Sequence for Qwen35Sequence<B> {
+impl Sequence for Qwen35Sequence {
     fn len(&self) -> usize {
         self.length
     }
@@ -426,11 +428,11 @@ impl<B: Backend> Sequence for Qwen35Sequence<B> {
         if self.broken {
             return Err(EngineError::Invalid("the sequence failed earlier and cannot be copied".into()));
         }
-        let b: &B = &self.model.backend;
-        let states: Vec<LayerState<B>> = self
+        let b: &Backend = &self.model.backend;
+        let states: Vec<LayerState> = self
             .states
             .iter()
-            .map(|s| -> Result<LayerState<B>, EngineError> {
+            .map(|s| -> Result<LayerState, EngineError> {
                 Ok(match s {
                     LayerState::Attention(c) => LayerState::Attention(b.fork_kv_cache(c)?),
                     LayerState::DeltaNet(r) => LayerState::DeltaNet(b.park_recurrent_state(r)?),
@@ -496,7 +498,7 @@ impl<B: Backend> Sequence for Qwen35Sequence<B> {
             // A partially applied restore cannot be consumed or copied.
             self.broken = true;
             let end = undo.start + kept;
-            let b: &B = &self.model.backend;
+            let b: &Backend = &self.model.backend;
             for ((layer, state), saved) in self.model.layers.iter().zip(&mut self.states).zip(undo.layers) {
                 match (&layer.mixer, state, saved) {
                     (Mixer::DeltaNet(w), LayerState::DeltaNet(r), Some(saved)) => w.restore(b, r, saved, kept)?,
@@ -511,7 +513,7 @@ impl<B: Backend> Sequence for Qwen35Sequence<B> {
     }
 }
 
-impl<B: Backend> Qwen35Sequence<B> {
+impl Qwen35Sequence {
     fn consume(&mut self, tokens: &[u32], output: LogitRows<'_>, record: bool) -> Result<Vec<Vec<f32>>, EngineError> {
         if self.broken {
             return Err(EngineError::Invalid("the sequence failed earlier and cannot continue".into()));
@@ -527,16 +529,15 @@ impl<B: Backend> Qwen35Sequence<B> {
     }
 }
 
-impl<B: Backend> Qwen35Sequence<B> {
+impl Qwen35Sequence {
     /// Consume the tokens and project just the requested rows.
     fn run(&mut self, tokens: &[u32], output: LogitRows<'_>, record: bool) -> Result<Vec<Vec<f32>>, EngineError> {
-        let m: &Qwen35Model<B> = &self.model;
+        let m: &Qwen35Model = &self.model;
         let c: &Qwen35Config = &m.config;
-        let b: &B = &m.backend;
+        let b: &Backend = &m.backend;
         let n = crate::model::check_batch(tokens, self.length, self.capacity, c.vocabulary)?;
         let h = c.hidden;
-        let embedded = crate::model::embeddings(b.host_kernels(), &m.embedding, tokens, 1)?;
-        let mut x = b.tensor_owned(embedded)?;
+        let mut x = b.embeddings(&m.embedding, tokens, 1)?;
         let mut undo = if record {
             let mut layers = Vec::new();
             layers
@@ -592,7 +593,7 @@ impl<B: Backend> Qwen35Sequence<B> {
             b.output(rows * h)?
         };
         b.rms_norm(&last, &m.output_norm, c.eps, &mut final_norm)?;
-        let mut logits: B::Tensor = b.output(rows * c.vocabulary)?;
+        let mut logits: Tensor = b.output(rows * c.vocabulary)?;
         b.matmuls(&final_norm, rows, &mut [(&m.output, &mut logits)])?;
         let result = output.finish(b, logits, c.vocabulary)?;
         self.undo = undo;

@@ -2,45 +2,45 @@
 //! A rejected suffix never requires another pass through the large weight
 //! matrices. Replay uses only the saved inputs of the recurrence.
 
-use ertlm_compute::Backend;
 use ertlm_compute::operands::{DeltaNetInput, DeltaNetShape};
+use ertlm_compute::{Backend, RecurrentState, Tensor, Weight};
 
 use crate::errors::EngineError;
 
 /// Weights of one Gated DeltaNet mixer, including the output projection.
-pub struct DeltaNetWeights<B: Backend> {
+pub struct DeltaNetWeights {
     pub shape: DeltaNetShape,
     pub hidden: usize,
-    pub qkv: B::Weight,
-    pub gate: B::Weight,
-    pub alpha: B::Weight,
-    pub beta: B::Weight,
+    pub qkv: Weight,
+    pub gate: Weight,
+    pub alpha: Weight,
+    pub beta: Weight,
     /// Negative exponential of the log decay, per value head.
-    pub a: B::Tensor,
-    pub dt_bias: B::Tensor,
+    pub a: Tensor,
+    pub dt_bias: Tensor,
     /// Tap-major, oldest first.
-    pub conv: B::Tensor,
-    pub norm: B::Tensor,
-    pub output: B::Weight,
+    pub conv: Tensor,
+    pub norm: Tensor,
+    pub output: Weight,
 }
 
-struct Inputs<B: Backend> {
-    qkv: B::Tensor,
-    z: B::Tensor,
-    alpha: B::Tensor,
-    beta: B::Tensor,
+struct Inputs {
+    qkv: Tensor,
+    z: Tensor,
+    alpha: Tensor,
+    beta: Tensor,
 }
 
 /// The only shorter prefix of two tokens is the first token. When
 /// available its state is recorded by the forward kernel. Otherwise
 /// save the state before the window and its projected inputs.
-pub(super) struct DeltaUndo<B: Backend> {
-    state: B::RecurrentState,
-    replay: Option<Inputs<B>>,
+pub(super) struct DeltaUndo {
+    state: RecurrentState,
+    replay: Option<Inputs>,
 }
 
-impl<B: Backend> DeltaNetWeights<B> {
-    fn inputs<'a>(&'a self, inputs: &'a Inputs<B>, n: usize) -> DeltaNetInput<'a, B> {
+impl DeltaNetWeights {
+    fn inputs<'a>(&'a self, inputs: &'a Inputs, n: usize) -> DeltaNetInput<'a> {
         DeltaNetInput {
             n,
             shape: self.shape,
@@ -57,19 +57,19 @@ impl<B: Backend> DeltaNetWeights<B> {
 
     pub(super) fn project(
         &self,
-        b: &B,
-        x: &B::Tensor,
+        b: &Backend,
+        x: &Tensor,
         n: usize,
-        state: &mut B::RecurrentState,
-        keep: Option<&mut Option<DeltaUndo<B>>>,
-        y: &mut B::Tensor,
+        state: &mut RecurrentState,
+        keep: Option<&mut Option<DeltaUndo>>,
+        y: &mut Tensor,
     ) -> Result<(), EngineError> {
         let inner = self.shape.value_heads * self.shape.value_dim;
-        let mut inputs = Inputs::<B> {
+        let mut inputs = Inputs {
             qkv: b.output(n * self.shape.channels())?,
             z: b.output(n * inner)?,
             alpha: b.output(n * self.shape.value_heads)?,
-            beta: b.output(n * self.shape.value_heads)?,
+            beta: b.output(n * self.shape.value_heads * self.shape.updates)?,
         };
         let Inputs { qkv, z, alpha, beta } = &mut inputs;
         b.matmuls(x, n, &mut [(&self.qkv, qkv), (&self.gate, z), (&self.alpha, alpha), (&self.beta, beta)])?;
@@ -95,20 +95,20 @@ impl<B: Backend> DeltaNetWeights<B> {
 
     pub(super) fn restore(
         &self,
-        b: &B,
-        state: &mut B::RecurrentState,
-        saved: DeltaUndo<B>,
+        b: &Backend,
+        state: &mut RecurrentState,
+        saved: DeltaUndo,
         kept: usize,
     ) -> Result<(), EngineError> {
         let mut before = saved.state;
         if let Some(inputs) = saved.replay {
             let inner = self.shape.value_heads * self.shape.value_dim;
-            let first = |t: &B::Tensor, width: usize| b.slice(t, 0, kept * width);
+            let first = |t: &Tensor, width: usize| b.slice(t, 0, kept * width);
             let inputs = Inputs {
                 qkv: first(&inputs.qkv, self.shape.channels())?,
                 z: first(&inputs.z, inner)?,
                 alpha: first(&inputs.alpha, self.shape.value_heads)?,
-                beta: first(&inputs.beta, self.shape.value_heads)?,
+                beta: first(&inputs.beta, self.shape.value_heads * self.shape.updates)?,
             };
             let mut out = b.output(kept * inner)?;
             b.delta_net(self.inputs(&inputs, kept), &mut before, &mut out)?;

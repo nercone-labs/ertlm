@@ -11,7 +11,7 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, Mutex};
 
 use ertlm_chat::{ChatFormat, Conversation, JinjaFormat, OutputParser, OutputSyntax, Prompt};
-use ertlm_compute::{AnyBackend, ComputeError, DeviceOptions, HostKernels};
+use ertlm_compute::{Backend, DeviceOptions};
 use ertlm_gguf::{GGUFLimits, GGUFSplit, GGUFValue};
 use ertlm_tokenizer::Tokenizer;
 
@@ -43,8 +43,6 @@ pub struct Engine {
     /// one ran out of memory (see Engine::prefill).
     pass_limit: AtomicUsize,
     device: String,
-    /// Where the model runs: its workers run every step.
-    backend: AnyBackend,
     cache: Mutex<PrefixCache>,
     /// Whether the prefix cache keeps anything.
     caching: bool,
@@ -73,42 +71,10 @@ impl Engine {
         };
         let weights: Weights = Weights::new(Arc::new(split))?.with_overrides(&config.metadata_overrides)?;
         let tokenizer: Tokenizer = Tokenizer::from_gguf(weights.split())?;
-        let threads = config.threads;
-        #[cfg(any(
-            all(target_os = "macos", target_arch = "aarch64"),
-            all(target_os = "linux", target_arch = "x86_64")
-        ))]
-        let threads = if threads == 0
-            && (cfg!(target_os = "macos") || !config.device.is_gpu())
-            && !config.exact
-            && weights.architecture() == "qwen35"
-            && weights.split().tensor_bytes() <= 1 << 30
-        {
-            HostKernels::compact_threads()
-        } else {
-            threads
-        };
-        let kernels: HostKernels = HostKernels::build(threads)
-            .map_err(|e| match e {
-                ComputeError::Device(m) => EngineError::Request(m),
-                e => e.into(),
-            })?
-            .exact(config.exact)
-            .q16(config.cpu_q16);
         let dense: bool = weights.get("expert_count").and_then(GGUFValue::as_u64).is_none_or(|experts| experts == 0);
-        let prefill_chunk: usize = config.prefill_chunk.unwrap_or(match config.device {
-            device if device.is_gpu() && dense => EngineConfig::DEFAULT_PREFILL_CHUNK_DENSE,
-            device if device.is_gpu() => EngineConfig::DEFAULT_PREFILL_CHUNK_GPU,
-            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-            _ if !config.exact
-                && kernels.threads() > 1
-                && weights.architecture() == "qwen35"
-                && weights.split().tensor_bytes() <= 2 << 30 =>
-            {
-                EngineConfig::DEFAULT_PREFILL_CHUNK_APPLE_SMALL
-            }
-            _ => EngineConfig::DEFAULT_PREFILL_CHUNK_CPU,
-        });
+        let default =
+            if dense { EngineConfig::DEFAULT_PREFILL_CHUNK_DENSE } else { EngineConfig::DEFAULT_PREFILL_CHUNK_GPU };
+        let prefill_chunk: usize = config.prefill_chunk.unwrap_or(default);
         // The longest pass: a chunk and a short tail merged into it (see
         // Engine::pass_length), no longer than the context.
         let longest: usize = prefill_chunk.saturating_add(prefill_chunk / 8);
@@ -119,14 +85,14 @@ impl Engine {
         if dense && longest <= DeviceOptions::DENSE_PASS_TOKENS {
             options.reserve.get_or_insert(DeviceOptions::DENSE_RESERVE);
         }
-        let backend: AnyBackend = AnyBackend::open(config.device, kernels, options)?;
-        let prefill_chunk: usize = match &backend {
-            AnyBackend::Device(device) if config.prefill_chunk.is_none() && device.is_unified() => {
-                EngineConfig::DEFAULT_PREFILL_CHUNK_UNIFIED
-            }
-            _ => prefill_chunk,
+        let backend = Arc::new(Backend::open(config.device, options)?);
+        let prefill_chunk: usize = if config.prefill_chunk.is_none() && backend.is_unified() {
+            EngineConfig::DEFAULT_PREFILL_CHUNK_UNIFIED
+        } else {
+            prefill_chunk
         };
-        let model: Arc<dyn Model> = Architectures::load(&weights, &backend)?;
+        let device = backend.name();
+        let model: Arc<dyn Model> = Architectures::load(&weights, backend)?;
         let chat: Option<ChatFormat> = Engine::chat_format(&weights, &tokenizer, config.chat_template.as_deref())?;
         let context_length: usize =
             config.context_length.unwrap_or(model.info().context_length.min(EngineConfig::DEFAULT_CONTEXT));
@@ -141,8 +107,7 @@ impl Engine {
             prefill_chunk,
             chunk_set: config.prefill_chunk.is_some(),
             pass_limit: AtomicUsize::new(usize::MAX),
-            device: backend.name(),
-            backend,
+            device,
             cache: Mutex::new(PrefixCache::new(config.prefix_cache)),
             caching: config.prefix_cache > 0,
             steps: FairLock::new(),
@@ -163,14 +128,6 @@ impl Engine {
         let specials: Vec<String> = t.special_texts().map(str::to_string).collect();
         let jinja: JinjaFormat = JinjaFormat::new(template, specials, &text(t.bos), &text(t.eos))?;
         Ok(Some(ChatFormat::new(jinja, OutputSyntax::for_gguf_pre(pre))))
-    }
-
-    /// Run a step of a sequence on the backend's workers. Their parallel
-    /// loops then start from one of their own threads: handing each loop
-    /// over from this thread and sleeping until it is done costs more than
-    /// many of a single token's loops themselves.
-    fn run<R: Send>(&self, step: impl FnOnce() -> R + Send) -> R {
-        self.backend.host_kernels().install(step)
     }
 
     /// The tokens of the next pass over `left` prompt tokens in passes of

@@ -286,6 +286,8 @@ impl Qwen4ExpConfig {
 
     pub(super) fn delta_net_shape(&self) -> DeltaNetShape {
         DeltaNetShape {
+            updates: 1,
+            decay_min: None,
             key_heads: self.key_heads,
             value_heads: self.value_heads,
             key_dim: self.state_dim,

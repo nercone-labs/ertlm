@@ -1,11 +1,12 @@
 //! Products of weight matrices with activations.
 
+use ertlm_quant::GGMLType;
 use mibri::ir::{Scalar, TileShape};
-use mibri::kernel::{Expr, Float, Tile, Vector, View};
+use mibri::kernel::{Expr, Float, KernelRange, Tile, Vector, View};
 use mibri::prelude::*;
-use mibri::{Buffer, half};
+use mibri::{Buffer, DeviceKind, half};
 
-use crate::blocks::{BlockFormat, Bytes, Run, RunValues};
+use crate::blocks::{BlockFormat, Bytes, CodedInputs, CodedRuns, Grids, Run, RunValues, Share};
 use crate::device::Device;
 use crate::error::{DeviceError, Size};
 use crate::memory::DeviceBuffer;
@@ -17,6 +18,10 @@ pub(crate) struct ProductPlan {
     /// The matrix units' shape, if the device has any the kernels can use.
     pub tile: Option<TileShape>,
     pub lanes: u32,
+    /// How lanes that work together divide the values of weights.
+    pub share: Share,
+    /// Whether inputs may be rounded to eight bits where that is faster.
+    codes_inputs: bool,
     /// Parts along the rows of weights and the tokens. A part is a
     /// subgroup's with matrix units, else an invocation's.
     row_parts: u32,
@@ -34,10 +39,36 @@ impl ProductPlan {
     const SLICE: u32 = 32;
     /// Rows and tokens that an invocation computes without.
     const MICRO: u32 = 4;
+    /// Tiles of tokens that a thread of a processor computes with the rows it
+    /// unpacked, at most.
+    const TOKEN_TILES: u32 = 16;
 
-    pub fn new(device: &mibri::Device) -> ProductPlan {
+    pub fn new(device: &mibri::Device, exact: bool) -> ProductPlan {
         let info = device.info();
         let lanes = info.subgroup_size;
+        let general = ProductPlan::general(lanes, info.max_workgroup_invocations);
+        let tiles = &device.backend().target().tiles;
+        if info.kind == DeviceKind::CPU {
+            // A workgroup is one subgroup, which needs no barriers. (Halves
+            // would only be converted.)
+            let whole = |shape: &&TileShape| {
+                shape.a == Scalar::F32 && shape.b == Scalar::F32 && shape.inner.is_multiple_of(Run::LENGTH as u32)
+            };
+            let share = Share::Values(lanes);
+            return match tiles.iter().find(whole).copied() {
+                Some(tile) => ProductPlan {
+                    tile: Some(tile),
+                    share,
+                    codes_inputs: !exact,
+                    row_parts: 1,
+                    token_parts: 1,
+                    part_rows: tile.columns,
+                    part_tokens: tile.rows * ProductPlan::TOKEN_TILES,
+                    ..general
+                },
+                None => ProductPlan { share, codes_inputs: !exact, ..general },
+            };
+        }
         // Sums of 16 bits would lose too much: only units that add up in f32.
         let usable = |shape: &&TileShape| {
             shape.accumulator == Scalar::F32
@@ -45,14 +76,12 @@ impl ProductPlan {
                 && (shape.a == Scalar::F32 || info.float16)
                 && [shape.rows, shape.inner, shape.columns].iter().all(|n| [8, 16].contains(n))
         };
-        let tiles = &device.backend().target().tiles;
         let tile = tiles.iter().filter(usable).min_by_key(|shape| shape.a.size()).copied();
         if tile.is_some() && 8 * lanes <= info.max_workgroup_invocations {
             let part = ProductPlan::SLICE;
-            let general = ProductPlan::general(lanes, info.max_workgroup_invocations);
             return ProductPlan { tile, row_parts: 1, token_parts: 2, part_rows: part, part_tokens: part, ..general };
         }
-        ProductPlan::general(lanes, info.max_workgroup_invocations)
+        general
     }
 
     fn general(lanes: u32, invocations: u32) -> ProductPlan {
@@ -61,6 +90,8 @@ impl ProductPlan {
         ProductPlan {
             tile: None,
             lanes,
+            share: Share::Runs,
+            codes_inputs: false,
             row_parts: side,
             token_parts: side,
             part_rows: part,
@@ -93,7 +124,53 @@ impl ProductPlan {
 
     /// The plan without matrix units.
     pub fn exact(self) -> ProductPlan {
-        if self.tile.is_some() { ProductPlan::general(self.lanes, self.invocations) } else { self }
+        if self.takes_halves() { ProductPlan::general(self.lanes, self.invocations) } else { self }
+    }
+
+    /// Lanes that compute the products of a row of `columns` values together.
+    pub fn lanes_for_row(&self, columns: usize) -> u32 {
+        match self.share {
+            // As many as the row has runs.
+            Share::Runs => (columns / Run::LENGTH).next_power_of_two().min(self.lanes as usize) as u32,
+            Share::Values(_) | Share::Words => self.lanes,
+        }
+    }
+
+    /// Whether products with few tokens may round their inputs to eight bits.
+    pub fn codes_inputs(&self) -> bool {
+        self.codes_inputs
+    }
+
+    /// How lanes divide the rows of a type in products with few tokens. With
+    /// [`Share::Words`] the inputs are [`Codes`](CodedInputs) too: processors
+    /// multiply integers of eight bits several times as fast as floats.
+    pub fn few_share(&self, format: BlockFormat) -> Share {
+        match self.share {
+            Share::Values(Share::WORDS) if self.codes_inputs && format.is_coded() => Share::Words,
+            share => share,
+        }
+    }
+
+    /// Rows of packed inputs are filled up with zeros to a multiple of this.
+    fn padding(&self) -> u32 {
+        let run = Run::LENGTH as u32;
+        let least = if matches!(self.share, Share::Values(_)) { CodedRuns::VALUES } else { run };
+        self.tile.map_or(run, |tile| tile.inner.max(least))
+    }
+
+    /// Runs of a row that an invocation unpacks at a time: those that eight
+    /// lanes compute the scales of together.
+    fn unpacked_runs(&self, format: BlockFormat) -> u32 {
+        if self.share == Share::Values(8) && self.tile.is_some() && format.is_coded() { 8 } else { 1 }
+    }
+
+    /// From one row of packed inputs of `columns` values to the next.
+    fn stride(&self, columns: Expr<u32>) -> Expr<u32> {
+        match self.padding() {
+            // (The columns are whole runs.)
+            padding if padding == Run::LENGTH as u32 => columns,
+            padding => columns.div_ceil(padding) * padding,
+        }
     }
 
     /// The plan for `tokens` tokens in all: small workgroups where larger
@@ -104,6 +181,10 @@ impl ProductPlan {
     pub fn for_tokens(self, tokens: usize) -> ProductPlan {
         let Some(tile) = self.tile else { return self };
         const SLICE: usize = ProductPlan::SLICE as usize;
+        if self.share != Share::Runs {
+            let tiles = tokens.div_ceil(tile.rows as usize).next_power_of_two().min(ProductPlan::TOKEN_TILES as usize);
+            return ProductPlan { part_tokens: tile.rows * tiles as u32, ..self };
+        }
         match tokens {
             ..17 => ProductPlan { token_parts: 1, part_tokens: 16, ..self },
             17..=SLICE => ProductPlan { token_parts: 1, ..self },
@@ -121,6 +202,9 @@ impl ProductPlan {
 
     /// Columns the kernels unpack at a time.
     pub fn depth(&self, columns: usize, matrices: u32) -> u32 {
+        if self.share != Share::Runs && self.tile.is_some() {
+            return self.padding();
+        }
         // Halves take half the memory of a workgroup.
         if self.takes_halves() && matrices == 1 && columns.is_multiple_of(64) { 64 } else { 32 }
     }
@@ -152,6 +236,8 @@ pub(crate) struct ProductShape {
     /// Where a token's results go: from this value of an output row of so many.
     pub out_at: u32,
     pub out_row: u32,
+    /// The address of the codebooks some types need.
+    pub grids: u64,
 }
 
 /// One matrix of a [`Device::products`]: `out[t, at + r] = weights[r] · x[t]`.
@@ -219,27 +305,29 @@ pub(crate) struct PackedInputs {
     pub halves: bool,
 }
 
-/// Values `run * 32 ..` of the row of `S` that starts at `start`.
-fn input_run<S: Float>(input: View<S>, start: Expr<u32>) -> RunValues {
-    Vector(std::array::from_fn(|i| input.at(start + i as u32).get().cast::<f32>()))
-}
-
 /// The products of some rows of weights with `N` input rows, whose values
-/// are read once for all of them. `share` lanes of a subgroup work together,
-/// and all of them get the results, one vector for each row of weights.
+/// are read once for all of them. `together` lanes of a subgroup compute a
+/// row, and all of them get the results, one vector for each row of weights.
 pub(crate) struct FewProducts<const N: usize> {
     format: BlockFormat,
     columns: Expr<u32>,
-    share: u32,
+    share: Share,
+    together: u32,
 }
 
 impl<const N: usize> FewProducts<N> {
-    pub fn new(format: BlockFormat, columns: Expr<u32>, share: u32) -> FewProducts<N> {
-        FewProducts { format, columns, share }
+    pub fn new(format: BlockFormat, columns: Expr<u32>, share: Share, together: u32) -> FewProducts<N> {
+        FewProducts { format, columns, share, together }
     }
 
-    /// The input rows are those of `x` that start at `starts`. Nothing is
-    /// read unless `needed`.
+    /// Values from one input row to the next.
+    pub fn stride(&self) -> Expr<u32> {
+        if self.share == Share::Words { CodedInputs::stride(self.columns) } else { self.columns }
+    }
+
+    /// The input rows are those of `x` that start at `starts`: with
+    /// [`Share::Words`] as [`CodedInputs`] lays them out. Nothing is read
+    /// unless `needed`.
     pub fn compute(
         &self,
         rows: &[Bytes],
@@ -248,27 +336,91 @@ impl<const N: usize> FewProducts<N> {
         needed: Expr<bool>,
     ) -> Vec<Vector<Expr<f32>, N>> {
         let sums: Vec<_> = rows.iter().map(|_| Flow::variable(Vector::<f32, N>::splat(0.0).constant())).collect();
-        let part = Subgroup::lane() % self.share;
-        let runs = Flow::range::<u32>(part, self.columns / Run::LENGTH as u32).step_by(self.share);
-        Flow::if_then(needed, || {
+        let all = self.columns / Run::LENGTH as u32;
+        let of_runs = |runs: KernelRange<u32>| {
             Flow::for_each(runs, |run: Expr<u32>| {
-                let inputs = starts.map(|start| input_run(x, start + run * Run::LENGTH as u32));
+                let inputs = starts.map(|start| RunValues::load(self.share, x, start + run * Run::LENGTH as u32));
                 for (sum, row) in sums.iter().zip(rows) {
-                    let values = self.format.decode(*row, run);
-                    sum.set(sum.get() + Vector(inputs.map(|input| values.dot(input))));
+                    let values = self.format.decode(*row, run, self.share);
+                    let mut inputs = inputs.iter();
+                    sum.set(sum.get().map(|sum| sum + values.dot(inputs.next().expect("one for each sum"))));
                 }
             });
+        };
+        Flow::if_then(needed, || match self.share {
+            Share::Runs => {
+                of_runs(Flow::range::<u32>(Subgroup::lane() % self.together, all).step_by(self.together));
+            }
+            Share::Values(_) => of_runs(Flow::range::<u32>(0, all)),
+            Share::Words => {
+                let eights = Flow::range::<u32>(0, self.columns.div_ceil(CodedRuns::VALUES));
+                Flow::for_each(eights, |eight: Expr<u32>| {
+                    let inputs = starts.map(|start| CodedInputs { x, start, columns: self.columns, eight });
+                    for (sum, row) in sums.iter().zip(rows) {
+                        let runs = self.format.eight_runs(*row, eight, self.columns, self.share);
+                        let mut inputs = inputs.iter();
+                        sum.set(sum.get().map(|sum| runs.add_dot(sum, inputs.next().expect("one for each sum"))));
+                    }
+                });
+            }
         });
-        sums.iter().map(|sum| sum.get().map(|value| lanes_sum(value, self.share))).collect()
-    }
-
-    /// Lanes that share a row of `columns` values: as many as it has runs.
-    pub fn share(columns: usize, lanes: u32) -> u32 {
-        (columns / Run::LENGTH).next_power_of_two().min(lanes as usize) as u32
+        sums.iter().map(|sum| sum.get().map(|value| lanes_sum(value, self.together))).collect()
     }
 }
 
-/// Few tokens: groups of `share` lanes each compute `together` rows.
+/// The inputs of products with few tokens: as they are, or [`CodedInputs`].
+pub(crate) enum FewInputs<'a> {
+    Plain(&'a DeviceBuffer),
+    Coded(DeviceBuffer),
+}
+
+impl FewInputs<'_> {
+    pub fn floats(&self) -> Result<Buffer<f32>, DeviceError> {
+        match self {
+            FewInputs::Plain(buffer) => buffer.floats(),
+            FewInputs::Coded(buffer) => buffer.floats(),
+        }
+    }
+}
+
+/// Rows of `x` as [`CodedInputs`]: a workgroup for eight runs. `codes` and `out` are
+/// the same memory.
+#[kernel(workgroup = 8)]
+fn code_inputs(x: &[f32], columns: u32, codes: &mut [i8], out: &mut [f32]) {
+    let (eight, row, lane) = (Group::id().x, Group::id().y, Local::index());
+    let start = row * host!(CodedInputs::stride(columns));
+    let runs = host!(CodedInputs::runs(columns));
+    #[unroll]
+    for i in 0u32..8 {
+        let run = eight * 8 + i;
+        let from = run * 32 + lane;
+        let is_there = run < columns / 32;
+        let values: [Expr<f32>; 4] =
+            std::array::from_fn(|i| if is_there { x.at(row * columns + from + i as u32 * 8).get() } else { 0.0 });
+        let most = Subgroup::max(host!(values.iter().fold(0.0f32.constant(), |most, value| most.max(value.abs()))));
+        // (`max` would hide a NaN.)
+        let sum = host!(values[0] + values[1] + values[2] + values[3]);
+        let broken = Subgroup::any(sum != sum);
+        let unit = if broken { f32::NAN.constant() } else { most / 127.0 };
+        let inverse = if most > 0.0 { 127.0 / most } else { 0.0 };
+        let coded: [Expr<i32>; 4] = values.map(|value| (value * inverse).round_ties_even() as i32);
+        #[unroll]
+        for (i, code) in (0u32..).zip(coded) {
+            codes[start * 4 + from + i * 8] = code as i8;
+        }
+        let first = Subgroup::add(host!(coded[0] + coded[1])) as f32 * unit;
+        let second = Subgroup::add(host!(coded[2] + coded[3])) as f32 * unit;
+        if lane == 0 {
+            let of_run = start + runs * 8 + run;
+            out[of_run] = unit;
+            out[of_run + runs] = first + second;
+            out[of_run + runs * 2] = first;
+            out[of_run + runs * 3] = second;
+        }
+    }
+}
+
+/// Few tokens: groups of `lanes` lanes each compute `together` rows.
 #[kernel(workgroup = 128)]
 fn few_tokens<const N: usize>(
     weights: u64,
@@ -276,19 +428,20 @@ fn few_tokens<const N: usize>(
     x: &[f32],
     out: &mut [f32],
     #[constant] format: BlockFormat,
-    #[constant] share: u32,
+    #[constant] share: Share,
+    #[constant] lanes: u32,
     #[constant] together: u32,
 ) {
-    let position = Group::id().x * 128 + Local::index();
-    let (first_row, part) = (position / share * together, position % share);
+    let (first_row, part) = host!(FewRows::of(lanes));
+    let first_row = first_row * together;
     // Rows beyond the last read the last again.
     // SAFETY: the host checked the sizes of all buffers against the shape.
     let rows: Vec<Bytes> = (0..together)
         .map(|r| (first_row + r).min(shape.rows - 1))
-        .map(|row| unsafe { Bytes::at(weights + row as u64 * shape.row_bytes as u64) })
+        .map(|row| unsafe { Bytes::at(weights + row as u64 * shape.row_bytes as u64, shape.grids) })
         .collect();
-    let starts: [Expr<u32>; N] = std::array::from_fn(|t| host!(t as u32) * shape.columns);
-    let products = FewProducts::<N>::new(format, shape.columns, share);
+    let products = FewProducts::<N>::new(format, shape.columns, share, lanes);
+    let starts: [Expr<u32>; N] = std::array::from_fn(|t| host!(t as u32) * products.stride());
     // SAFETY: as above.
     let totals = unsafe {
         Language::unchecked(|| host!(products.compute(&rows, x, starts, Language::lt(first_row, shape.rows))))
@@ -301,6 +454,22 @@ fn few_tokens<const N: usize>(
                 out[token * shape.out_row + shape.out_at + first_row + r] = total;
             }
         }
+    }
+}
+
+/// Which row a group of lanes computes in a workgroup of 128.
+pub(crate) struct FewRows;
+
+impl FewRows {
+    /// The number of the group of `lanes` lanes, and the lane's in it.
+    pub fn of(lanes: u32) -> (Expr<u32>, Expr<u32>) {
+        let size = Subgroup::size();
+        if lanes == size {
+            // (Known to be the same in all lanes.)
+            return (Group::id().x() * (128 / size) + Subgroup::id(), Subgroup::lane());
+        }
+        let position = Group::id().x() * 128u32 + Local::index();
+        (position / lanes, position % lanes)
     }
 }
 
@@ -319,9 +488,10 @@ fn short_rows(weights: u64, shape: ProductShape, x: &[f32], out: &mut [f32], #[c
     let mut sum = 0.0f32;
     let whole = shape.columns / Run::LENGTH as u32;
     // SAFETY: the host checked the sizes of all buffers against the shape.
-    let bytes = unsafe { Bytes::at(weights + row as u64 * shape.row_bytes as u64) };
+    let bytes = unsafe { Bytes::at(weights + row as u64 * shape.row_bytes as u64, shape.grids) };
     for run in 0..whole {
-        sum += format.decode(bytes, run).dot(input_run(x, token * shape.columns + run * Run::LENGTH as u32));
+        let input = RunValues::load(Share::Runs, x, token * shape.columns + run * Run::LENGTH as u32);
+        sum += host!(format.decode(bytes, run, Share::Runs).dot(&input));
     }
     for column in whole * Run::LENGTH as u32..shape.columns {
         sum += format.decode_one(bytes, column) * x[token * shape.columns + column];
@@ -341,10 +511,11 @@ fn exact_product<S: Float>(
 ) -> Expr<f32> {
     let sum = Flow::variable(0.0f32.constant());
     // SAFETY: called with rows below the shape's.
-    let bytes = unsafe { Bytes::at(weights + row.cast::<u64>() * shape.row_bytes.cast::<u64>()) };
+    let bytes = unsafe { Bytes::at(weights + row.cast::<u64>() * shape.row_bytes.cast::<u64>(), shape.grids) };
     Flow::for_each(Flow::range::<u32>(0, shape.columns / Run::LENGTH as u32), |run: Expr<u32>| {
-        let values = format.decode(bytes, run);
-        sum.set(sum.get() + values.dot(input_run(input, start + run * Run::LENGTH as u32)));
+        let values = format.decode(bytes, run, Share::Runs);
+        let input = RunValues::load(Share::Runs, input, start + run * Run::LENGTH as u32);
+        sum.set(sum.get() + values.dot(&input));
     });
     sum.get()
 }
@@ -384,35 +555,56 @@ pub(crate) unsafe fn products_of_tile<S: Float, const M: usize>(
     let unpacked = Group::shared::<S>(matrices * area);
     let me = Local::index();
     let runs = host!(depth / Run::LENGTH as u32);
+    let stride = host!(plan.stride(shape.columns));
+    // Runs that are unpacked together.
+    let group = host!(plan.unpacked_runs(format));
     let unpack = |first_column: Expr<u32>| {
-        let items = matrices * plan.rows() * runs;
-        #[unroll]
-        for turn in 0..items.div_ceil(plan.threads()) {
-            let item = me + turn * plan.threads();
-            if item < items {
-                let (matrix, rest) = (item / (plan.rows() * runs), item % (plan.rows() * runs));
-                let (row, run) = (rest / runs, rest % runs);
-                let real = first_row + row;
-                let values = if real < shape.rows {
-                    let start = weights.component(matrix) + real as u64 * shape.row_bytes as u64;
-                    // SAFETY: the caller vouches for the matrices.
-                    let row = unsafe { Bytes::at(start) };
-                    format.decode(row, first_column / Run::LENGTH as u32 + run) * factor
-                } else {
-                    Vector::<f32, 32>::splat(0.0).constant()
-                };
-                #[unroll]
-                for (column, value) in (0u32..).zip(values.0) {
-                    let at = host!(place_of(matrix, row, run * Run::LENGTH as u32 + column));
-                    unpacked[at] = value.cast::<S>();
+        let first_run = first_column / Run::LENGTH as u32;
+        host!(Tiled::unpack(plan, matrices * plan.rows() * (runs / group), |item| {
+            let groups = runs / group;
+            let (matrix, rest) = (item / (plan.rows() * groups), item % (plan.rows() * groups));
+            let (row, first) = (rest / groups, rest % groups * group);
+            let store = |run: Expr<u32>, values: RunValues| {
+                for (column, value) in values.0 {
+                    let at = place_of(matrix, row, run * Run::LENGTH as u32 + column);
+                    unpacked.at(at).set((value * factor).cast::<S>());
                 }
+            };
+            let (real, runs) = (first_row + row, shape.columns / Run::LENGTH as u32);
+            // SAFETY: the caller vouches for the matrices; only rows that exist are read.
+            let bytes = || unsafe {
+                let start = weights.component(matrix) + real.cast::<u64>() * shape.row_bytes.cast::<u64>();
+                Bytes::at(start, shape.grids)
+            };
+            let alone = |run: Expr<u32>| {
+                let position = first_run + run;
+                let mut exists = Language::lt(real, shape.rows);
+                if plan.padding() > Run::LENGTH as u32 {
+                    exists = exists & Language::lt(position, runs);
+                }
+                let decode = || store(run, format.decode(bytes(), position, plan.share));
+                Flow::if_else(exists, decode, || store(run, RunValues::zeros(plan.share)));
+            };
+            if group == 1 {
+                return alone(first);
             }
-        }
+            let position = first_run + first;
+            let exist = Language::lt(real, shape.rows) & Language::le(position + group, runs);
+            let together = || {
+                let coded = format.eight_runs(bytes(), position / group, shape.columns, plan.share);
+                for (i, values) in (0u32..).zip(coded.values()) {
+                    store(first + i, values);
+                }
+            };
+            Flow::if_else(exist, together, || {
+                Flow::for_each(Flow::range::<u32>(0, group), |i: Expr<u32>| alone(first + i));
+            });
+        }));
     };
     let finish = |token: Expr<u32>, row: Expr<u32>, sums: [Expr<f32>; M]| {
         if token < count && row < shape.rows {
             let position = first_token + token;
-            let results = Tiled::finished::<S, M>(format, weights, shape, row, input, scales, position, sums);
+            let results = Tiled::finished::<S, M>(format, weights, shape, row, input, stride, scales, position, sums);
             store(token, row, results);
         }
     };
@@ -424,7 +616,7 @@ pub(crate) unsafe fn products_of_tile<S: Float, const M: usize>(
             let (row_slice, token_slice) = (slice % across * plan.part_rows, slice / across % along * plan.part_tokens);
             // For each row tile, matrix and token tile.
             let sums: Vec<Vec<Vec<Tile<f32>>>> = Tiled::accumulators(tile, [row_tiles, matrices, token_tiles]);
-            for step in 0..shape.columns / depth {
+            for step in 0..stride / depth {
                 let first_column = step * depth;
                 unpack(first_column);
                 Group::barrier();
@@ -434,9 +626,9 @@ pub(crate) unsafe fn products_of_tile<S: Float, const M: usize>(
                         .map(|t| {
                             let factor = Tile::a(tile);
                             let token = first_token + token_slice + t * tile.rows;
-                            let at = token * shape.columns + first_column + inner;
+                            let at = token * stride + first_column + inner;
                             // SAFETY: the caller vouches for whole tiles of input rows.
-                            unsafe { factor.load(input, at, shape.columns) };
+                            unsafe { factor.load(input, at, stride) };
                             factor
                         })
                         .collect();
@@ -478,8 +670,9 @@ pub(crate) unsafe fn products_of_tile<S: Float, const M: usize>(
                     for turn in 0..size.div_ceil(plan.lanes) {
                         let element = Subgroup::lane() + turn * plan.lanes;
                         if element < size {
-                            let token = token_slice + t * tile.rows + element / tile.columns;
-                            let row = first_row + row_slice + r * tile.columns + element % tile.columns;
+                            let (line, column) = host!(Tiled::place(plan.lanes, tile.columns, turn));
+                            let token = token_slice + t * tile.rows + line;
+                            let row = first_row + row_slice + r * tile.columns + column;
                             let found: [Expr<f32>; M] = std::array::from_fn(|m| {
                                 results.at((slice * matrices + m as u32) * size + element).get()
                             });
@@ -497,7 +690,7 @@ pub(crate) unsafe fn products_of_tile<S: Float, const M: usize>(
             let micro = ProductPlan::MICRO;
             // For each row and matrix, a sum for each token.
             let sums: Vec<Vec<Vec<Place<f32>>>> = Tiled::sums([micro, matrices, micro]);
-            for step in 0..shape.columns / depth {
+            for step in 0..stride / depth {
                 let first_column = step * depth;
                 unpack(first_column);
                 #[unroll]
@@ -505,7 +698,7 @@ pub(crate) unsafe fn products_of_tile<S: Float, const M: usize>(
                     let item = me + turn * plan.threads();
                     let (token, column) = (item / depth, item % depth);
                     staged[column * plan.tokens() + token] = if token < count {
-                        input[(first_token + token) * shape.columns + first_column + column] as f32
+                        input[(first_token + token) * stride + first_column + column] as f32
                     } else {
                         0.0
                     };
@@ -544,6 +737,38 @@ pub(crate) unsafe fn products_of_tile<S: Float, const M: usize>(
 struct Tiled;
 
 impl Tiled {
+    /// Calls `f` in a loop with the numbers of the `items` runs that an
+    /// invocation unpacks.
+    fn unpack(plan: ProductPlan, items: u32, f: impl Fn(Expr<u32>)) {
+        match plan.share {
+            Share::Runs => {
+                let (me, workers) = (Local::index(), plan.threads());
+                for turn in 0..items.div_ceil(workers) {
+                    let item = me + turn * workers;
+                    Flow::if_then(Language::lt(item, items), || f(item));
+                }
+            }
+            // The lanes unpack a run together. (Not unrolled: that would take
+            // a processor longer to compile than to run.)
+            Share::Values(_) | Share::Words => {
+                let workers = plan.threads() / plan.lanes;
+                let items = Flow::range::<u32>(Subgroup::id(), items).step_by(workers);
+                Flow::for_each(items, f);
+            }
+        }
+    }
+
+    /// Row and column of the element of a tile that a lane has in round
+    /// `turn`, written so that lanes with elements of one row know that.
+    fn place(lanes: u32, columns: u32, turn: Expr<u32>) -> (Expr<u32>, Expr<u32>) {
+        if columns.is_multiple_of(lanes) {
+            let rounds = columns / lanes;
+            return (turn / rounds, turn % rounds * lanes + Subgroup::lane());
+        }
+        let element = Subgroup::lane() + turn * lanes;
+        (element / columns, element % columns)
+    }
+
     fn accumulators(shape: TileShape, [a, b, c]: [u32; 3]) -> Vec<Vec<Vec<Tile<f32>>>> {
         let tiles = || (0..c).map(|_| Tile::accumulator(shape)).collect();
         (0..a).map(|_| (0..b).map(|_| tiles()).collect()).collect()
@@ -565,6 +790,7 @@ impl Tiled {
         shape: ProductShapeValue,
         row: Expr<u32>,
         input: View<S>,
+        stride: Expr<u32>,
         scales: View<f32>,
         position: Expr<u32>,
         sums: [Expr<f32>; M],
@@ -576,7 +802,7 @@ impl Tiled {
         std::array::from_fn(|m| {
             let finite = Language::lt(sums[m].abs(), f32::INFINITY);
             let again = || {
-                let start = position * shape.columns;
+                let start = position * stride;
                 exact_product(format, weights.0[m], shape, row, input, start) * Factor::WEIGHTS
             };
             Flow::if_else(finite, || sums[m], again) * scale
@@ -626,6 +852,7 @@ fn pack_inputs<S: Float>(
     x: &[f32],
     rows: &[u32],
     columns: u32,
+    stride: u32,
     tokens: u32,
     values: &mut [S],
     scales: &mut [f32],
@@ -649,9 +876,12 @@ fn pack_inputs<S: Float>(
     }
     let exponent = if Factor::is_half::<S>() { Factor::exponent(whole) } else { 0i32.constant() };
     let inverse = Factor::power(-exponent);
-    for i in (me..columns).step_by(128) {
-        values[token * columns + i] =
-            if token < tokens { (x[from * columns + i] * inverse).cast::<S>() } else { S::from_f64(0.0).constant() };
+    for i in (me..stride).step_by(128) {
+        values[token * stride + i] = if token < tokens && i < columns {
+            (x[from * columns + i] * inverse).cast::<S>()
+        } else {
+            S::from_f64(0.0).constant()
+        };
     }
     if me == 0 {
         scales[token] = Factor::power(exponent) / Factor::of::<S>();
@@ -660,44 +890,34 @@ fn pack_inputs<S: Float>(
 
 /// Values of a plain float type, as `f32`. They need not fill runs.
 #[kernel]
-fn unpack_values(weights: u64, out: &mut [f32], #[constant] format: BlockFormat) {
+fn unpack_values(weights: u64, grids: u64, out: &mut [f32], #[constant] format: BlockFormat) {
     let index = Global::id().x;
     // SAFETY: the host checked the size of the weights.
-    out[index] = Language::precise(|| format.decode_one(unsafe { Bytes::at(weights) }, index));
+    out[index] = Language::precise(|| format.decode_one(unsafe { Bytes::at(weights, grids) }, index));
 }
 
 /// Blocks of a type, as floats.
 #[kernel]
-fn unpack_blocks(weights: u64, out: &mut [f32], #[constant] format: BlockFormat) {
+fn unpack_blocks(weights: u64, grids: u64, out: &mut [f32], #[constant] format: BlockFormat) {
     let run = Global::id().x;
     // SAFETY: the host checked the size of the weights.
-    let values = Language::precise(|| format.decode(unsafe { Bytes::at(weights) }, run));
+    let values = Language::precise(|| format.decode(unsafe { Bytes::at(weights, grids) }, run, Share::Runs));
     #[unroll]
-    for (i, value) in (0u32..).zip(values.0) {
+    for (i, value) in values.0 {
         out[run * Run::LENGTH as u32 + i] = value;
     }
 }
 
 impl Device {
-    /// Whether the kernels decode ggml type `element_type`.
-    pub fn supports_type(element_type: u32) -> bool {
-        BlockFormat::from_id(element_type).is_ok()
-    }
-
-    /// Values and bytes of a block of a supported type.
-    pub fn type_layout(element_type: u32) -> Result<(usize, usize), DeviceError> {
-        BlockFormat::from_id(element_type).map(|format| (format.elements(), format.bytes()))
-    }
-
     /// Decode `blocks` blocks of `element_type` from `weights` into `out`.
     pub fn dequantize(
         &self,
-        element_type: u32,
+        element_type: GGMLType,
         weights: &DeviceBuffer,
         blocks: usize,
         out: &mut DeviceBuffer,
     ) -> Result<(), DeviceError> {
-        let format = BlockFormat::from_id(element_type)?;
+        let format = BlockFormat::try_from(element_type)?;
         self.owns(weights, "dequantize input")?;
         if weights.bytes() < Size::product(&[blocks, format.bytes()], "dequantize input")? {
             return Err(DeviceError::argument("dequantize: weights smaller than the blocks"));
@@ -710,13 +930,31 @@ impl Device {
         // (The kernels count the bytes of a buffer in `u32`.)
         Size::index(Size::product(&[values, 4], "dequantize output")?, "dequantize output")?;
         let (weights, address, out) = (weights.memory(), weights.address(0), out.typed(values)?);
+        let (tables, grids) = self.grids(format)?;
         let (mut kernel, count) = if format.elements() == 1 {
-            (unpack_values(address, &out, format), values)
+            (unpack_values(address, grids, &out, format), values)
         } else {
-            (unpack_blocks(address, &out, format), values / Run::LENGTH)
+            (unpack_blocks(address, grids, &out, format), values / Run::LENGTH)
         };
         kernel.uses(weights, mibri::Access::Read);
+        kernel.uses(&tables, mibri::Access::Read);
         self.run(kernel, Size::index(count, "runs")?.into())
+    }
+
+    /// The codebooks that `format` needs and their address; anything, and 0, if
+    /// it needs none.
+    pub(crate) fn grids(&self, format: BlockFormat) -> Result<(Buffer<u32>, u64), DeviceError> {
+        if !format.needs_grids() {
+            return Ok((self.unused()?.cast()?, 0));
+        }
+        let mut grids = Device::lock(&self.grids);
+        let tables = match grids.take() {
+            Some(tables) => tables,
+            None => self.driver.buffer_from(&Grids::words())?,
+        };
+        *grids = Some(tables.clone());
+        let address = tables.pointer().address();
+        Ok((tables, address))
     }
 
     /// `x`, or its rows `rows`, for the kernels of many tokens, with `spare`
@@ -732,20 +970,22 @@ impl Device {
     ) -> Result<PackedInputs, DeviceError> {
         let halves = plan.takes_halves();
         let padded = Size::sum(&[tokens.next_multiple_of(plan.tokens() as usize), spare], "packed inputs")?;
-        let count = Size::product(&[padded, columns], "packed inputs")?;
+        let stride = columns.next_multiple_of(plan.padding() as usize);
+        let count = Size::product(&[padded, stride], "packed inputs")?;
         Size::index(count, "packed inputs")?;
         let device = x.device();
         let values = device.alloc(Size::product(&[count, if halves { 2 } else { 4 }], "packed inputs")?)?;
         let scales = device.alloc(padded * 4)?;
         let (columns, tokens) = (Size::index(columns, "columns")?, Size::index(tokens, "tokens")?);
+        let stride = Size::index(stride, "columns")?;
         let (from, factors) = (x.floats()?, scales.floats()?);
         let none = scales.words(1)?;
         let index = rows.unwrap_or(&none);
         let gathers = rows.is_some();
         let kernel = if halves {
-            pack_inputs::<half::f16>(&from, index, columns, tokens, &values.typed(count)?, &factors, gathers)
+            pack_inputs::<half::f16>(&from, index, columns, stride, tokens, &values.typed(count)?, &factors, gathers)
         } else {
-            pack_inputs::<f32>(&from, index, columns, tokens, &values.typed(count)?, &factors, gathers)
+            pack_inputs::<f32>(&from, index, columns, stride, tokens, &values.typed(count)?, &factors, gathers)
         };
         self.run(kernel, Dispatch::Groups([Size::index(padded, "tokens")?, 1, 1]))?;
         Ok(PackedInputs { values, scales, halves })
@@ -756,7 +996,7 @@ impl Device {
     #[allow(clippy::too_many_arguments)]
     pub fn matmul(
         &self,
-        element_type: u32,
+        element_type: GGMLType,
         weights: &DeviceBuffer,
         rows: usize,
         columns: usize,
@@ -772,7 +1012,7 @@ impl Device {
     #[allow(clippy::too_many_arguments)]
     pub fn matmul_at(
         &self,
-        element_type: u32,
+        element_type: GGMLType,
         weights: &DeviceBuffer,
         offset: usize,
         rows: usize,
@@ -790,14 +1030,14 @@ impl Device {
     /// element type and row size: the input is prepared once.
     pub fn products(
         &self,
-        element_type: u32,
+        element_type: GGMLType,
         products: &mut [Product<'_>],
         columns: usize,
         row_bytes: usize,
         x: &DeviceBuffer,
         n: usize,
     ) -> Result<(), DeviceError> {
-        let format = BlockFormat::from_id(element_type)?;
+        let format = BlockFormat::try_from(element_type)?;
         if n == 0 || row_bytes < format.row_bytes(columns)? {
             return Err(DeviceError::argument("matmul: dimensions or stride"));
         }
@@ -824,7 +1064,10 @@ impl Device {
         let whole = columns.is_multiple_of(Run::LENGTH);
         let few = plan.few_tokens();
         let packed = if whole && n > few { Some(self.pack_inputs(x, None, n, columns, plan, 0)?) } else { None };
-        let input = x.typed::<f32>(inputs)?;
+        let share = if whole && packed.is_none() { plan.few_share(format) } else { plan.share };
+        let input = self.few_inputs(x, n, columns, share)?;
+        let input = input.floats()?;
+        let (tables, grids) = self.grids(format)?;
         for product in products.iter_mut() {
             let shape = ProductShape {
                 rows: Size::index(product.rows, "rows")?,
@@ -833,6 +1076,7 @@ impl Device {
                 tokens: Size::index(n, "n")?,
                 out_at: Size::index(product.out_at, "output")?,
                 out_row: Size::index(product.out_row, "output")?,
+                grids,
             };
             let address = product.weights.address(product.offset);
             let out = product.out.typed::<f32>(n * product.out_row)?;
@@ -850,10 +1094,10 @@ impl Device {
                     (kernel, Dispatch::Groups(groups))
                 }
                 None if whole => {
-                    let share = FewProducts::<1>::share(columns, plan.lanes);
+                    let lanes = plan.lanes_for_row(columns);
                     let together = Device::rows_together(n, product.rows);
-                    let kernel = Device::few_tokens(n, address, shape, &input, &out, format, share, together)?;
-                    (kernel, Dispatch::Groups([(shape.rows.div_ceil(together) * share).div_ceil(128), 1, 1]))
+                    let kernel = Device::few_tokens(n, address, shape, &input, &out, format, share, lanes, together)?;
+                    (kernel, Dispatch::Groups([(shape.rows.div_ceil(together) * lanes).div_ceil(128), 1, 1]))
                 }
                 None => {
                     let size = Dispatch::Invocations([shape.rows, shape.tokens, 1]);
@@ -861,9 +1105,30 @@ impl Device {
                 }
             };
             kernel.uses(product.weights.memory(), mibri::Access::Read);
+            kernel.uses(&tables, mibri::Access::Read);
             self.run(kernel, size)?;
         }
         Ok(())
+    }
+
+    /// The first `rows` rows of `x`, as products with few tokens take them.
+    pub(crate) fn few_inputs<'a>(
+        &self,
+        x: &'a DeviceBuffer,
+        rows: usize,
+        columns: usize,
+        share: Share,
+    ) -> Result<FewInputs<'a>, DeviceError> {
+        if share != Share::Words {
+            return Ok(FewInputs::Plain(x));
+        }
+        let eights = columns.div_ceil(CodedRuns::VALUES as usize);
+        let values = Size::product(&[rows, eights * 8, CodedInputs::RUN], "coded inputs")?;
+        let coded = x.device().alloc(Size::product(&[values, 4], "coded inputs")?)?;
+        let codes = coded.typed::<i8>(values * 4)?;
+        let kernel = code_inputs(&x.floats()?, Size::index(columns, "columns")?, &codes, &coded.floats()?);
+        self.run(kernel, Dispatch::Groups([Size::index(eights, "columns")?, Size::index(rows, "rows")?, 1]))?;
+        Ok(FewInputs::Coded(coded))
     }
 
     /// Rows that the kernel of few tokens computes together: several share
@@ -886,13 +1151,14 @@ impl Device {
         x: &Buffer<f32>,
         out: &Buffer<f32>,
         format: BlockFormat,
-        share: u32,
+        share: Share,
+        lanes: u32,
         together: u32,
     ) -> Result<Invocation, DeviceError> {
         macro_rules! of {
             ($($n:literal)*) => {
                 match n {
-                    $($n => Ok(few_tokens::<$n>(weights, shape, x, out, format, share, together)),)*
+                    $($n => Ok(few_tokens::<$n>(weights, shape, x, out, format, share, lanes, together)),)*
                     _ => Err(DeviceError::argument("few_tokens: too many")),
                 }
             };

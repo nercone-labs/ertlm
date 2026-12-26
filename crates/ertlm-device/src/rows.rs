@@ -3,6 +3,7 @@
 use mibri::kernel::Expr;
 use mibri::prelude::*;
 
+use crate::blocks::Share;
 use crate::device::Device;
 
 /// Kernels in which one workgroup takes one row.
@@ -53,6 +54,14 @@ impl Activations {
         x * Activations::sigmoid(x)
     }
 
+    /// See [`Activation::ClampedSquare`](crate::Activation).
+    pub fn clamped_square(x: Expr<f32>) -> Expr<f32> {
+        let bounded = (x / 16.0).tanh() * 16.0;
+        // (`max` would hide a NaN.)
+        let positive = Language::lt(bounded, 0.0f32).select::<f32>(0.0, bounded);
+        positive * positive
+    }
+
     /// `ln(1 + e^x)`, PyTorch's softplus, as exact for very negative `x`, where
     /// experts' scores would become equal otherwise.
     pub fn softplus(x: Expr<f32>) -> Expr<f32> {
@@ -79,9 +88,13 @@ impl Activations {
 
 impl Device {
     /// Invocations for a workgroup that works on `width` values: a power of
-    /// two of whole subgroups, at most 256.
+    /// two of whole subgroups, at most 256. On processors one subgroup, which
+    /// needs no barriers.
     pub(crate) fn threads_for(&self, width: usize) -> u32 {
         let lanes = self.info().subgroup_size;
+        if self.plan.share != Share::Runs {
+            return lanes;
+        }
         let most = self.info().max_workgroup_invocations.clamp(lanes, 256);
         (width.min(most as usize) as u32).next_power_of_two().clamp(lanes, most)
     }

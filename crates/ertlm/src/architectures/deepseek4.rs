@@ -2,13 +2,28 @@
 //!
 //! Every layer is attention then a mixture of experts, joined to a residual of
 //! `hyper_connection.count` streams by manifold-constrained hyper-connections
-//! ([`crate::manifold`]). The attention ([`ertlm_compute::host::latent`]) has low-rank
+//! ([`crate::manifold`]). The attention has low-rank
 //! queries (`q_a`, normalized, `q_b`, every head RMS-normalized without a
 //! weight), one shared key/value head, a sliding window, compressed keys at
 //! the layer's `compress_ratios` (0, 4 or 128; at 4 an indexer chooses among
 //! them), learnt sinks, and a grouped low-rank output: the output's rotation is
 //! undone, then each group of heads has its own projection (`attn_output_a`)
 //! before `attn_output_b`.
+//!
+//! A compressed key stands for a block of `r` positions:
+//!
+//! ```text
+//! key_b[c] = sum_j softmax_j(score_j[c]) * kv_j[c]       (per channel, over the block's rows)
+//! key_b    = rope(rms_norm(key_b) * norm, at the block's first position)
+//! ```
+//!
+//! where `kv_j` and `score_j` are projections of the layer's input and
+//! `score_j` also gets a learnt bias for the row's place in its block. With `r = 4`
+//! a block also takes the first half of the previous block's rows (the first
+//! block has no previous one). At `r = 128` a token attends to every complete
+//! block's key. At `r = 4` it chooses `top_k` of them by index keys, which are
+//! compressed the same way from their own projections: block `b` scores
+//! `sum_h w[h] * relu(q[h] · key_b)`.
 //!
 //! Rope rotates the last `rope.dimension_count` values of a head in adjacent
 //! pairs. Layers with compression rotate with
@@ -23,11 +38,14 @@
 
 use std::sync::Arc;
 
-use ertlm_compute::host::latent::{CompressorParams, IndexerParams, LatentCache, LatentParams};
-use ertlm_compute::operands::{Activation, HeadLayout, HeadNorm, HeadRope, LatentTensors};
-use ertlm_compute::{Backend, ExpertMatrices, Gating, Matrix, Rope, Routing, SharedExpert, Yarn};
+use ertlm_compute::operands::{HeadLayout, HeadNorm, HeadRope, KeyChoice};
+use ertlm_compute::{
+    AttentionShape, AttentionSource, Backend, Compression, Compressor, ExpertGate, ExpertMatrices, Experts, Gating,
+    KeyGroups, Matrix, PagedKV, PagedKeys, Rope, Routing, SharedExpert, Tensor, Weight, Yarn,
+};
 use ertlm_gguf::GGUFValue;
 
+use super::latent::{Window, finish_blocks, project_groups, single_heads};
 use crate::errors::EngineError;
 use crate::manifold::Manifold;
 use crate::model::{LogitRows, Model, ModelInfo, Sequence};
@@ -71,79 +89,97 @@ pub struct DeepSeek4Config {
     pub hash_layers: usize,
 }
 
-struct HyperWeights<B: Backend> {
-    projection: B::Weight,
+struct HyperWeights {
+    projection: Weight,
     manifold: Manifold,
 }
 
-struct IndexerWeights<B: Backend> {
-    query: B::Weight,
-    weights: B::Weight,
-    kv: B::Weight,
-    gate: B::Weight,
+/// What makes one row of the positions of a block.
+struct CompressorWeights {
+    shape: Compression,
+    kv: Weight,
+    gate: Weight,
+    /// Added to the scores of a block's positions.
+    bias: Tensor,
+    norm: Tensor,
 }
 
-struct AttentionWeights<B: Backend> {
-    norm: B::Tensor,
-    q_a: B::Weight,
-    q_a_norm: B::Tensor,
-    q_b: B::Weight,
-    kv: B::Weight,
-    kv_norm: B::Tensor,
-    /// One per output group.
-    output_a: Vec<B::Weight>,
-    output_b: B::Weight,
-    compressor: Option<(B::Weight, B::Weight)>,
-    indexer: Option<IndexerWeights<B>>,
-    params: LatentParams,
+struct IndexerWeights {
+    query: Weight,
+    weights: Weight,
+    compressor: CompressorWeights,
     rope: Rope,
-    index_rope: Option<Rope>,
 }
 
-struct FeedForwardWeights<B: Backend> {
-    norm: B::Tensor,
-    router: B::Weight,
+struct AttentionWeights {
+    norm: Tensor,
+    q_a: Weight,
+    q_a_norm: Tensor,
+    q_b: Weight,
+    kv: Weight,
+    kv_norm: Tensor,
+    /// One per output group.
+    output_a: Vec<Weight>,
+    output_b: Weight,
+    /// One score for each head that belongs to no position.
+    sinks: Tensor,
+    compressor: Option<CompressorWeights>,
+    indexer: Option<IndexerWeights>,
+    rope: Rope,
+}
+
+/// What one layer keeps of a sequence.
+struct LayerCache {
+    window: Window,
+    compressed: Option<(Compressor, PagedKV)>,
+    /// The keys that compressed rows are chosen by.
+    index: Option<(Compressor, PagedKeys)>,
+}
+
+struct FeedForwardWeights {
+    norm: Tensor,
+    router: Weight,
     /// For hash layers: per token, its experts (`experts_used` each).
     fixed: Option<Vec<usize>>,
     routing: Routing,
-    experts: Option<B::Experts>,
-    shared_gate: B::Weight,
-    shared_up: B::Weight,
-    shared_down: B::Weight,
+    experts: Option<Experts>,
+    shared_gate: Weight,
+    shared_up: Weight,
+    shared_down: Weight,
     shared_limit: Option<f32>,
     /// Hidden size of the shared experts together.
     shared_width: usize,
 }
 
-struct Layer<B: Backend> {
-    attention_hyper: HyperWeights<B>,
-    attention: AttentionWeights<B>,
-    ffn_hyper: HyperWeights<B>,
-    ffn: FeedForwardWeights<B>,
+struct Layer {
+    attention_hyper: HyperWeights,
+    attention: AttentionWeights,
+    ffn_hyper: HyperWeights,
+    ffn: FeedForwardWeights,
 }
 
 /// A block's input, and the `post` and `comb` weights of its hyper-connection
 /// (none for the head).
-type HyperInput<B> = (<B as Backend>::Tensor, Option<(<B as Backend>::Tensor, <B as Backend>::Tensor)>);
+type HyperInput = (Tensor, Option<(Tensor, Tensor)>);
 
 /// A loaded `deepseek4` model on a backend.
-pub struct DeepSeek4Model<B: Backend> {
+pub struct DeepSeek4Model {
     config: DeepSeek4Config,
     info: ModelInfo,
-    backend: Arc<B>,
+    backend: Arc<Backend>,
     embedding: Matrix,
-    layers: Vec<Layer<B>>,
-    head_hyper: HyperWeights<B>,
-    output_norm: B::Tensor,
-    output: B::Weight,
+    layers: Vec<Layer>,
+    head_hyper: HyperWeights,
+    output_norm: Tensor,
+    output: Weight,
     /// Ones, for the unweighted norm of the whole residual.
-    ones: B::Tensor,
+    ones: Tensor,
 }
 
 /// One token sequence run through a [`DeepSeek4Model`].
-pub struct DeepSeek4Sequence<B: Backend> {
-    model: Arc<DeepSeek4Model<B>>,
-    caches: Vec<LatentCache>,
+pub struct DeepSeek4Sequence {
+    model: Arc<DeepSeek4Model>,
+    caches: Vec<LayerCache>,
     length: usize,
     capacity: usize,
     broken: bool,
@@ -330,20 +366,28 @@ impl DeepSeek4Config {
     }
 }
 
-impl<B: Backend> DeepSeek4Model<B> {
+impl DeepSeek4Model {
     /// Load the model's weights onto `backend`: dense weights first, then
     /// the routed experts (see `qwen4exp`).
-    pub fn load(weights: &Weights, backend: Arc<B>) -> Result<DeepSeek4Model<B>, EngineError> {
+    pub fn load(weights: &Weights, backend: Arc<Backend>) -> Result<DeepSeek4Model, EngineError> {
         let c: DeepSeek4Config = DeepSeek4Config::from_weights(weights)?;
-        let b: &B = &backend;
-        let matrix = |name: &str, columns: usize, rows: usize| -> Result<B::Weight, EngineError> {
+        let b: &Backend = &backend;
+        // (The windows of recent positions fit in what caches leave free.)
+        let compressed: Vec<(usize, usize)> =
+            c.compress_ratios.iter().filter(|r| **r > 0).map(|r| (c.head_dim, *r)).collect();
+        let indexed: Vec<(usize, usize)> =
+            c.compress_ratios.iter().filter(|r| **r == 4).map(|r| (c.indexer_dim, *r)).collect();
+        b.plan_kv_cache(&[], c.context_length)?;
+        b.plan_row_cache(&compressed, c.context_length)?;
+        b.plan_indexer_cache(&indexed, c.context_length)?;
+        let matrix = |name: &str, columns: usize, rows: usize| -> Result<Weight, EngineError> {
             Ok(b.weight(&weights.matrix(name, columns, rows)?)?)
         };
         let host = |name: &str, shape: &[usize]| weights.vector(name, shape);
         let vector =
-            |name: &str, shape: &[usize]| -> Result<B::Tensor, EngineError> { Ok(b.tensor(&host(name, shape)?)?) };
+            |name: &str, shape: &[usize]| -> Result<Tensor, EngineError> { Ok(b.tensor(&host(name, shape)?)?) };
         let (h, d, s) = (c.hidden, c.head_dim, c.streams);
-        let hyper = |prefix: &str, head: bool| -> Result<HyperWeights<B>, EngineError> {
+        let hyper = |prefix: &str, head: bool| -> Result<HyperWeights, EngineError> {
             let mixes: usize = if head { s } else { (2 + s) * s };
             let manifold: Manifold = Manifold {
                 streams: s,
@@ -355,13 +399,13 @@ impl<B: Backend> DeepSeek4Model<B> {
             manifold.validate()?;
             Ok(HyperWeights { projection: matrix(&format!("{prefix}_fn.weight"), s * h, mixes)?, manifold })
         };
-        let mut layers: Vec<Layer<B>> = Vec::with_capacity(c.layers);
+        let mut layers: Vec<Layer> = Vec::with_capacity(c.layers);
         let mut experts: Vec<Vec<ExpertMatrices>> = Vec::with_capacity(c.layers);
         for i in 0..c.layers {
             let name = |t: &str| format!("blk.{i}.{t}");
             let ratio: usize = c.compress_ratios[i];
             let group: usize = c.heads * d / c.output_groups;
-            let output_a: Vec<B::Weight> = {
+            let output_a: Vec<Weight> = {
                 let n: String = name("attn_output_a.weight");
                 let parts: Vec<Matrix> = if weights.split().tensor(&n).is_some_and(|t| t.info.dimensions.len() == 3) {
                     weights.matrices(&n, group, c.output_rank, c.output_groups)?
@@ -372,52 +416,18 @@ impl<B: Backend> DeepSeek4Model<B> {
                 parts.iter().map(|m| b.weight(m)).collect::<Result<_, _>>()?
             };
             let rope: Rope = c.rope(i, d);
-            let compressor: Option<CompressorParams> = match ratio {
-                0 => None,
-                _ => {
-                    let width: usize = if ratio == 4 { 2 * d } else { d };
-                    Some(CompressorParams {
-                        ratio,
-                        overlap: ratio == 4,
-                        dim: d,
-                        ape: host(&name("attn_compressor_ape.weight"), &[width, ratio])?,
-                        norm: host(&name("attn_compressor_norm.weight"), &[d])?,
-                        eps: c.eps,
-                        rope: rope.clone(),
-                    })
-                }
+            let compressor = |prefix: &str, dim: usize| -> Result<CompressorWeights, EngineError> {
+                let shape = Compression { ratio, dim, overlaps: ratio == 4 };
+                let width = shape.width();
+                Ok(CompressorWeights {
+                    shape,
+                    kv: matrix(&name(&format!("{prefix}_kv.weight")), h, width)?,
+                    gate: matrix(&name(&format!("{prefix}_gate.weight")), h, width)?,
+                    bias: vector(&name(&format!("{prefix}_ape.weight")), &[width, ratio])?,
+                    norm: vector(&name(&format!("{prefix}_norm.weight")), &[dim])?,
+                })
             };
-            let (index_params, index_rope): (Option<IndexerParams>, Option<Rope>) = if ratio == 4 {
-                let id: usize = c.indexer_dim;
-                let index_rope: Rope = c.rope(i, id);
-                let params: IndexerParams = IndexerParams {
-                    heads: c.indexer_heads,
-                    top_k: c.indexer_top_k,
-                    compressor: CompressorParams {
-                        ratio,
-                        overlap: true,
-                        dim: id,
-                        ape: host(&name("indexer_compressor_ape.weight"), &[2 * id, ratio])?,
-                        norm: host(&name("indexer_compressor_norm.weight"), &[id])?,
-                        eps: c.eps,
-                        rope: index_rope.clone(),
-                    },
-                };
-                (Some(params), Some(index_rope))
-            } else {
-                (None, None)
-            };
-            let params: LatentParams = LatentParams {
-                heads: c.heads,
-                dim: d,
-                window: c.window,
-                sinks: host(&name("attn_sinks.weight"), &[c.heads])?,
-                compressor,
-                indexer: index_params,
-            };
-            params.validate()?;
-            let coff: usize = if ratio == 4 { 2 } else { 1 };
-            let attention: AttentionWeights<B> = AttentionWeights {
+            let attention: AttentionWeights = AttentionWeights {
                 norm: vector(&name("attn_norm.weight"), &[h])?,
                 q_a: matrix(&name("attn_q_a.weight"), h, c.q_rank)?,
                 q_a_norm: vector(&name("attn_q_a_norm.weight"), &[c.q_rank])?,
@@ -426,25 +436,18 @@ impl<B: Backend> DeepSeek4Model<B> {
                 kv_norm: vector(&name("attn_kv_a_norm.weight"), &[d])?,
                 output_a,
                 output_b: matrix(&name("attn_output_b.weight"), c.output_groups * c.output_rank, h)?,
-                compressor: match ratio {
-                    0 => None,
-                    _ => Some((
-                        matrix(&name("attn_compressor_kv.weight"), h, coff * d)?,
-                        matrix(&name("attn_compressor_gate.weight"), h, coff * d)?,
-                    )),
-                },
+                sinks: vector(&name("attn_sinks.weight"), &[c.heads])?,
+                compressor: if ratio == 0 { None } else { Some(compressor("attn_compressor", d)?) },
                 indexer: match ratio {
                     4 => Some(IndexerWeights {
                         query: matrix(&name("indexer.attn_q_b.weight"), c.q_rank, c.indexer_heads * c.indexer_dim)?,
                         weights: matrix(&name("indexer.proj.weight"), h, c.indexer_heads)?,
-                        kv: matrix(&name("indexer_compressor_kv.weight"), h, 2 * c.indexer_dim)?,
-                        gate: matrix(&name("indexer_compressor_gate.weight"), h, 2 * c.indexer_dim)?,
+                        compressor: compressor("indexer_compressor", c.indexer_dim)?,
+                        rope: c.rope(i, c.indexer_dim),
                     }),
                     _ => None,
                 },
-                params,
                 rope,
-                index_rope,
             };
             let hash: bool = i < c.hash_layers;
             let fixed: Option<Vec<usize>> = if hash {
@@ -469,12 +472,13 @@ impl<B: Backend> DeepSeek4Model<B> {
                 normalize_epsilon: None,
                 scale: c.expert_weights_scale,
                 bias: if hash { None } else { Some(host(&name("exp_probs_b.bias"), &[c.experts])?) },
-                swiglu_limit: limit(c.swiglu_limit[i]),
+                bias_on_logits: false,
+                gate: ExpertGate::SwiGLU { limit: limit(c.swiglu_limit[i]) },
             };
             routing.validate()?;
             let ff: usize = c.expert_feed_forward[i];
             let shared: usize = ff * c.shared_experts;
-            let ffn: FeedForwardWeights<B> = FeedForwardWeights {
+            let ffn: FeedForwardWeights = FeedForwardWeights {
                 norm: vector(&name("ffn_norm.weight"), &[h])?,
                 router: matrix(&name("ffn_gate_inp.weight"), h, c.experts)?,
                 fixed,
@@ -495,9 +499,9 @@ impl<B: Backend> DeepSeek4Model<B> {
             });
         }
         let embedding: Matrix = weights.matrix("token_embd.weight", h, c.vocabulary)?;
-        let output: B::Weight = matrix("output.weight", h, c.vocabulary)?;
-        let head_hyper: HyperWeights<B> = hyper("output_hc", true)?;
-        let output_norm: B::Tensor = vector("output_norm.weight", &[h])?;
+        let output: Weight = matrix("output.weight", h, c.vocabulary)?;
+        let head_hyper: HyperWeights = hyper("output_hc", true)?;
+        let output_norm: Tensor = vector("output_norm.weight", &[h])?;
         for (layer, placed) in layers.iter_mut().zip(b.experts(experts)?) {
             layer.ffn.experts = Some(placed);
         }
@@ -527,16 +531,16 @@ impl<B: Backend> DeepSeek4Model<B> {
 
     /// The hyper-connection weights of `n` tokens: the block's input (or the
     /// head's), and `post` and `comb` for [`Backend::stream_post`].
-    fn hyper_pre(&self, w: &HyperWeights<B>, residual: &B::Tensor, n: usize) -> Result<HyperInput<B>, EngineError> {
+    fn hyper_pre(&self, w: &HyperWeights, residual: &Tensor, n: usize) -> Result<HyperInput, EngineError> {
         let c: &DeepSeek4Config = &self.config;
-        let b: &B = &self.backend;
+        let b: &Backend = &self.backend;
         let wide: usize = c.streams * c.hidden;
-        let mut normed: B::Tensor = b.zeros(n * wide)?;
+        let mut normed: Tensor = b.zeros(n * wide)?;
         b.group_rms_norm(residual, &self.ones, wide, c.eps, &mut normed)?;
-        let mut mixes: B::Tensor = b.zeros(n * w.manifold.mixes())?;
+        let mut mixes: Tensor = b.zeros(n * w.manifold.mixes())?;
         b.matmuls(&normed, n, &mut [(&w.projection, &mut mixes)])?;
         let (pre, post, comb) = w.manifold.all_weights(&b.read(&mixes)?, n);
-        let mut x: B::Tensor = b.zeros(n * c.hidden)?;
+        let mut x: Tensor = b.zeros(n * c.hidden)?;
         b.stream_mix(residual, &b.tensor(&pre)?, n, c.streams, &mut x)?;
         if w.manifold.is_head() {
             return Ok((x, None));
@@ -546,95 +550,131 @@ impl<B: Backend> DeepSeek4Model<B> {
 
     fn attention(
         &self,
-        w: &AttentionWeights<B>,
-        x: &B::Tensor,
+        w: &AttentionWeights,
+        x: &Tensor,
         n: usize,
         start: usize,
-        cache: &mut LatentCache,
-    ) -> Result<B::Tensor, EngineError> {
+        cache: &mut LayerCache,
+    ) -> Result<Tensor, EngineError> {
         let c: &DeepSeek4Config = &self.config;
-        let b: &B = &self.backend;
-        let (h, d, heads) = (c.hidden, c.head_dim, c.heads);
-        let mut q_low: B::Tensor = b.zeros(n * c.q_rank)?;
-        let mut keys: B::Tensor = b.zeros(n * d)?;
+        let b: &Backend = &self.backend;
+        let (d, heads) = (c.head_dim, c.heads);
+        let mut q_low: Tensor = b.output(n * c.q_rank)?;
+        let mut keys: Tensor = b.output(n * d)?;
         b.matmuls(x, n, &mut [(&w.q_a, &mut q_low), (&w.kv, &mut keys)])?;
-        let mut q_normed: B::Tensor = b.zeros(n * c.q_rank)?;
+        let mut q_normed: Tensor = b.output(n * c.q_rank)?;
         b.rms_norm(&q_low, &w.q_a_norm, c.eps, &mut q_normed)?;
-        let mut queries: B::Tensor = b.zeros(n * heads * d)?;
+        let mut queries: Tensor = b.output(n * heads * d)?;
         b.matmuls(&q_normed, n, &mut [(&w.q_b, &mut queries)])?;
-        let rope = |start: usize, inverse: bool| Some(HeadRope { rope: &w.rope, start, inverse });
+        let rope = HeadRope::from(&w.rope, start);
         let q_layout: HeadLayout = HeadLayout { n, heads, row: heads * d, stride: d, offset: 0, width: d };
-        b.heads(&mut queries, q_layout, HeadNorm::Plain(c.eps), rope(start, false))?;
-        let k_layout: HeadLayout = HeadLayout { n, heads: 1, row: d, stride: d, offset: 0, width: d };
-        b.heads(&mut keys, k_layout, HeadNorm::Weighted(&w.kv_norm, c.eps), rope(start, false))?;
-        let compress: Option<(B::Tensor, B::Tensor)> = match &w.compressor {
-            Some((kv, gate)) => {
-                let width: usize = w.params.compressor.as_ref().map(|p| p.width()).unwrap_or(0);
-                let (mut a, mut g) = (b.zeros(n * width)?, b.zeros(n * width)?);
-                b.matmuls(x, n, &mut [(kv, &mut a), (gate, &mut g)])?;
-                Some((a, g))
-            }
-            None => None,
-        };
-        let index: Option<[B::Tensor; 4]> = match (&w.indexer, &w.index_rope) {
-            (Some(iw), Some(index_rope)) => {
-                let (ih, id) = (c.indexer_heads, c.indexer_dim);
-                let mut iq: B::Tensor = b.zeros(n * ih * id)?;
-                b.matmuls(&q_normed, n, &mut [(&iw.query, &mut iq)])?;
-                let layout: HeadLayout = HeadLayout { n, heads: ih, row: ih * id, stride: id, offset: 0, width: id };
-                b.heads(&mut iq, layout, HeadNorm::None, Some(HeadRope { rope: index_rope, start, inverse: false }))?;
-                let (mut weights, mut kv, mut gate) = (b.zeros(n * ih)?, b.zeros(n * 2 * id)?, b.zeros(n * 2 * id)?);
-                b.matmuls(x, n, &mut [(&iw.weights, &mut weights), (&iw.kv, &mut kv), (&iw.gate, &mut gate)])?;
-                b.activate(&mut weights, 1.0 / ((id * ih) as f32).sqrt(), Activation::Identity)?;
-                Some([kv, gate, iq, weights])
+        b.heads(&mut queries, q_layout, HeadNorm::Plain(c.eps), Some(rope))?;
+        b.heads(&mut keys, single_heads(n, d), HeadNorm::Weighted(&w.kv_norm, c.eps), Some(rope))?;
+        cache.window.append(b, &keys, n, c.window)?;
+        if let (Some(weights), Some((state, rows))) = (&w.compressor, &mut cache.compressed)
+            && let Some((new, count)) = self.compress(weights, &w.rope, x, n, start, state)?
+        {
+            b.append_rows(rows, &new, count)?;
+        }
+        let ratio = w.compressor.as_ref().map_or(1, |weights| weights.shape.ratio);
+        let chosen = match (&w.indexer, &mut cache.index) {
+            (Some(weights), Some((state, keys))) => {
+                if let Some((new, count)) = self.compress(&weights.compressor, &weights.rope, x, n, start, state)? {
+                    b.append_keys(keys, &new, count)?;
+                }
+                let (heads, dim) = (c.indexer_heads, c.indexer_dim);
+                let mut queries: Tensor = b.output(n * heads * dim)?;
+                b.matmuls(&q_normed, n, &mut [(&weights.query, &mut queries)])?;
+                let layout = HeadLayout { n, heads, row: heads * dim, stride: dim, offset: 0, width: dim };
+                b.heads(&mut queries, layout, HeadNorm::None, Some(HeadRope::from(&weights.rope, start)))?;
+                let mut of_heads: Tensor = b.output(n * heads)?;
+                b.matmuls(x, n, &mut [(&weights.weights, &mut of_heads)])?;
+                let (queries, weights, top) = (&queries, Some(&of_heads), c.indexer_top_k);
+                let choice = KeyChoice { queries, weights, n, start, heads, per_key: ratio, top };
+                Some(b.select(keys, &choice, KeyGroups::None)?.0)
             }
             _ => None,
         };
-        let input: LatentTensors<'_, B> = LatentTensors {
-            n,
-            start,
-            queries: &queries,
-            keys: &keys,
-            compress: compress.as_ref().map(|(a, g)| (a, g)),
-            index: index.as_ref().map(|[a, b, c, d]| [a, b, c, d]),
-        };
-        let mut out: B::Tensor = b.zeros(n * heads * d)?;
-        b.latent_attention(&w.params, input, cache, &mut out)?;
-        b.heads(&mut out, q_layout, HeadNorm::None, rope(start, true))?;
-        // Each group of heads through its own projection.
-        let group: usize = heads * d / c.output_groups;
-        let rank: usize = c.output_rank;
-        let mut low: B::Tensor = b.zeros(n * c.output_groups * rank)?;
-        let mut part: B::Tensor = b.zeros(n * group)?;
-        let mut projected: B::Tensor = b.zeros(n * rank)?;
-        for (g, weight) in w.output_a.iter().enumerate() {
-            b.copy_columns(&out, heads * d, g * group, &mut part, group, 0, n, group)?;
-            b.matmuls(&part, n, &mut [(weight, &mut projected)])?;
-            b.copy_columns(&projected, rank, 0, &mut low, c.output_groups * rank, g * rank, n, rank)?;
+        let window = c.window;
+        let mut sources =
+            vec![AttentionSource { cache: &mut cache.window.rows, per_row: 1, window, selection: None, tails: false }];
+        if let Some((_, rows)) = &mut cache.compressed {
+            let (window, selection) = (usize::MAX, chosen.as_ref());
+            sources.push(AttentionSource { cache: rows, per_row: ratio, window, selection, tails: false });
         }
-        let mut y: B::Tensor = b.zeros(n * h)?;
-        b.matmuls(&low, n, &mut [(&w.output_b, &mut y)])?;
-        Ok(y)
+        let shape = AttentionShape { n, start, heads, kv_heads: 1, head_dim: d };
+        let mut out: Tensor = b.output(n * heads * d)?;
+        b.attention(&queries, Some(&w.sinks), shape, &mut sources, &mut out)?;
+        b.heads(&mut out, q_layout, HeadNorm::None, Some(rope.undone()))?;
+        project_groups(b, &out, n, &w.output_a, c.output_rank, (&w.output_b, c.hidden))
+    }
+
+    /// The rows of the blocks that `n` positions complete, and how many.
+    fn compress(
+        &self,
+        w: &CompressorWeights,
+        rope: &Rope,
+        x: &Tensor,
+        n: usize,
+        start: usize,
+        state: &mut Compressor,
+    ) -> Result<Option<(Tensor, usize)>, EngineError> {
+        let b: &Backend = &self.backend;
+        let width = w.shape.width();
+        let (mut kv, mut scores) = (b.output(n * width)?, b.output(n * width)?);
+        b.matmuls(x, n, &mut [(&w.kv, &mut kv), (&w.gate, &mut scores)])?;
+        let Some((mut rows, count)) = b.compress(state, &kv, Some(&scores), Some(&w.bias), n)? else {
+            return Ok(None);
+        };
+        let ratio = w.shape.ratio;
+        finish_blocks(b, &mut rows, count, (&w.norm, self.config.eps), rope, [start / ratio, ratio])?;
+        Ok(Some((rows, count)))
+    }
+
+    fn new_cache(&self, layer: &Layer) -> Result<LayerCache, EngineError> {
+        let (b, w) = (&self.backend, &layer.attention);
+        let compressed = match &w.compressor {
+            Some(own) => Some((Compressor::new(own.shape), b.row_cache(own.shape.dim)?)),
+            None => None,
+        };
+        let index = match &w.indexer {
+            Some(own) => Some((Compressor::new(own.compressor.shape), b.key_cache(own.compressor.shape.dim)?)),
+            None => None,
+        };
+        Ok(LayerCache { window: Window::new(b, self.config.head_dim)?, compressed, index })
+    }
+
+    fn copy_cache(&self, cache: &LayerCache) -> Result<LayerCache, EngineError> {
+        let b = &self.backend;
+        let compressed = match &cache.compressed {
+            Some((state, rows)) => Some((b.copy_compressor(state)?, rows.fork())),
+            None => None,
+        };
+        let index = match &cache.index {
+            Some((state, keys)) => Some((b.copy_compressor(state)?, keys.fork())),
+            None => None,
+        };
+        Ok(LayerCache { window: cache.window.fork(), compressed, index })
     }
 
     fn feed_forward(
         &self,
-        w: &FeedForwardWeights<B>,
-        x: &B::Tensor,
+        w: &FeedForwardWeights,
+        x: &Tensor,
         n: usize,
         tokens: &[u32],
-    ) -> Result<B::Tensor, EngineError> {
+    ) -> Result<Tensor, EngineError> {
         let c: &DeepSeek4Config = &self.config;
-        let b: &B = &self.backend;
-        let mut logits: B::Tensor = b.zeros(n * c.experts)?;
+        let b: &Backend = &self.backend;
+        let mut logits: Tensor = b.zeros(n * c.experts)?;
         b.matmuls(x, n, &mut [(&w.router, &mut logits)])?;
         let fixed: Option<Vec<usize>> = w.fixed.as_ref().map(|table| {
             let k: usize = c.experts_used;
             tokens.iter().flat_map(|t| table[*t as usize * k..(*t as usize + 1) * k].iter().copied()).collect()
         });
-        let mut y: B::Tensor = b.zeros(n * c.hidden)?;
-        let experts: &B::Experts = w.experts.as_ref().expect("experts are placed at load");
-        let shared: SharedExpert<'_, B> = SharedExpert {
+        let mut y: Tensor = b.zeros(n * c.hidden)?;
+        let experts: &Experts = w.experts.as_ref().expect("experts are placed at load");
+        let shared: SharedExpert<'_> = SharedExpert {
             gate: &w.shared_gate,
             up: &w.shared_up,
             down: &w.shared_down,
@@ -647,14 +687,13 @@ impl<B: Backend> DeepSeek4Model<B> {
     }
 }
 
-impl<B: Backend> Model for DeepSeek4Model<B> {
+impl Model for DeepSeek4Model {
     fn info(&self) -> &ModelInfo {
         &self.info
     }
 
     fn new_sequence(self: Arc<Self>, capacity: usize) -> Result<Box<dyn Sequence>, EngineError> {
-        let caches: Vec<LatentCache> =
-            self.layers.iter().map(|l| LatentCache::new(&l.attention.params, capacity)).collect::<Result<_, _>>()?;
+        let caches: Vec<LayerCache> = self.layers.iter().map(|l| self.new_cache(l)).collect::<Result<_, _>>()?;
         Ok(Box::new(DeepSeek4Sequence {
             model: self,
             caches,
@@ -666,7 +705,7 @@ impl<B: Backend> Model for DeepSeek4Model<B> {
     }
 }
 
-impl<B: Backend> Sequence for DeepSeek4Sequence<B> {
+impl Sequence for DeepSeek4Sequence {
     fn len(&self) -> usize {
         self.length
     }
@@ -681,7 +720,7 @@ impl<B: Backend> Sequence for DeepSeek4Sequence<B> {
         }
         Ok(Box::new(DeepSeek4Sequence {
             model: Arc::clone(&self.model),
-            caches: self.caches.clone(),
+            caches: self.caches.iter().map(|cache| self.model.copy_cache(cache)).collect::<Result<_, _>>()?,
             length: self.length,
             capacity: self.capacity,
             broken: false,
@@ -708,7 +747,7 @@ impl<B: Backend> Sequence for DeepSeek4Sequence<B> {
     }
 }
 
-impl<B: Backend> DeepSeek4Sequence<B> {
+impl DeepSeek4Sequence {
     fn consume(&mut self, tokens: &[u32], output: LogitRows<'_>) -> Result<Vec<Vec<f32>>, EngineError> {
         if self.broken {
             return Err(EngineError::Invalid("the sequence failed earlier and cannot continue".into()));
@@ -722,31 +761,30 @@ impl<B: Backend> DeepSeek4Sequence<B> {
     }
 }
 
-impl<B: Backend> DeepSeek4Sequence<B> {
+impl DeepSeek4Sequence {
     /// Consume the tokens and project just the requested rows.
     fn run(&mut self, tokens: &[u32], output: LogitRows<'_>) -> Result<Vec<Vec<f32>>, EngineError> {
-        let m: &DeepSeek4Model<B> = &self.model;
+        let m: &DeepSeek4Model = &self.model;
         let c: &DeepSeek4Config = &m.config;
-        let b: &B = &m.backend;
+        let b: &Backend = &m.backend;
         let n = crate::model::check_batch(tokens, self.length, self.capacity, c.vocabulary)?;
         let (h, streams) = (c.hidden, c.streams);
-        let wide = crate::model::embeddings(b.host_kernels(), &m.embedding, tokens, streams)?;
-        let mut residual = b.tensor_owned(wide)?;
+        let mut residual = b.embeddings(&m.embedding, tokens, streams)?;
         self.states_touched = true;
         for (layer, cache) in m.layers.iter().zip(self.caches.iter_mut()) {
             let (x, weights) = m.hyper_pre(&layer.attention_hyper, &residual, n)?;
             let (post, comb) = weights.expect("a layer's hyper-connection has post and comb");
-            let mut normed: B::Tensor = b.zeros(n * h)?;
+            let mut normed: Tensor = b.zeros(n * h)?;
             b.rms_norm(&x, &layer.attention.norm, c.eps, &mut normed)?;
-            let a: B::Tensor = m.attention(&layer.attention, &normed, n, self.length, cache)?;
-            let mut next: B::Tensor = b.zeros(n * streams * h)?;
+            let a: Tensor = m.attention(&layer.attention, &normed, n, self.length, cache)?;
+            let mut next: Tensor = b.zeros(n * streams * h)?;
             b.stream_post(&a, &residual, &post, &comb, n, streams, &mut next)?;
             residual = next;
             let (x, weights) = m.hyper_pre(&layer.ffn_hyper, &residual, n)?;
             let (post, comb) = weights.expect("a layer's hyper-connection has post and comb");
             b.rms_norm(&x, &layer.ffn.norm, c.eps, &mut normed)?;
-            let f: B::Tensor = m.feed_forward(&layer.ffn, &normed, n, tokens)?;
-            let mut next: B::Tensor = b.zeros(n * streams * h)?;
+            let f: Tensor = m.feed_forward(&layer.ffn, &normed, n, tokens)?;
+            let mut next: Tensor = b.zeros(n * streams * h)?;
             b.stream_post(&f, &residual, &post, &comb, n, streams, &mut next)?;
             residual = next;
         }
@@ -759,9 +797,9 @@ impl<B: Backend> DeepSeek4Sequence<B> {
         let first = n - rows;
         let last = if first == 0 { residual } else { b.slice(&residual, first * streams * h, rows * streams * h)? };
         let (x, _) = m.hyper_pre(&m.head_hyper, &last, rows)?;
-        let mut normed: B::Tensor = b.zeros(rows * h)?;
+        let mut normed: Tensor = b.zeros(rows * h)?;
         b.rms_norm(&x, &m.output_norm, c.eps, &mut normed)?;
-        let mut logits: B::Tensor = b.zeros(rows * c.vocabulary)?;
+        let mut logits: Tensor = b.zeros(rows * c.vocabulary)?;
         b.matmuls(&normed, rows, &mut [(&m.output, &mut logits)])?;
         output.finish(b, logits, c.vocabulary)
     }

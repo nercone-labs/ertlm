@@ -3,13 +3,14 @@
 pub mod deepseek4;
 pub mod deepseek41;
 mod delta;
+mod latent;
 pub mod nemochonk;
 pub mod qwen35;
 pub mod qwen4exp;
 
 use std::sync::Arc;
 
-use ertlm_compute::{AnyBackend, Backend};
+use ertlm_compute::Backend;
 
 use crate::errors::EngineError;
 use crate::model::Model;
@@ -31,15 +32,7 @@ impl Architectures {
     /// Load the model in `weights` onto `backend` with the implementation of
     /// its architecture. An architecture not listed in
     /// [`Architectures::SUPPORTED`] is an error.
-    pub fn load(weights: &Weights, backend: &AnyBackend) -> Result<Arc<dyn Model>, EngineError> {
-        match backend {
-            AnyBackend::Host(b) => Architectures::load_on(weights, Arc::clone(b)),
-            AnyBackend::Device(b) => Architectures::load_on(weights, Arc::clone(b)),
-        }
-    }
-
-    /// [`Architectures::load`] onto a backend of a known type.
-    pub fn load_on<B: Backend>(weights: &Weights, backend: Arc<B>) -> Result<Arc<dyn Model>, EngineError> {
+    pub fn load(weights: &Weights, backend: Arc<Backend>) -> Result<Arc<dyn Model>, EngineError> {
         Ok(match weights.architecture() {
             qwen35::Qwen35Config::ARCHITECTURE => Arc::new(qwen35::Qwen35Model::load(weights, backend)?),
             qwen4exp::Qwen4ExpConfig::ARCHITECTURE => Arc::new(qwen4exp::Qwen4ExpModel::load(weights, backend)?),

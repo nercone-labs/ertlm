@@ -372,6 +372,11 @@ impl Weights {
         let gate: Vec<Matrix> = self.matrices(&format!("{prefix}_gate_exps.weight"), hidden, feed_forward, count)?;
         let up: Vec<Matrix> = self.matrices(&format!("{prefix}_up_exps.weight"), hidden, feed_forward, count)?;
         let down: Vec<Matrix> = self.matrices(&format!("{prefix}_down_exps.weight"), feed_forward, hidden, count)?;
-        Ok(gate.into_iter().zip(up).zip(down).map(|((gate, up), down)| ExpertMatrices { gate, up, down }).collect())
+        Ok(gate
+            .into_iter()
+            .zip(up)
+            .zip(down)
+            .map(|((gate, up), down)| ExpertMatrices { gate: Some(gate), up, down })
+            .collect())
     }
 }

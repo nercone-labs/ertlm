@@ -1,7 +1,6 @@
 use std::sync::Arc;
 
-use ertlm_compute::{HostKernels, HostValues, Matrix, Ops};
-use rayon::prelude::*;
+use ertlm_compute::{Backend, HostValues, Ops, Tensor};
 
 use crate::errors::EngineError;
 
@@ -24,10 +23,10 @@ impl LogitRows<'_> {
         }
     }
 
-    pub(crate) fn finish<B: ertlm_compute::Backend>(
+    pub(crate) fn finish(
         self,
-        backend: &B,
-        logits: B::Tensor,
+        backend: &Backend,
+        logits: Tensor,
         vocabulary: usize,
     ) -> Result<Vec<Vec<f32>>, EngineError> {
         if let Self::Greedy(ids) = self {
@@ -59,34 +58,6 @@ pub(crate) fn check_batch(
         return Err(EngineError::Request(format!("token {id} is outside the vocabulary")));
     }
     Ok(tokens.len())
-}
-
-/// Decode validated tokens directly into their residual rows. Multi-stream
-/// models share the decode across copies of the same embedding.
-pub(crate) fn embeddings(
-    kernels: &HostKernels,
-    matrix: &Matrix,
-    tokens: &[u32],
-    streams: usize,
-) -> Result<Vec<f32>, EngineError> {
-    let h = matrix.columns;
-    let width =
-        h.checked_mul(streams).filter(|w| *w > 0).ok_or_else(|| EngineError::Invalid("embedding width".into()))?;
-    let len = width.checked_mul(tokens.len()).ok_or_else(|| EngineError::Request("embedding size overflow".into()))?;
-    let mut data = HostValues::zeros(len)?;
-    let decode = |(row, &token): (&mut [f32], &u32)| {
-        let (first, others) = row.split_at_mut(h);
-        matrix.decode_row(token as usize, first);
-        for stream in others.chunks_exact_mut(h) {
-            stream.copy_from_slice(first);
-        }
-    };
-    if tokens.len() < 4 || kernels.threads() == 1 {
-        data.chunks_exact_mut(width).zip(tokens).for_each(decode);
-    } else {
-        kernels.install(|| data.par_chunks_mut(width).zip(tokens).for_each(decode));
-    }
-    Ok(data)
 }
 
 /// A single output row is already contiguous and owned. Only batched

@@ -3,7 +3,7 @@
 mod common;
 
 use common::Fixture;
-use ertlm_device::{Activation, DeviceBuffer, HeadLayout, HeadNorm, NgramShape, Rotation};
+use ertlm_device::{Activation, DeviceBuffer, HeadLayout, HeadNorm, NgramShape, Rotation, Turn};
 
 /// `hyper_combine_norm`: residual[t, s] += block[t] * 2 * sigmoid(weights[t, s]),
 /// then out[t, s] = residual[t, s] / rms(residual[t, s]) * norm[s].
@@ -293,7 +293,7 @@ fn heads_are_normalized_and_rotated_in_place() {
         let weight = Fixture::random(layout.width, 12);
         let inverse: Vec<f32> = (0..pairs).map(|i| 10000f32.powf(-(i as f32) / pairs as f32)).collect();
         let frequencies = up(&inverse);
-        for interleaved in [false, true] {
+        for (interleaved, step) in [(false, 1), (true, 1), (true, 128)] {
             let offset = 5usize;
             let rotation = Rotation { inverse_frequencies: &frequencies, pairs, offset, interleaved, magnitude };
             let mut exact = Exact::wide(&x);
@@ -310,7 +310,7 @@ fn heads_are_normalized_and_rotated_in_place() {
                             (offset + i, offset + i + pairs)
                         };
                         // (The angle as the kernels compute it, in f32.)
-                        let angle = f64::from((start + t) as f32 * f);
+                        let angle = f64::from((start + t * step) as f32 * f);
                         let (sine, cosine) = angle.sin_cos();
                         let (p, q, m) = (head[a], head[b], f64::from(magnitude));
                         head[a] = (p * cosine - q * sine) * m;
@@ -320,14 +320,21 @@ fn heads_are_normalized_and_rotated_in_place() {
             }
             let mut heads = up(&x);
             device
-                .heads(&mut heads, layout, HeadNorm::Weighted(&up(&weight), eps), Some((rotation, start, false)))
+                .heads(
+                    &mut heads,
+                    layout,
+                    HeadNorm::Weighted(&up(&weight), eps),
+                    Some(Turn { rotation, start, step, inverse: false }),
+                )
                 .unwrap();
             let got = heads.download_f32(x.len()).unwrap();
             for (i, (g, e)) in got.iter().zip(&exact).enumerate() {
                 assert!((f64::from(*g) - e).abs() < 2e-3, "interleaved {interleaved} value {i}: {g} against {e}");
             }
             // Undone, only the norm is left.
-            device.heads(&mut heads, layout, HeadNorm::None, Some((rotation, start, true))).unwrap();
+            device
+                .heads(&mut heads, layout, HeadNorm::None, Some(Turn { rotation, start, step, inverse: true }))
+                .unwrap();
             let mut normed = up(&x);
             device.heads(&mut normed, layout, HeadNorm::Weighted(&up(&weight), eps), None).unwrap();
             let (a, b) = (heads.download_f32(x.len()).unwrap(), normed.download_f32(x.len()).unwrap());

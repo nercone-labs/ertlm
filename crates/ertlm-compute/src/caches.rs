@@ -3,14 +3,14 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use ertlm_device::{Device, KVType, PagePool, PagedIndexer, PagedKV};
+use ertlm_device::{Device, KVType, PagePool, PagedIndexer, PagedKV, PagedKeys};
 
 use crate::error::ComputeError;
 use crate::lock::Locked;
 
 /// The pages of a model's caches: a pool per size of page, and how much
 /// memory the routed experts leave for each.
-pub(super) struct CachePages {
+pub(crate) struct CachePages {
     kv_type: KVType,
     /// Device memory that pages leave free beyond their plan.
     floor: usize,
@@ -44,8 +44,8 @@ impl CachePages {
         CachePages { kv_type, floor, positions, plan: Mutex::default(), pools: Mutex::default() }
     }
 
-    fn page_bytes(&self, width: usize) -> Result<usize, ComputeError> {
-        self.kv_type.page_bytes(width).ok_or_else(|| {
+    fn page_bytes(&self, width: usize, tied: bool) -> Result<usize, ComputeError> {
+        self.kv_type.page_bytes(width, tied).ok_or_else(|| {
             ComputeError::Unsupported(format!("a key/value cache of {width} values per position as {:?}", self.kv_type))
         })
     }
@@ -62,9 +62,19 @@ impl CachePages {
         let pages = self.positions.min(positions).div_ceil(PagedKV::PAGE);
         let mut plan = CachePlan::default();
         for width in widths {
-            plan.add(self.page_bytes(*width)?, pages);
+            plan.add(self.page_bytes(*width, false)?, pages);
         }
         *self.plan.locked() = plan;
+        Ok(())
+    }
+
+    /// Plan for tied caches too, each `(width, per_row)`: a row for that many
+    /// positions.
+    pub fn plan_rows(&self, caches: &[(usize, usize)], positions: usize) -> Result<(), ComputeError> {
+        for (width, per_row) in caches {
+            let pages = self.positions.min(positions).div_ceil((*per_row).max(1)).div_ceil(PagedKV::PAGE);
+            self.plan.locked().add(self.page_bytes(*width, true)?, pages);
+        }
         Ok(())
     }
 
@@ -75,8 +85,8 @@ impl CachePages {
         caches.iter().try_for_each(|(dim, block)| CachePages::check_indexer(*dim, *block))?;
         let mut plan = self.plan.locked();
         for (dim, block) in caches {
-            let pages = self.positions.min(positions).div_ceil(*block).div_ceil(PagedIndexer::PAGE);
-            plan.add(PagedIndexer::page_bytes(*dim), pages);
+            let pages = self.positions.min(positions).div_ceil(*block).div_ceil(PagedKeys::PAGE);
+            plan.add(PagedKeys::page_bytes(*dim), pages);
         }
         Ok(())
     }
@@ -113,14 +123,21 @@ impl CachePages {
         Ok(pool)
     }
 
-    pub fn kv_cache(&self, device: &Arc<Device>, width: usize) -> Result<PagedKV, ComputeError> {
-        let pool = self.pool(device, self.page_bytes(width)?)?;
-        Ok(PagedKV::new(&pool, self.kv_type, width)?)
+    /// A cache of `width` values per position, whose keys are its values too if
+    /// it is `tied`.
+    pub fn kv_cache(&self, device: &Arc<Device>, width: usize, tied: bool) -> Result<PagedKV, ComputeError> {
+        let pool = self.pool(device, self.page_bytes(width, tied)?)?;
+        Ok(PagedKV::new(&pool, self.kv_type, width, tied)?)
+    }
+
+    pub fn keys(&self, device: &Arc<Device>, dim: usize) -> Result<PagedKeys, ComputeError> {
+        CachePages::check_indexer(dim, 1)?;
+        Ok(PagedKeys::new(&self.pool(device, PagedKeys::page_bytes(dim))?, dim)?)
     }
 
     pub fn indexer(&self, device: &Arc<Device>, dim: usize, block: usize) -> Result<PagedIndexer, ComputeError> {
         CachePages::check_indexer(dim, block)?;
-        let pool = self.pool(device, PagedIndexer::page_bytes(dim))?;
+        let pool = self.pool(device, PagedKeys::page_bytes(dim))?;
         Ok(PagedIndexer::new(&pool, dim, block)?)
     }
 }

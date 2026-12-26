@@ -1,5 +1,7 @@
 use std::fmt;
 
+use ertlm_quant::GGMLType;
+
 /// Why an operation on a [`Device`](crate::Device) could not be done.
 #[derive(Clone, Debug, PartialEq)]
 pub enum DeviceError {
@@ -9,7 +11,7 @@ pub enum DeviceError {
     /// kernels may have queued some of them: what it writes is undefined.
     OutOfMemory { bytes: usize },
     /// The kernels do not decode this ggml element type.
-    UnsupportedType(u32),
+    UnsupportedType(GGMLType),
     /// The driver, or the compiler of the kernels, reported a failure. What the
     /// operation writes is undefined; after a failure of work that was handed
     /// to the device, every later operation of the device fails too.
@@ -42,7 +44,7 @@ impl fmt::Display for DeviceError {
         match self {
             DeviceError::Argument(message) => write!(f, "invalid argument: {message}"),
             DeviceError::OutOfMemory { bytes } => write!(f, "out of device memory: no room for {bytes} bytes"),
-            DeviceError::UnsupportedType(id) => write!(f, "the device kernels do not decode ggml type {id}"),
+            DeviceError::UnsupportedType(t) => write!(f, "the kernels do not decode the element type {t}"),
             DeviceError::Device(error) => write!(f, "device: {error}"),
         }
     }

@@ -1,19 +1,19 @@
 //! Row placement for dense decoders slightly larger than device memory.
-//! A small fraction of every large product can run on the host while the
+//! A small fraction of every large product can run on the processor while the
 //! device reads the rest. The input and each weight row cross the bus at
 //! most once per batch. Larger spills retain whole-matrix placement.
 
 use ertlm_gguf::GGUFTensorInfo;
 use ertlm_quant::GGMLType;
 
-use super::{DeviceBackend, DeviceWeight};
 use crate::backend::Backend;
 use crate::error::ComputeError;
 use crate::matrix::Matrix;
+use crate::weights::Weight;
 
 /// Fraction of the eligible weight bytes to leave in host memory.
 #[derive(Clone, Copy, Default)]
-pub(super) struct Plan {
+pub(crate) struct Plan {
     host: u64,
     eligible: u64,
 }
@@ -26,7 +26,7 @@ impl Plan {
             && columns >= 512
     }
 
-    pub(super) fn new<'a>(tensors: impl Iterator<Item = &'a GGUFTensorInfo>, room: usize) -> Self {
+    pub(crate) fn new<'a>(tensors: impl Iterator<Item = &'a GGUFTensorInfo>, room: usize) -> Self {
         let mut total = 0u64;
         let mut eligible = 0u64;
         for t in tensors {
@@ -65,14 +65,14 @@ impl Plan {
         (rows - on_host) / 128 * 128
     }
 
-    pub(super) fn place(self, backend: &DeviceBackend, m: &Matrix) -> Result<DeviceWeight, ComputeError> {
+    pub(crate) fn place(self, backend: &Backend, m: &Matrix) -> Result<Weight, ComputeError> {
         if self.host != 0 && Self::candidate(m.element_type, m.rows as u64, m.columns as u64, m.bytes().len() as u64) {
             let first = self.first(m.rows);
             if first > 0
                 && first < m.rows
                 && let Some(front) = backend.device_matrix(&m.rows_view(0..first), backend.room())?
             {
-                return Ok(DeviceWeight::Host(backend.host_matrix(m.rows_view(first..m.rows), Some(front))));
+                return Ok(Weight::Host(Box::new(backend.host_matrix(m.rows_view(first..m.rows), Some(front))?)));
             }
         }
         backend.weight(m)

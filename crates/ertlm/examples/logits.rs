@@ -17,7 +17,6 @@
 //! quantization error against the same GGUF. This is a second diagnostic
 //! alongside the independently implemented llama.cpp reference. Use
 //! ERTLM_PREFILL_ONLY=1 to skip the autoregressive comparison.
-//! ERTLM_CPU_Q16=1 selects the same CPU precision as --cpu-q16.
 //! Teacher-forced scores use ids[i+1] after row i, excluding the last
 //! prediction because there is no held-out continuation in ids.txt.
 
@@ -27,7 +26,7 @@ use std::sync::Arc;
 
 use ertlm::gguf::GGUFSplit;
 use ertlm::tokenizer::Tokenizer;
-use ertlm::{AnyBackend, Architectures, DeviceChoice, DeviceOptions, HostKernels, Model, Sampler, Sequence, Weights};
+use ertlm::{Architectures, Backend, DeviceChoice, DeviceOptions, Model, Sampler, Sequence, Weights};
 
 // Stream the reference twice, retaining only a single vocabulary row.
 // Validate the header against the actual model and ids before allocating.
@@ -77,27 +76,24 @@ struct Compare {
 }
 
 impl Compare {
-    /// `ERTLM_DEVICE` (default cpu); the CPU is exact with `ERTLM_EXACT` set,
+    /// `ERTLM_DEVICE` (default cpu); products keep f32 activations with `ERTLM_EXACT` set,
     /// and a GPU keeps 16-bit float matrices as they are with `ERTLM_GPU_FULL`.
     /// Use `ERTLM_GPU_KEEP_MIB` to exempt only matrices up to that size.
-    fn device() -> AnyBackend {
+    fn device() -> Backend {
         let exact: bool = std::env::var_os("ERTLM_EXACT").is_some();
         let choice: DeviceChoice =
             DeviceChoice::parse(&std::env::var("ERTLM_DEVICE").unwrap_or_else(|_| "cpu".into())).expect("ERTLM_DEVICE");
-        let gpu: DeviceOptions = DeviceOptions {
+        let threads = std::env::var("ERTLM_LOGITS_THREADS").ok().map(|s| s.parse().expect("ERTLM_LOGITS_THREADS"));
+        let options: DeviceOptions = DeviceOptions {
+            threads,
+            exact,
             compact_weights: std::env::var_os("ERTLM_GPU_FULL").is_none(),
             keep_bytes: std::env::var("ERTLM_GPU_KEEP_MIB").map_or(0, |v| {
                 v.parse::<usize>().ok().and_then(|mib| mib.checked_mul(1 << 20)).expect("ERTLM_GPU_KEEP_MIB")
             }),
             ..DeviceOptions::default()
         };
-        let threads = std::env::var("ERTLM_LOGITS_THREADS").map_or(0, |s| s.parse().expect("ERTLM_LOGITS_THREADS"));
-        AnyBackend::open(
-            choice,
-            HostKernels::new(threads).exact(exact).q16(std::env::var_os("ERTLM_CPU_Q16").is_some()),
-            gpu,
-        )
-        .expect("device")
+        Backend::open(choice, options).expect("device")
     }
 
     /// The normalizer is kept separate from the maximum. Adding a small
@@ -242,7 +238,7 @@ fn main() {
     assert!(!ids.is_empty() && chunk > 0, "empty input or zero chunk length");
     let file = if write { None } else { Some(std::fs::File::open(&args[2]).expect("reference file")) };
     let weights: Weights = Weights::new(split).expect("weights");
-    let model: Arc<dyn Model> = Architectures::load(&weights, &Compare::device()).expect("load");
+    let model: Arc<dyn Model> = Architectures::load(&weights, Arc::new(Compare::device())).expect("load");
     let Some(file) = file else {
         let out = std::fs::File::create_new(&args[2]).expect("new output file");
         write_rows(BufWriter::new(out), model, &ids, chunk);

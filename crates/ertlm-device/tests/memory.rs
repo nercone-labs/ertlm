@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use common::Fixture;
 use ertlm_device::{
-    Device, DeviceBuffer, DeviceError, DeviceEvent, DeviceRoutes, ExpertLists, ExpertRouting, ExpertShape,
+    Device, DeviceBuffer, DeviceError, DeviceEvent, DeviceRoutes, ExpertGate, ExpertLists, ExpertRouting, ExpertShape,
     ExpertWeights, Gating, PinnedSource,
 };
 use ertlm_quant::GGMLType;
@@ -14,7 +14,7 @@ use ertlm_quant::GGMLType;
 #[test]
 fn bad_sizes_are_refused_before_launching() {
     Fixture::each(|device| {
-        let q4_0: u32 = GGMLType::Q4_0.id();
+        let q4_0 = GGMLType::Q4_0;
         let weights: DeviceBuffer = device.zeros(64 * 18).unwrap();
         let mut small: DeviceBuffer = device.zeros(64 * 4).unwrap();
         // 64 blocks of 32 values do not fit 64 floats.
@@ -87,7 +87,7 @@ fn memory_dropped_under_a_copy_alongside_is_not_written_by_it_later() {
         for round in 0..40 {
             let mut y: DeviceBuffer = device.alloc(64 * 512 * 4).unwrap();
             for _ in 0..4 {
-                device.matmul(GGMLType::F32.id(), &weights, 512, 4096, 4096 * 4, &x, 64, &mut y).unwrap();
+                device.matmul(GGMLType::F32, &weights, 512, 4096, 4096 * 4, &x, 64, &mut y).unwrap();
             }
             let after = device.event().unwrap();
             let target: DeviceBuffer = device.alloc(bytes).unwrap();
@@ -250,7 +250,7 @@ fn buffers_of_another_gpu_are_refused() {
         assert!(b.add(&mut mine, &theirs, 64).is_err());
         let mut theirs_out: DeviceBuffer = a.zeros(64 * 4).unwrap();
         assert!(b.add(&mut theirs_out, &mine, 64).is_err());
-        assert!(b.matmul(GGMLType::F32.id(), &theirs, 8, 8, 32, &mine, 1, &mut b.zeros(8 * 4).unwrap()).is_err());
+        assert!(b.matmul(GGMLType::F32, &theirs, 8, 8, 32, &mine, 1, &mut b.zeros(8 * 4).unwrap()).is_err());
         let rows = a.upload_rows(&[0, 1], 8).unwrap();
         assert!(b.gather_rows(&mine, &rows, 8, &mut b.zeros(16 * 4).unwrap()).is_err());
         let mut copy: DeviceBuffer = b.zeros(64 * 4).unwrap();
@@ -268,6 +268,7 @@ fn buffers_of_another_gpu_are_refused() {
             normalize_epsilon: None,
             scale: 1.0,
             bias: None,
+            bias_on_logits: false,
         };
         let routes_of = |device: &Arc<Device>| -> DeviceRoutes {
             let logits: DeviceBuffer = device.upload_f32(&Fixture::random(n * experts, 61)).unwrap();
@@ -277,7 +278,7 @@ fn buffers_of_another_gpu_are_refused() {
         let refused = |error: DeviceError| assert!(error.to_string().contains("another device"), "{error}");
         let Err(error) = b.expert_lists(&theirs) else { panic!("routes of another device were taken") };
         refused(error);
-        let shape = ExpertShape { hidden, ff, gate_type: GGMLType::F32.id(), down_type: GGMLType::F32.id() };
+        let shape = ExpertShape { hidden, ff, gate_type: GGMLType::F32, down_type: GGMLType::F32 };
         let (their_lists, my_lists): (ExpertLists, ExpertLists) =
             (a.expert_lists(&theirs).unwrap(), b.expert_lists(&mine).unwrap());
         let stored: Vec<[DeviceBuffer; 3]> = (0..experts)
@@ -293,11 +294,20 @@ fn buffers_of_another_gpu_are_refused() {
             stored.iter().map(|[g, u, d]| ExpertWeights { gate: g, up: u, down: d, offsets: [0, 0, 0] }).collect();
         let x: DeviceBuffer = b.zeros(n * hidden * 4).unwrap();
         let mut out: DeviceBuffer = b.zeros(n * k * hidden * 4).unwrap();
-        let Err(error) = b.moe_experts_listed(shape, &weights, &their_lists, &x, None, &mut out, n * k) else {
+        let Err(error) = b.moe_experts_listed(
+            shape,
+            &weights,
+            &their_lists,
+            &x,
+            ExpertGate::SwiGLU { limit: None },
+            &mut out,
+            n * k,
+        ) else {
             panic!("lists of another device were taken")
         };
         refused(error);
-        b.moe_experts_listed(shape, &weights, &my_lists, &x, None, &mut out, n * k).unwrap();
+        b.moe_experts_listed(shape, &weights, &my_lists, &x, ExpertGate::SwiGLU { limit: None }, &mut out, n * k)
+            .unwrap();
         b.synchronize().unwrap();
     });
 }

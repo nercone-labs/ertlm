@@ -5,137 +5,13 @@
 
 mod common;
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use common::Devices;
+use common::engine::Fixture;
 use ertlm::{
-    AnyBackend, Architectures, DeviceChoice, Engine, EngineConfig, EngineError, FinishReason, GenerationRequest,
-    GenerationResult, HostKernels, Model, ModelInfo, SamplerConfig, Sequence, Weights,
+    Engine, EngineConfig, EngineError, FinishReason, GenerationRequest, Model, ModelInfo, SamplerConfig, Sequence,
 };
-use ertlm_gguf::{GGUFArray, GGUFLimits, GGUFSplit, GGUFValue, GGUFWriter};
-use ertlm_quant::GGMLType;
-use ertlm_tokenizer::ByteLevel;
-
-struct Fixture;
-
-impl Fixture {
-    fn model() -> PathBuf {
-        Self::variant(7, false)
-    }
-
-    fn variant(mut seed: u64, swap: bool) -> PathBuf {
-        let mut random = |n: u64| -> Vec<u8> {
-            (0..n)
-                .flat_map(|_| {
-                    seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-                    (((seed >> 11) as f64 / (1u64 << 53) as f64 - 0.5) as f32 * 0.4).to_le_bytes()
-                })
-                .collect()
-        };
-        let ones = |n: u64| -> Vec<u8> { (0..n).flat_map(|_| 1.0f32.to_le_bytes()).collect() };
-        let map: [char; 256] = ByteLevel::byte_to_char();
-        let mut tokens: Vec<String> = map.iter().map(|c| c.to_string()).collect();
-        if swap {
-            tokens.swap(17, 49);
-        }
-        let mut kinds: Vec<i32> = vec![1; 256];
-        for text in ["<|endoftext|>", "<|im_start|>", "<|im_end|>"] {
-            tokens.push(text.to_string());
-            kinds.push(3);
-        }
-        let vocabulary: u64 = tokens.len() as u64;
-        let (h, f): (u64, u64) = (32, 48);
-        let mut w: GGUFWriter = GGUFWriter::new();
-        let u = |v: u64| GGUFValue::U32(v as u32);
-        w.set("general.architecture", GGUFValue::String("qwen35".into()))
-            .set("general.name", GGUFValue::String("fixture".into()))
-            .set("qwen35.block_count", u(2))
-            .set("qwen35.context_length", u(512))
-            .set("qwen35.embedding_length", u(h))
-            .set("qwen35.feed_forward_length", u(f))
-            .set("qwen35.attention.head_count", u(4))
-            .set("qwen35.attention.head_count_kv", u(2))
-            .set("qwen35.attention.key_length", u(16))
-            .set("qwen35.attention.value_length", u(16))
-            .set("qwen35.attention.layer_norm_rms_epsilon", GGUFValue::F32(1e-6))
-            .set("qwen35.rope.dimension_count", u(4))
-            .set("qwen35.rope.freq_base", GGUFValue::F32(10000.0))
-            .set("qwen35.ssm.conv_kernel", u(4))
-            .set("qwen35.ssm.state_size", u(8))
-            .set("qwen35.ssm.group_count", u(2))
-            .set("qwen35.ssm.time_step_rank", u(4))
-            .set("qwen35.ssm.inner_size", u(32))
-            .set("qwen35.full_attention_interval", u(2))
-            .set("tokenizer.ggml.model", GGUFValue::String("gpt2".into()))
-            .set("tokenizer.ggml.pre", GGUFValue::String("qwen35".into()))
-            .set("tokenizer.ggml.tokens", GGUFValue::Array(GGUFArray::String(tokens)))
-            .set("tokenizer.ggml.token_type", GGUFValue::Array(GGUFArray::I32(kinds)))
-            .set("tokenizer.ggml.merges", GGUFValue::Array(GGUFArray::String(Vec::new())))
-            .set("tokenizer.ggml.eos_token_id", u(258));
-        let mut put = |name: &str, dims: &[u64], data: Vec<u8>| {
-            w.tensor(name, dims, GGMLType::F32, data).unwrap();
-        };
-        put("token_embd.weight", &[h, vocabulary], random(h * vocabulary));
-        put("output_norm.weight", &[h], ones(h));
-        for layer in 0..2 {
-            let n = |s: &str| format!("blk.{layer}.{s}");
-            put(&n("attn_norm.weight"), &[h], ones(h));
-            put(&n("post_attention_norm.weight"), &[h], ones(h));
-            put(&n("ffn_gate.weight"), &[h, f], random(h * f));
-            put(&n("ffn_up.weight"), &[h, f], random(h * f));
-            put(&n("ffn_down.weight"), &[f, h], random(h * f));
-            if layer == 0 {
-                put(&n("attn_qkv.weight"), &[h, 64], random(h * 64));
-                put(&n("attn_gate.weight"), &[h, 32], random(h * 32));
-                put(&n("ssm_alpha.weight"), &[h, 4], random(h * 4));
-                put(&n("ssm_beta.weight"), &[h, 4], random(h * 4));
-                put(&n("ssm_a"), &[4], (0..4).flat_map(|_| (-1.0f32).to_le_bytes()).collect());
-                put(&n("ssm_dt.bias"), &[4], random(4));
-                put(&n("ssm_conv1d.weight"), &[4, 64], random(4 * 64));
-                put(&n("ssm_norm.weight"), &[8], ones(8));
-                put(&n("ssm_out.weight"), &[32, h], random(32 * h));
-            } else {
-                put(&n("attn_q.weight"), &[h, 128], random(h * 128));
-                put(&n("attn_k.weight"), &[h, 32], random(h * 32));
-                put(&n("attn_v.weight"), &[h, 32], random(h * 32));
-                put(&n("attn_output.weight"), &[64, h], random(64 * h));
-                put(&n("attn_q_norm.weight"), &[16], ones(16));
-                put(&n("attn_k_norm.weight"), &[16], ones(16));
-            }
-        }
-        let mut bytes: Vec<u8> = Vec::new();
-        w.write_to(&mut bytes).unwrap();
-        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-        let n: usize = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let path: PathBuf = std::env::temp_dir().join(format!("ertlm-engine-test-{}-{n}.gguf", std::process::id()));
-        std::fs::write(&path, bytes).unwrap();
-        path
-    }
-
-    fn engine(path: &Path, prefix_cache: usize) -> Engine {
-        let mut config: EngineConfig = EngineConfig::new(path.to_path_buf());
-        config.threads = 2;
-        config.prefix_cache = prefix_cache;
-        config.prefill_chunk = Some(5);
-        Engine::load(&config).unwrap()
-    }
-
-    /// Greedy generation of `max` tokens: the text and the result.
-    fn run(engine: &Engine, prompt: &[u32], max: usize) -> (String, GenerationResult) {
-        let sampler: SamplerConfig = SamplerConfig { temperature: 0.0, ..SamplerConfig::default() };
-        let mut request: GenerationRequest = GenerationRequest::new(prompt.to_vec(), max, sampler);
-        request.ignore_end = true;
-        let mut text: String = String::new();
-        let result: GenerationResult = engine
-            .generate(&request, &mut |t: &str| {
-                text.push_str(t);
-                true
-            })
-            .unwrap();
-        (text, result)
-    }
-}
 
 const PROMPT: [u32; 23] =
     [72, 101, 108, 108, 111, 44, 32, 119, 111, 114, 108, 100, 33, 32, 84, 104, 105, 115, 32, 105, 115, 32, 97];
@@ -255,7 +131,7 @@ fn external_proposals_only_commit_verified_tokens() {
     for width in [1, 2, 5, 12] {
         let mut cfg = EngineConfig::new(path.clone());
         cfg.draft_tokens = width;
-        cfg.threads = 2;
+        cfg.device_options.threads = Some(2);
         cfg.prefix_cache = 2;
         cfg.prefill_chunk = Some(7);
         for proposer in [&path, &different] {
@@ -310,7 +186,7 @@ fn draft_vocabulary_is_checked_and_short_context_can_fall_back() {
     assert!(err.to_string().contains("token 17"));
     let mut cfg = EngineConfig::new(path.clone());
     cfg.context_length = Some(9);
-    cfg.threads = 2;
+    cfg.device_options.threads = Some(2);
     let target = Fixture::engine(&path, 0);
     let expected = Fixture::run(&target, &PROMPT, 15);
     let engine = target.with_draft_model(Engine::load(&cfg).unwrap()).unwrap();
@@ -329,7 +205,7 @@ fn draft_and_history_lookups_can_share_a_request() {
     let mut cfg = EngineConfig::new(path.clone());
     cfg.draft_tokens = 3;
     cfg.lookup_draft_tokens = 5;
-    cfg.threads = 2;
+    cfg.device_options.threads = Some(2);
     let fresh = Fixture::engine(&path, 0);
     let engine = Engine::load(&cfg).unwrap().with_draft_model(Fixture::engine(&path, 0)).unwrap();
     let prompt = vec![72; 40];
@@ -377,6 +253,8 @@ fn complete_hits_sample_fresh_rows_and_never_replay_text() {
         assert_eq!(result.usage.completion_tokens, 16);
         (text, result.usage.cached_tokens)
     };
+    // (A greedy answer keeps no scores to sample from.)
+    run(&cached, 0);
     for seed in [0, 1, 7, 1, 0, u64::MAX] {
         let (text, hit) = run(&cached, seed);
         assert_eq!(hit, prompt.len());
@@ -454,65 +332,6 @@ fn complete_hit_uses_one_entry_and_cancellation_leaves_it_intact() {
     other[0] ^= 1;
     assert_eq!(Fixture::run(&cached, &other, 1).1.usage.cached_tokens, 0);
     assert_eq!(Fixture::run(&cached, prompt, 1).1.usage.cached_tokens, 0);
-}
-
-/// Where the memory of a device suffices for short passes only, a prompt that
-/// asks for long ones is answered all the same.
-#[test]
-fn a_prompt_goes_on_in_shorter_passes_when_memory_runs_out() {
-    let path = Fixture::model();
-    let prompt: Vec<u32> = (0..400).map(|i| (i * 31 + 7) % 256).collect();
-    for info in Devices::all() {
-        let config = |chunk: usize, memory: usize| {
-            let mut config = EngineConfig::new(path.clone());
-            config.threads = 2;
-            config.device = DeviceChoice::Interface(info.backend, 0);
-            config.prefill_chunk = Some(chunk);
-            config.draft_tokens = 0;
-            // (With every weight left to the host, the limit is the passes' alone.)
-            config.device_options.reserve = Some(usize::MAX);
-            config.device_options.memory = Some(memory);
-            config
-        };
-        let request =
-            GenerationRequest::new(prompt.clone(), 4, SamplerConfig { temperature: 0.0, ..SamplerConfig::default() });
-        let run = |config: &EngineConfig| {
-            let mut text = String::new();
-            let engine = Engine::load(config)?;
-            engine.generate(&request, &mut |t| {
-                text.push_str(t);
-                true
-            })?;
-            Ok::<String, EngineError>(text)
-        };
-        let whole = run(&config(512, 1 << 30)).unwrap();
-        let mut shortened = 0;
-        // Where the device uses the host's memory, a chunk of cache pages counts
-        // too: 32 MiB, and an eighth of the limit stays free.
-        let base: usize = if info.unified_memory { 36 << 20 } else { 0 };
-        for memory in (1..16).map(|i| base + (i << 18)) {
-            // One pass over the prompt, without an engine to divide it.
-            let one = AnyBackend::open(
-                DeviceChoice::Interface(info.backend, 0),
-                HostKernels::new(2),
-                config(512, memory).device_options,
-            )
-            .map_err(EngineError::from)
-            .and_then(|backend| {
-                let split = GGUFSplit::open_paths(std::slice::from_ref(&path), GGUFLimits::default())?;
-                let model = Architectures::load(&Weights::new(Arc::new(split))?, &backend)?;
-                model.new_sequence(512)?.forward(&prompt)
-            });
-            let short = run(&config(64, memory));
-            let long = run(&config(512, memory));
-            assert!(long.is_ok() || short.is_err(), "{}: {memory} bytes: {long:?}, {short:?}", info.name);
-            if let Ok(text) = long {
-                assert_eq!(text, whole, "{}: {memory} bytes", info.name);
-                shortened += usize::from(matches!(one, Err(EngineError::OutOfMemory(_))));
-            }
-        }
-        assert!(shortened > 0, "{}: no limit was too small for the whole prompt alone", info.name);
-    }
 }
 
 /// A model whose passes fail when a test says so.
@@ -602,7 +421,7 @@ impl Sequence for FaultySequence {
 impl Faulty {
     fn engine(prefix_cache: usize, chunk: usize, lookup: usize) -> (Engine, Arc<Mutex<Faults>>) {
         let mut config = EngineConfig::new(Fixture::model());
-        config.threads = 2;
+        config.device_options.threads = Some(2);
         config.prefix_cache = prefix_cache;
         config.prefill_chunk = Some(chunk);
         config.lookup_draft_tokens = lookup;

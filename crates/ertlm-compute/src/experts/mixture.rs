@@ -1,23 +1,25 @@
 //! A mixture-of-experts call: routed on the device when it holds every
-//! expert, else on the host, with the experts shared between the two.
+//! expert, else on the host, with the experts shared between the device and the
+//! processor.
 
 use std::cmp::Reverse;
 use std::collections::VecDeque;
 use std::sync::Arc;
 
-use ertlm_device::{DeviceBuffer, DeviceEvent, ExpertJob, ExpertRouting, ExpertShape};
+use ertlm_device::{Activation, DeviceBuffer, DeviceEvent, ExpertGate, ExpertJob, ExpertRouting, ExpertShape};
 use ertlm_quant::GGMLType;
 
-use super::DeviceExperts;
+use super::Experts;
 use super::copies::{Copying, Prefetch};
 use super::layout::{ExpertLayout, ExpertParts};
-use crate::backend::{Backend, SharedExpert};
-use crate::device::{DeviceBackend, DeviceTensor, DeviceWeight};
+use crate::backend::{Backend, Tensor};
 use crate::error::ComputeError;
-use crate::host::ops::Ops;
-use crate::host::values::HostValues;
 use crate::lock::Locked;
-use crate::routing::{ExpertBatches, ExpertMatrices, Route, Routing};
+use crate::operands::SharedExpert;
+use crate::ops::Ops;
+use crate::routing::{ExpertBatches, Route, Routing};
+use crate::values::HostValues;
+use crate::weights::Weight;
 
 /// An expert and the `(token, slot)` pairs that chose it: `slot` is its rank
 /// in the token's route.
@@ -27,13 +29,13 @@ type ExpertBatch = (usize, Vec<(usize, usize)>);
 /// goes to row `t * k + s` of the slots; those of the shared expert follow.
 #[derive(Clone, Copy)]
 struct Call<'a> {
-    x: &'a DeviceTensor,
+    x: &'a DeviceBuffer,
     n: usize,
     k: usize,
     /// Rows of the slots.
     rows: usize,
-    /// The limit of the routed experts' SwiGLU.
-    limit: Option<f32>,
+    /// What the routed experts do.
+    gate: ExpertGate,
 }
 
 /// An expert to queue: the tokens it reads, and the slots it writes.
@@ -41,7 +43,7 @@ struct Queued<'a> {
     parts: ExpertParts<'a>,
     tokens: Vec<usize>,
     targets: Vec<usize>,
-    limit: Option<f32>,
+    gate: ExpertGate,
 }
 
 impl<'a> Queued<'a> {
@@ -50,18 +52,19 @@ impl<'a> Queued<'a> {
             parts,
             tokens: batch.1.iter().map(|(t, _)| *t).collect(),
             targets: batch.1.iter().map(|(t, slot)| t * call.k + slot).collect(),
-            limit: call.limit,
+            gate: call.gate,
         }
     }
 
     /// The shared expert reads every token and writes the slots after the routed ones.
     fn shared(call: &Call<'_>, parts: ExpertParts<'a>, limit: Option<f32>) -> Queued<'a> {
+        let gate = ExpertGate::SwiGLU { limit };
         let first = call.n * call.k;
-        Queued { parts, tokens: (0..call.n).collect(), targets: (first..first + call.n).collect(), limit }
+        Queued { parts, tokens: (0..call.n).collect(), targets: (first..first + call.n).collect(), gate }
     }
 }
 
-impl DeviceBackend {
+impl Backend {
     /// Without pinned experts, calls of at least this many tokens compute
     /// every expert on the device, copying the ones it does not hold for the
     /// call: a prompt chunk routes most tokens' experts to most experts, and
@@ -110,7 +113,7 @@ impl DeviceBackend {
         loop {
             let oldest = {
                 let mut queued = self.calls.locked();
-                if queued.len() < DeviceBackend::CALLS_AHEAD { None } else { queued.pop_front() }
+                if queued.len() < Backend::CALLS_AHEAD { None } else { queued.pop_front() }
             };
             match oldest {
                 Some(event) => event.synchronize()?,
@@ -126,52 +129,92 @@ impl DeviceBackend {
         let end = self.device.event()?;
         let mut queued = self.calls.locked();
         queued.push_back(end);
-        while queued.len() > DeviceBackend::CALLS_AHEAD {
+        while queued.len() > Backend::CALLS_AHEAD {
             queued.pop_front();
         }
         Ok(())
     }
 
-    /// Queue experts, those of one shape and limit in one launch.
+    /// Queue experts on the device that holds them and the input, those of one
+    /// shape in one launch.
     fn queue_experts(
         &self,
         call: &Call<'_>,
         experts: Vec<Queued<'_>>,
-        slots: &mut DeviceTensor,
+        slots: &mut DeviceBuffer,
     ) -> Result<(), ComputeError> {
-        let mut groups: Vec<(ExpertShape, Option<f32>, Vec<ExpertJob<'_>>)> = Vec::new();
+        let mut groups: Vec<(ExpertShape, ExpertGate, Vec<ExpertJob<'_>>)> = Vec::new();
         for e in &experts {
             let Some(shape) = e.parts.shape() else {
                 self.queue_apart(call, e, slots)?;
                 continue;
             };
             let job = ExpertJob { weights: e.parts.weights(), rows: &e.tokens, targets: &e.targets };
-            match groups.iter_mut().find(|(s, limit, _)| *s == shape && *limit == e.limit) {
+            match groups.iter_mut().find(|(s, gate, _)| *s == shape && *gate == e.gate) {
                 Some((_, _, members)) => members.push(job),
-                None => groups.push((shape, e.limit, vec![job])),
+                None => groups.push((shape, e.gate, vec![job])),
             }
         }
-        for (shape, limit, group) in &groups {
-            self.device.moe_experts(*shape, group, &call.x.buffer, call.n, *limit, &mut slots.buffer, call.rows)?;
+        for (shape, gate, group) in &groups {
+            call.x.device().moe_experts(*shape, group, call.x, call.n, *gate, slots, call.rows)?;
         }
         Ok(())
     }
 
     /// One expert by the general kernels, for matrices that those of experts
     /// do not read.
-    fn queue_apart(&self, call: &Call<'_>, e: &Queued<'_>, slots: &mut DeviceTensor) -> Result<(), ComputeError> {
-        let (hidden, ff, count) = (e.parts.gate.place.columns, e.parts.gate.place.rows, e.tokens.len());
-        let tokens = self.device.upload_rows(&e.tokens, call.n)?;
-        let targets = self.device.upload_rows(&e.targets, call.rows)?;
-        let mut input = self.output(count * hidden)?;
-        self.device.gather_rows(&call.x.buffer, &tokens, hidden, &mut input.buffer)?;
-        let (mut gate, mut up) = (self.output(count * ff)?, self.output(count * ff)?);
-        self.matrix_product(&e.parts.gate, &input, count, &mut gate)?;
-        self.matrix_product(&e.parts.up, &input, count, &mut up)?;
-        self.device.swiglu(&mut gate.buffer, &up.buffer, count * ff, e.limit)?;
-        let mut y = self.output(count * hidden)?;
-        self.matrix_product(&e.parts.down, &gate, count, &mut y)?;
-        Ok(self.device.scatter_rows(&y.buffer, &targets, hidden, &mut slots.buffer)?)
+    fn queue_apart(&self, call: &Call<'_>, e: &Queued<'_>, slots: &mut DeviceBuffer) -> Result<(), ComputeError> {
+        let device = call.x.device();
+        let (hidden, ff, count) = (e.parts.up.place.columns, e.parts.up.place.rows, e.tokens.len());
+        let floats = |values: usize| device.alloc(values * size_of::<f32>());
+        let tokens = device.upload_rows(&e.tokens, call.n)?;
+        let targets = device.upload_rows(&e.targets, call.rows)?;
+        let mut input = floats(count * hidden)?;
+        device.gather_rows(call.x, &tokens, hidden, &mut input)?;
+        let mut middle = floats(count * ff)?;
+        match e.gate {
+            ExpertGate::SwiGLU { limit } => {
+                let mut up = floats(count * ff)?;
+                e.parts.gate.product(&input, count, &mut middle)?;
+                e.parts.up.product(&input, count, &mut up)?;
+                device.swiglu(&mut middle, &up, count * ff, limit)?;
+            }
+            ExpertGate::ClampedSquare => {
+                e.parts.up.product(&input, count, &mut middle)?;
+                device.activate(&mut middle, count * ff, 1.0, Activation::ClampedSquare)?;
+            }
+        }
+        let mut y = floats(count * hidden)?;
+        e.parts.down.product(&middle, count, &mut y)?;
+        Ok(device.scatter_rows(&y, &targets, hidden, slots)?)
+    }
+
+    /// The rows of the experts that the processor computes, one batch after
+    /// another, for `input` (`n` rows).
+    fn on_processor(
+        &self,
+        experts: &Experts,
+        batches: &[&ExpertBatch],
+        input: &[f32],
+        n: usize,
+        gate: ExpertGate,
+    ) -> Result<Vec<f32>, ComputeError> {
+        let processor = self.processor()?;
+        let x = processor.upload_f32(input)?;
+        let mut rows = 0;
+        let queued = batches
+            .iter()
+            .map(|(e, tokens)| {
+                let first = rows;
+                rows += tokens.len();
+                let tokens = tokens.iter().map(|(t, _)| *t).collect();
+                Queued { parts: experts.host[*e].parts(), tokens, targets: (first..rows).collect(), gate }
+            })
+            .collect();
+        let values = rows * (input.len() / n);
+        let mut slots = processor.alloc(values * size_of::<f32>())?;
+        self.queue_experts(&Call { x: &x, n, k: 1, rows, gate }, queued, &mut slots)?;
+        Ok(slots.download_f32(values)?)
     }
 
     /// Split the experts the device does not hold between the host and copies
@@ -181,13 +224,13 @@ impl DeviceBackend {
     /// then those to copy.
     fn share_misses<'a>(
         &self,
-        experts: &DeviceExperts,
+        experts: &Experts,
         mut misses: Vec<&'a ExpertBatch>,
     ) -> (Vec<&'a ExpertBatch>, Vec<&'a ExpertBatch>) {
         // On a short decoding step, sending a few multi-megabyte matrices
         // over PCIe costs more than computing those rows on the host.
         let quick = |batch: &&ExpertBatch| {
-            batch.1.len() <= 4 && experts.matrices[batch.0].parts().iter().all(|m| m.element_type == GGMLType::Q8_0)
+            batch.1.len() <= 4 && experts.matrices[batch.0].matrices().all(|m| m.element_type == GGMLType::Q8_0)
         };
         if experts.pinned.is_empty() || misses.len() < 2 || (misses.len() <= 8 && misses.iter().all(quick)) {
             return (misses, Vec::new());
@@ -198,9 +241,9 @@ impl DeviceBackend {
         for batch in misses {
             let (e, tokens) = batch;
             let expert = &experts.matrices[*e];
-            let on_host = DeviceBackend::CPU_EXPERT_MICROS + DeviceBackend::CPU_TOKEN_MICROS * tokens.len() as f64;
-            let bytes: usize = expert.parts().iter().map(|m| self.device_bytes(m)).sum();
-            let over_pcie = bytes as f64 / DeviceBackend::PCIE_BYTES_PER_MICRO + DeviceBackend::PCIE_COPY_MICROS;
+            let on_host = Backend::CPU_EXPERT_MICROS + Backend::CPU_TOKEN_MICROS * tokens.len() as f64;
+            let bytes: usize = expert.matrices().map(|m| self.device_bytes(m)).sum();
+            let over_pcie = bytes as f64 / Backend::PCIE_BYTES_PER_MICRO + Backend::PCIE_COPY_MICROS;
             let pinned = || experts.pinned.holds(*e, expert, |m| self.device_bytes(m));
             if copy_time + over_pcie < host_time + on_host && pinned() {
                 copy_time += over_pcie;
@@ -218,19 +261,19 @@ impl DeviceBackend {
     fn stream_experts(
         &self,
         call: &Call<'_>,
-        experts: &DeviceExperts,
+        experts: &Experts,
         batches: &[&ExpertBatch],
         budget: usize,
-        slots: &mut DeviceTensor,
+        slots: &mut DeviceBuffer,
     ) -> Result<(), ComputeError> {
         // Groups of at most a third of the budget, up to three copied ahead.
-        let limit = (budget / DeviceBackend::STREAM_AHEAD).clamp(1, DeviceBackend::STREAM_BYTES);
+        let limit = (budget / Backend::STREAM_AHEAD).clamp(1, Backend::STREAM_BYTES);
         let mut rest = batches;
         let mut ahead: VecDeque<(&[&ExpertBatch], Vec<ExpertLayout>, DeviceBuffer, Copying)> = VecDeque::new();
         loop {
             // A group's copy starts when its memory is allocated (in the main
             // queue's order), and its products wait for the copy.
-            while !rest.is_empty() && ahead.len() < DeviceBackend::STREAM_AHEAD {
+            while !rest.is_empty() && ahead.len() < Backend::STREAM_AHEAD {
                 let matrices = rest.iter().map(|batch| &experts.matrices[batch.0]);
                 let (layouts, bytes) = self.packed_layout(matrices, limit);
                 let (group, later) = rest.split_at(layouts.len());
@@ -254,13 +297,9 @@ impl DeviceBackend {
 
     /// The parts of a shared expert whose matrices are on the device in a
     /// form the expert kernels read: it then runs with the routed ones.
-    fn fused<'a>(shared: Option<&SharedExpert<'a, DeviceBackend>>, hidden: usize) -> Option<ExpertParts<'a>> {
-        let SharedExpert {
-            gate: DeviceWeight::Device(gate),
-            up: DeviceWeight::Device(up),
-            down: DeviceWeight::Device(down),
-            ..
-        } = shared?
+    fn fused<'a>(shared: Option<&SharedExpert<'a>>, hidden: usize) -> Option<ExpertParts<'a>> {
+        let SharedExpert { gate: Weight::Device(gate), up: Weight::Device(up), down: Weight::Device(down), .. } =
+            shared?
         else {
             return None;
         };
@@ -270,34 +309,31 @@ impl DeviceBackend {
 
     /// See [`Backend::moe`].
     #[allow(clippy::too_many_arguments)]
-    pub(in crate::device) fn mixture(
+    pub(crate) fn mixture(
         &self,
-        x: &DeviceTensor,
+        x: &Tensor,
         n: usize,
-        logits: &DeviceTensor,
+        logits: &Tensor,
         fixed: Option<&[usize]>,
-        experts: &DeviceExperts,
+        experts: &Experts,
         routing: &Routing,
-        shared: Option<SharedExpert<'_, DeviceBackend>>,
-        out: &mut DeviceTensor,
+        shared: Option<SharedExpert<'_>>,
+        out: &mut Tensor,
     ) -> Result<(), ComputeError> {
-        DeviceBackend::check(
+        Backend::check(
             n > 0
                 && routing.experts > 0
                 && experts.matrices.len() == routing.experts
                 && n.checked_mul(routing.experts) == Some(logits.len),
             "router size",
         )?;
-        let hidden = experts.matrices[0].gate.columns;
-        DeviceBackend::check(
-            hidden > 0 && n.checked_mul(hidden) == Some(x.len) && out.len == x.len,
-            "expert input size",
-        )?;
-        DeviceBackend::check((1..=routing.experts).contains(&routing.top_k), "number of routed experts")?;
-        let fused = DeviceBackend::fused(shared.as_ref(), hidden);
+        let hidden = experts.matrices[0].up.columns;
+        Backend::check(hidden > 0 && n.checked_mul(hidden) == Some(x.len) && out.len == x.len, "expert input size")?;
+        Backend::check((1..=routing.experts).contains(&routing.top_k), "number of routed experts")?;
+        let fused = Backend::fused(shared.as_ref(), hidden);
         // The logit of the shared expert's gate, if it runs with the others.
         let gate = shared.as_ref().filter(|_| fused.is_some()).and_then(|shared| shared.gate_logits);
-        DeviceBackend::check(gate.is_none_or(|gate| gate.len >= n), "shared expert gate size")?;
+        Backend::check(gate.is_none_or(|gate| gate.len >= n), "shared expert gate size")?;
         let fused = fused.map(|parts| (parts, shared.as_ref().and_then(|shared| shared.limit)));
         let on_device = fixed.is_none()
             && self
@@ -322,17 +358,17 @@ impl DeviceBackend {
     #[allow(clippy::too_many_arguments)]
     fn route_on_device(
         &self,
-        x: &DeviceTensor,
+        x: &Tensor,
         n: usize,
-        logits: &DeviceTensor,
-        experts: &DeviceExperts,
+        logits: &Tensor,
+        experts: &Experts,
         routing: &Routing,
         fused: Option<(ExpertParts<'_>, Option<f32>)>,
-        gate: Option<&DeviceTensor>,
-        out: &mut DeviceTensor,
+        gate: Option<&Tensor>,
+        out: &mut Tensor,
     ) -> Result<bool, ComputeError> {
         let (k, count) = (routing.top_k, routing.experts);
-        if n < DeviceBackend::PREFETCH_TOKENS
+        if n < Backend::PREFETCH_TOKENS
             || count > ertlm_device::Device::ROUTE_EXPERTS
             || k > ertlm_device::Device::ROUTE_TOP_K
         {
@@ -359,6 +395,7 @@ impl DeviceBackend {
             normalize_epsilon: routing.normalize_epsilon,
             scale: routing.scale,
             bias: bias.as_ref().map(|bias| &bias.buffer),
+            bias_on_logits: routing.bias_on_logits,
         };
         // Routing and lists need no expert: queued before the wait for the copy.
         let shared_gate = fused.map(|_| gate.map(|gate| &gate.buffer));
@@ -373,15 +410,15 @@ impl DeviceBackend {
             prefetch.take();
             return Err(error);
         }
-        let limit = routing.swiglu_limit;
-        self.device.moe_experts_listed(shape, &weights, &lists, &x.buffer, limit, &mut slots.buffer, rows)?;
+        let expert = routing.gate;
+        self.device.moe_experts_listed(shape, &weights, &lists, &x.buffer, expert, &mut slots.buffer, rows)?;
         // The copy ahead was used; its slot is free after the queued work.
         drop((weights, parts));
         prefetch.take();
         drop((prefetch, cache));
         if let Some((parts, limit)) = fused {
-            let call = Call { x, n, k, rows, limit };
-            self.queue_experts(&call, vec![Queued::shared(&call, parts, limit)], &mut slots)?;
+            let call = Call { x: &x.buffer, n, k, rows, gate: routing.gate };
+            self.queue_experts(&call, vec![Queued::shared(&call, parts, limit)], &mut slots.buffer)?;
         }
         let shared = fused.is_some();
         self.device.moe_combine(&slots.buffer, routes.weights(), shared, false, n, k, hidden, &mut out.buffer)?;
@@ -396,21 +433,21 @@ impl DeviceBackend {
     #[allow(clippy::too_many_arguments)]
     fn route_on_host(
         &self,
-        x: &DeviceTensor,
+        x: &Tensor,
         n: usize,
-        logits: &DeviceTensor,
+        logits: &Tensor,
         fixed: Option<&[usize]>,
-        experts: &DeviceExperts,
+        experts: &Experts,
         routing: &Routing,
         fused: Option<(ExpertParts<'_>, Option<f32>)>,
-        gate: Option<&DeviceTensor>,
-        out: &mut DeviceTensor,
+        gate: Option<&Tensor>,
+        out: &mut Tensor,
     ) -> Result<(), ComputeError> {
-        let (k, hidden) = (routing.top_k, experts.matrices[0].gate.columns);
+        let (k, hidden) = (routing.top_k, experts.matrices[0].up.columns);
         // One wait for the router's logits, the input (for the experts the
         // host computes) and the shared expert's gate. A long window's input
         // is fetched only if the host computes some of its experts.
-        let eager = x.len <= DeviceBackend::EAGER_INPUT_VALUES;
+        let eager = x.len <= Backend::EAGER_INPUT_VALUES;
         let mut scores = HostValues::zeros(logits.len)?;
         let mut input = HostValues::zeros(if eager { x.len } else { 0 })?;
         let mut shared_logits = HostValues::zeros(if gate.is_some() { n } else { 0 })?;
@@ -422,13 +459,7 @@ impl DeviceBackend {
             downloads.push((&gate.buffer, &mut shared_logits));
         }
         self.timed("moe:download", || Ok(self.device.download_many(&mut downloads)?))?;
-        let routes: Vec<Route> = self.timed("moe:routes", || {
-            if n < Routing::PARALLEL_TOKENS {
-                routing.routes(&scores, n, fixed)
-            } else {
-                self.host.kernels().install(|| routing.routes(&scores, n, fixed))
-            }
-        })?;
+        let routes: Vec<Route> = self.timed("moe:routes", || routing.routes(&self.workers, &scores, n, fixed))?;
         let batches = ExpertBatches::new(&routes, routing.experts).batches;
 
         let cache = experts.cache.locked();
@@ -448,11 +479,11 @@ impl DeviceBackend {
         // to the device by their costs (which sends nearly all of a long
         // prompt's to the device); without it, all copied for calls of many
         // tokens, else all computed by the host.
-        let stream = experts.pinned.is_empty() && n >= DeviceBackend::STREAM_TOKENS && experts.computable;
+        let stream = experts.pinned.is_empty() && n >= Backend::STREAM_TOKENS && experts.moves();
         let (on_host, streamed) = if stream { (Vec::new(), misses) } else { self.share_misses(experts, misses) };
         // What the copy ahead holds is not available to the rest.
         let held = prefetch.as_ref().map_or(0, |prefetch| prefetch.memory.bytes());
-        let budget = self.stream_budget().saturating_sub(held).max(DeviceBackend::STREAM_FLOOR);
+        let budget = self.stream_budget().saturating_sub(held).max(Backend::STREAM_FLOOR);
         if !on_host.is_empty() && !eager {
             // It waits for the work queued before: done before queuing the
             // experts, so that the host can work while their weights cross
@@ -465,7 +496,7 @@ impl DeviceBackend {
         // sum per token to the slots instead.
         let host_rows = on_host.iter().map(|batch| batch.1.len()).fold(0usize, usize::saturating_add);
         let packed_bytes = host_rows.saturating_mul(hidden).saturating_add(n * k).saturating_mul(size_of::<f32>());
-        let packed = packed_bytes <= (budget / 4).min(DeviceBackend::PACKED_BYTES);
+        let packed = packed_bytes <= (budget / 4).min(Backend::PACKED_BYTES);
         let sums = !on_host.is_empty() && !packed;
         let shared_rows = if fused.is_some() { n } else { 0 };
         let rows = n
@@ -475,22 +506,22 @@ impl DeviceBackend {
             .filter(|rows| rows.checked_mul(hidden).is_some())
             .ok_or_else(|| ComputeError::Invalid("expert buffer size overflow".into()))?;
         let mut slots = self.output(rows * hidden)?;
-        let call = Call { x, n, k, rows, limit: routing.swiglu_limit };
+        let call = Call { x: &x.buffer, n, k, rows, gate: routing.gate };
 
         self.timed("moe:resident", || {
             let mut queued: Vec<Queued<'_>> =
                 resident.iter().map(|(parts, batch)| Queued::routed(&call, *parts, batch)).collect();
             queued.extend(fused.map(|(parts, limit)| Queued::shared(&call, parts, limit)));
-            self.queue_experts(&call, queued, &mut slots)
+            self.queue_experts(&call, queued, &mut slots.buffer)
         })?;
         if let Some(prefetch) = &prefetch {
             self.timed("moe:wait", || prefetch.copy.wait_on_device())?;
             self.timed("moe:early", || {
                 let queued = early.iter().map(|(parts, batch)| Queued::routed(&call, *parts, batch)).collect();
-                self.queue_experts(&call, queued, &mut slots)
+                self.queue_experts(&call, queued, &mut slots.buffer)
             })?;
         }
-        self.timed("moe:stream", || self.stream_experts(&call, experts, &streamed, budget, &mut slots))?;
+        self.timed("moe:stream", || self.stream_experts(&call, experts, &streamed, budget, &mut slots.buffer))?;
         drop(early);
         drop(prefetch);
         drop(resident);
@@ -503,20 +534,17 @@ impl DeviceBackend {
                 None => weights.resize(n * k + n, 1.0),
             }
         }
-        let results: Vec<Vec<f32>> = if on_host.is_empty() {
+        let results = if on_host.is_empty() {
             Vec::new()
         } else {
-            let jobs: Vec<(&ExpertMatrices, &[(usize, usize)])> =
-                on_host.iter().map(|(e, tokens)| (&experts.matrices[*e], tokens.as_slice())).collect();
             self.device.start()?;
-            self.timed("moe:host", || Ok(self.host.experts(&jobs, &input, routing.swiglu_limit)))?
+            self.timed("moe:processor", || self.on_processor(experts, &on_host, &input, n, routing.gate))?
         };
-        // Every result of the host at its route, whatever the work's order.
+        // Every result of the processor at its route, whatever the work's order.
         let mut by_slot: Vec<Option<&[f32]>> = vec![None; if on_host.is_empty() { 0 } else { n * k }];
-        for ((_, tokens), y) in on_host.iter().zip(&results) {
-            for ((t, slot), row) in tokens.iter().zip(y.chunks_exact(hidden)) {
-                by_slot[t * k + slot] = Some(row);
-            }
+        let slots_of = on_host.iter().flat_map(|(_, tokens)| tokens.iter().map(|(t, slot)| t * k + slot));
+        for (slot, row) in slots_of.zip(results.chunks_exact(hidden)) {
+            by_slot[slot] = Some(row);
         }
         let shared = fused.is_some();
         if !by_slot.is_empty() && packed {
@@ -562,4 +590,4 @@ impl DeviceBackend {
 }
 
 /// The ends of the latest calls routed on the device, oldest first.
-pub(in crate::device) type CallQueue = VecDeque<DeviceEvent>;
+pub(crate) type CallQueue = VecDeque<DeviceEvent>;

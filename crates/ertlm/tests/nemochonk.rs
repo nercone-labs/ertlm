@@ -1,12 +1,16 @@
 //! Text trunk against llama.cpp's `nemochonk` implementation on small deterministic GGUFs.
 
+mod common;
+
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use ertlm::{AnyBackend, Architectures, HostBackend, HostKernels, Model, Weights};
+use ertlm::{Architectures, Backend, DeviceOptions, Model, Weights};
 use ertlm_gguf::{GGUFArray, GGUFLimits, GGUFSplit, GGUFValue, GGUFWriter};
 use ertlm_quant::GGMLType;
+
+use common::Devices;
 
 const TOKENS: [u32; 19] = [2, 9, 4, 5, 16, 13, 2, 8, 0, 7, 4, 31, 5, 9, 7, 17, 1, 0, 28];
 
@@ -50,7 +54,7 @@ impl TestWeights {
             .set("tokenizer.ggml.eos_token_id", GGUFValue::U32(1));
         for (key, value) in [
             ("block_count", 3),
-            ("context_length", 512),
+            ("context_length", 4096),
             ("embedding_length", S::HIDDEN),
             ("attention.head_count", S::HEADS),
             ("attention.key_length", S::HEAD_DIM),
@@ -224,9 +228,9 @@ impl TestWeights {
         Weights::new(Arc::new(split)).unwrap()
     }
 
-    fn load(self) -> Result<Arc<dyn Model>, ertlm::EngineError> {
+    fn load(self, device: &Arc<Backend>) -> Result<Arc<dyn Model>, ertlm::EngineError> {
         let weights: Weights = self.open();
-        Architectures::load(&weights, &AnyBackend::Host(Arc::new(HostBackend::new(HostKernels::new(2).exact(true)))))
+        Architectures::load(&weights, Arc::clone(device))
     }
 }
 
@@ -241,7 +245,8 @@ fn export_reference_inputs() {
 
 #[test]
 fn rejects_multiple_key_value_heads() {
-    let result: Result<Arc<dyn Model>, ertlm::EngineError> = TestWeights::new(false, false, true).load();
+    let result: Result<Arc<dyn Model>, ertlm::EngineError> =
+        TestWeights::new(false, false, true).load(&Devices::cpu(true));
     assert!(matches!(result, Err(ertlm::EngineError::Invalid(_))));
 }
 
@@ -269,29 +274,34 @@ fn score_and_logit_bias_match_llama_cpp() {
         let vocabulary: usize = u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize;
         assert_eq!((positions, vocabulary), (TOKENS.len(), Shape::VOCAB as usize));
         let reference: Vec<f32> = bytes[8..].as_chunks::<4>().0.iter().map(|v| f32::from_le_bytes(*v)).collect();
-        let model: Arc<dyn Model> = TestWeights::new(logit_bias, pad_rank, false).load().unwrap();
-        let mut batch: Box<dyn ertlm::Sequence> = Arc::clone(&model).new_sequence(TOKENS.len()).unwrap();
-        let all: Vec<f32> = batch.forward_all(&TOKENS).unwrap().into_iter().flatten().collect();
-        compare(&all, &reference, 4.0e-4);
+        for limit in [None, Some(0)] {
+            let options = DeviceOptions { expert_limit: limit, ..DeviceOptions::default() };
+            Devices::each(&options, |_, device| {
+                let model: Arc<dyn Model> = TestWeights::new(logit_bias, pad_rank, false).load(device).unwrap();
+                let mut batch: Box<dyn ertlm::Sequence> = Arc::clone(&model).new_sequence(TOKENS.len()).unwrap();
+                let all: Vec<f32> = batch.forward_all(&TOKENS).unwrap().into_iter().flatten().collect();
+                compare(&all, &reference, 4.0e-4);
 
-        let mut advanced = Arc::clone(&model).new_sequence(TOKENS.len()).unwrap();
-        advanced.advance(&TOKENS[..6]).unwrap();
-        compare(&advanced.forward(&TOKENS[6..]).unwrap(), &reference[(positions - 1) * vocabulary..], 4.0e-4);
+                let mut advanced = Arc::clone(&model).new_sequence(TOKENS.len()).unwrap();
+                advanced.advance(&TOKENS[..6]).unwrap();
+                compare(&advanced.forward(&TOKENS[6..]).unwrap(), &reference[(positions - 1) * vocabulary..], 4.0e-4);
 
-        let mut chunked: Box<dyn ertlm::Sequence> = model.new_sequence(TOKENS.len()).unwrap();
-        assert!(chunked.forward(&[Shape::VOCAB as u32]).is_err());
-        assert_eq!(chunked.len(), 0);
-        let prefix: Vec<f32> = chunked.forward(&TOKENS[..6]).unwrap();
-        compare(&prefix, &reference[5 * vocabulary..6 * vocabulary], 4.0e-4);
-        let mut snapshot: Box<dyn ertlm::Sequence> = chunked.snapshot().unwrap();
-        for (i, token) in TOKENS.iter().enumerate().skip(6) {
-            let logits: Vec<f32> = chunked.forward(&[*token]).unwrap();
-            compare(&logits, &reference[i * vocabulary..(i + 1) * vocabulary], 4.0e-4);
+                let mut chunked: Box<dyn ertlm::Sequence> = model.new_sequence(TOKENS.len()).unwrap();
+                assert!(chunked.forward(&[Shape::VOCAB as u32]).is_err());
+                assert_eq!(chunked.len(), 0);
+                let prefix: Vec<f32> = chunked.forward(&TOKENS[..6]).unwrap();
+                compare(&prefix, &reference[5 * vocabulary..6 * vocabulary], 4.0e-4);
+                let mut snapshot: Box<dyn ertlm::Sequence> = chunked.snapshot().unwrap();
+                for (i, token) in TOKENS.iter().enumerate().skip(6) {
+                    let logits: Vec<f32> = chunked.forward(&[*token]).unwrap();
+                    compare(&logits, &reference[i * vocabulary..(i + 1) * vocabulary], 4.0e-4);
+                }
+                let restored: Vec<f32> = snapshot.forward(&TOKENS[6..]).unwrap();
+                compare(&restored, &reference[(positions - 1) * vocabulary..], 4.0e-4);
+                assert!(chunked.forward(&[0]).is_err());
+                assert_eq!(chunked.len(), TOKENS.len());
+            });
         }
-        let restored: Vec<f32> = snapshot.forward(&TOKENS[6..]).unwrap();
-        compare(&restored, &reference[(positions - 1) * vocabulary..], 4.0e-4);
-        assert!(chunked.forward(&[0]).is_err());
-        assert_eq!(chunked.len(), TOKENS.len());
     }
 }
 
@@ -301,4 +311,26 @@ fn rank_padding_cannot_hide_non_unit_axes() {
     assert!(weights.vector("blk.0.hc_attn_mix.weight", &[3]).is_err());
     assert!(weights.matrix("blk.1.ffn_up_exps.weight", Shape::LATENT as usize, Shape::EXPERT as usize).is_err());
     assert!(weights.matrices("blk.1.ffn_up_exps.weight", Shape::EXPERT as usize, Shape::LATENT as usize, 4).is_err());
+}
+
+/// Past the pages of the caches (256 rows, 1024 keys of an indexer): however the
+/// tokens are divided, and from a snapshot, the logits are the same.
+#[test]
+fn long_sequences_do_not_depend_on_their_division() {
+    let tokens: Vec<u32> = (0..1300u32).map(|i| (i.wrapping_mul(i) * 7 + i * 37 + 11) % Shape::VOCAB as u32).collect();
+    let model: Arc<dyn Model> = TestWeights::new(true, false, false).load(&Devices::cpu(true)).unwrap();
+    let mut one: Box<dyn ertlm::Sequence> = Arc::clone(&model).new_sequence(tokens.len()).unwrap();
+    let expected: Vec<Vec<f32>> = tokens.iter().map(|token| one.forward(&[*token]).unwrap()).collect();
+    for split in [257, tokens.len()] {
+        let mut chunked: Box<dyn ertlm::Sequence> = Arc::clone(&model).new_sequence(tokens.len()).unwrap();
+        let mut got: Vec<Vec<f32>> = Vec::new();
+        for chunk in tokens.chunks(split) {
+            got.extend(chunked.forward_all(chunk).unwrap());
+            chunked = chunked.snapshot().unwrap();
+        }
+        for (position, (got, expected)) in got.iter().zip(&expected).enumerate() {
+            let difference: f32 = got.iter().zip(expected).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
+            assert!(difference < 1e-3, "chunks of {split}, position {position}: logits differ by {difference}");
+        }
+    }
 }

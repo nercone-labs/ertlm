@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use common::Fixture;
 use ertlm_device::{
-    AttentionShape, BlockSelection, Device, DeviceBuffer, KVType, PagePool, PagedIndexer, PagedKV, Rotation,
+    AttentionShape, BlockSelection, Device, DeviceBuffer, KVType, PagePool, PagedIndexer, PagedKV, PagedKeys, Rotation,
 };
 
 /// Keys and values as a cache of `kv_type` keeps them: f16, or Q8_0 (an
@@ -79,7 +79,15 @@ fn paged_attention_equals_the_exact_softmax() {
                     (128, 50, 1300),
                     (256, 35, 2100),
                     (128, 25, 1000),
+                    // Sizes that lanes cannot share evenly.
+                    (96, 3, 300),
+                    (48, 20, 40),
+                    (80, 2, 290),
+                    (24, 2, 20),
                 ] {
+                    if kv_type == KVType::Q8 && !(kv_heads * head_dim).is_multiple_of(32) {
+                        continue;
+                    }
                     for host_pages in [false, true] {
                         let width: usize = kv_heads * head_dim;
                         let positions: usize = cached + n;
@@ -89,8 +97,8 @@ fn paged_attention_equals_the_exact_softmax() {
                         let (k_kept, v_kept) = (stored(&keys, kv_type), stored(&values, kv_type));
                         // A floor larger than the device: every page in host memory.
                         let floor: usize = if host_pages { usize::MAX / 2 } else { 0 };
-                        let pool = PagePool::new(device, kv_type.page_bytes(width).unwrap(), floor).unwrap();
-                        let mut cache: PagedKV = PagedKV::new(&pool, kv_type, width).unwrap();
+                        let pool = PagePool::new(device, kv_type.page_bytes(width, false).unwrap(), floor).unwrap();
+                        let mut cache: PagedKV = PagedKV::new(&pool, kv_type, width, false).unwrap();
                         let rows = |from: usize, to: usize, v: &[f32]| {
                             device.upload_f32(&v[from * width..to * width]).unwrap()
                         };
@@ -178,12 +186,12 @@ fn forked_caches_are_independent() {
     Fixture::each(|device| {
         let (kv_heads, head_dim, heads) = (1usize, 64usize, 2usize);
         let width: usize = kv_heads * head_dim;
-        let pool = PagePool::new(device, KVType::F16.page_bytes(width).unwrap(), 0).unwrap();
+        let pool = PagePool::new(device, KVType::F16.page_bytes(width, false).unwrap(), 0).unwrap();
         let (first, more) = (300usize, 20usize);
         let keys: Vec<f32> = Fixture::random((first + more) * width, 3);
         let values: Vec<f32> = Fixture::random((first + more) * width, 5);
         let other: Vec<f32> = Fixture::random(more * width, 7);
-        let mut a: PagedKV = PagedKV::new(&pool, KVType::F16, width).unwrap();
+        let mut a: PagedKV = PagedKV::new(&pool, KVType::F16, width, false).unwrap();
         let up = |v: &[f32]| device.upload_f32(v).unwrap();
         a.append(&up(&keys[..first * width]), &up(&values[..first * width]), first).unwrap();
         let mut b: PagedKV = a.fork();
@@ -252,7 +260,7 @@ fn the_indexer_keeps_the_best_complete_blocks() {
             let norm: Vec<f32> = Fixture::random(dim, 37).iter().map(|v| 1.0 + v * 0.5).collect();
             let inverse: Vec<f32> = (0..pairs).map(|d| 10000f32.powf(-(d as f32) / pairs as f32)).collect();
             let queries: Vec<f32> = Fixture::random(n * heads * dim, 41 + heads as u64);
-            let pool = PagePool::new(device, PagedIndexer::page_bytes(dim), 0).unwrap();
+            let pool = PagePool::new(device, PagedKeys::page_bytes(dim), 0).unwrap();
             let mut indexer: PagedIndexer = PagedIndexer::new(&pool, dim, block).unwrap();
             let (norm_b, inverse_b) = (device.upload_f32(&norm).unwrap(), device.upload_f32(&inverse).unwrap());
             // Two appends, the second starting inside a block.
@@ -350,7 +358,7 @@ fn index_select(
     heads: usize,
     top: usize,
 ) -> (Vec<usize>, Vec<u32>) {
-    let pool = PagePool::new(device, PagedIndexer::page_bytes(dim), 0).unwrap();
+    let pool = PagePool::new(device, PagedKeys::page_bytes(dim), 0).unwrap();
     let mut indexer: PagedIndexer = PagedIndexer::new(&pool, dim, block).unwrap();
     let (norm_b, inverse_b) = (device.upload_f32(norm).unwrap(), device.upload_f32(&[1.0]).unwrap());
     let keys: DeviceBuffer = device.upload_f32(raw).unwrap();
@@ -460,8 +468,8 @@ fn attention_follows_scores_that_rise_and_fall_steeply() {
                 })
                 .collect();
             let kv_type = KVType::F16;
-            let pool = PagePool::new(device, kv_type.page_bytes(width).unwrap(), 0).unwrap();
-            let mut cache = PagedKV::new(&pool, kv_type, width).unwrap();
+            let pool = PagePool::new(device, kv_type.page_bytes(width, false).unwrap(), 0).unwrap();
+            let mut cache = PagedKV::new(&pool, kv_type, width, false).unwrap();
             let (kb, vb) = (device.upload_f32(&keys).unwrap(), device.upload_f32(&values).unwrap());
             cache.append(&kb, &vb, positions).unwrap();
             let mut out = device.zeros(n * heads * head_dim * 4).unwrap();
@@ -497,8 +505,8 @@ fn a_cache_does_not_hide_nan() {
     Fixture::each(|device| {
         let (width, positions) = (64usize, 3usize);
         for kv_type in [KVType::F16, KVType::Q8] {
-            let pool = PagePool::new(device, kv_type.page_bytes(width).unwrap(), 0).unwrap();
-            let mut cache = PagedKV::new(&pool, kv_type, width).unwrap();
+            let pool = PagePool::new(device, kv_type.page_bytes(width, false).unwrap(), 0).unwrap();
+            let mut cache = PagedKV::new(&pool, kv_type, width, false).unwrap();
             let keys = device.upload_f32(&Fixture::random(positions * width, 1)).unwrap();
             let mut values = Fixture::random(positions * width, 2);
             values[width + 5] = f32::NAN;

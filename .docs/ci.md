@@ -8,7 +8,7 @@ repository's `docs/`; this file records how ErtLM uses them.
 | Workflow | Runs on | Purpose |
 |---|---|---|
 | `test.yml` | push to `main`, pull requests, manual, and from `release.yml` | Formatting, clippy, tests, documentation, MSRV, cargo-deny, Miri (`ertlm-quant`), CodeQL; checks for Android and FreeBSD; feature sets |
-| `bench.yml` | manual, and from `release.yml` | The benchmarks of `ertlm-compute` and `ertlm` |
+| `bench.yml` | manual, and from `release.yml` | The benchmarks of `ertlm` |
 | `release.yml` | a pushed `vX.Y.Z` tag, or a published GitHub release | The Build, `test.yml` in the release profile, the shared `release.yml`, then `bench.yml` |
 
 ## The Build
@@ -33,10 +33,9 @@ Job `test` (Linux x86_64 and AArch64, macOS AArch64): `cargo fmt --check`,
 `cargo clippy -D warnings`, `cargo test`, the MSRV check, cargo-deny
 (`deny.toml`: licenses, advisories, sources: crates.io only) and CodeQL for Rust.
 
-It builds with `--all-features`: every GPU interface, and the feature `cpu`,
-which makes the processor a device. The runners have no GPU, so this is where
-every kernel, and the whole device backend under each architecture, is
-executed in CI (without matrix units), with weights in place and with weights
+It builds with `--all-features`: every GPU interface. The runners have no GPU, so this is where
+every kernel, and the whole backend under each architecture, is
+executed in CI, on the processor, with weights in place and with weights
 copied as on a card.
 
 `rust-target-checks` runs clippy for `aarch64-linux-android` and

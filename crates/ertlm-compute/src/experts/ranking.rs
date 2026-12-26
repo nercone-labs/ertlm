@@ -78,9 +78,10 @@ mod tests {
 
     #[test]
     fn warmup_respects_pending_moves_and_the_eviction_margin() {
-        use super::super::cache::Slot;
-        use crate::device::weights::Placement;
-        let layout = Placement { offset: 0, element_type: 0, rows: 1, columns: 1, row_bytes: 4 };
+        use crate::experts::cache::Slot;
+        use crate::weights::Placement;
+        let layout =
+            Placement { offset: 0, element_type: ertlm_quant::GGMLType::F32, rows: 1, columns: 1, row_bytes: 4 };
         let mut cache = ExpertCache {
             slots: vec![
                 Slot { memory: None, holds: Some(0), moving: None },
@@ -90,7 +91,7 @@ mod tests {
             resident: vec![Some(0), Some(1), None, None, None],
             counts: vec![4.0, 2.0, 12.0, 5.0, 9.0],
             calls: 1,
-            layout: [layout; 3],
+            layout: Some([layout; 3]),
             group: 1,
             slot_bytes: 12,
             ahead: Default::default(),

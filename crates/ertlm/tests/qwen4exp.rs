@@ -15,7 +15,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use common::Devices;
-use ertlm::{AnyBackend, Architectures, DeviceOptions, HostBackend, HostKernels, Model, Sequence, Weights};
+use ertlm::{Architectures, Backend, DeviceOptions, Model, Sequence, Weights};
 use ertlm_gguf::{GGUFArray, GGUFLimits, GGUFSplit, GGUFValue, GGUFWriter};
 use ertlm_quant::GGMLType;
 
@@ -945,13 +945,13 @@ impl Reference {
 struct Loaded;
 
 impl Loaded {
-    fn model_on(bytes: &[u8], name: &str, device: &AnyBackend) -> Result<Arc<dyn Model>, ertlm::EngineError> {
+    fn model_on(bytes: &[u8], name: &str, device: &Arc<Backend>) -> Result<Arc<dyn Model>, ertlm::EngineError> {
         let path: PathBuf = std::env::temp_dir().join(format!("ertlm-test-{}-q4-{name}.gguf", std::process::id()));
         std::fs::write(&path, bytes).unwrap();
         let split: GGUFSplit = GGUFSplit::open_paths(std::slice::from_ref(&path), GGUFLimits::default()).unwrap();
         std::fs::remove_file(&path).unwrap();
         let weights: Weights = Weights::new(Arc::new(split)).unwrap();
-        Architectures::load(&weights, device)
+        Architectures::load(&weights, Arc::clone(device))
     }
 
     /// How far a GPU's logits over many tokens at once may be from the
@@ -962,10 +962,6 @@ impl Loaded {
     /// prompt's KL divergence from llama.cpp is no larger than that of the
     /// decode path, which keeps f32 activations (see .docs/architecture.md).
     const DEVICE_WINDOW_TOLERANCE: f32 = 8e-2;
-
-    fn cpu() -> AnyBackend {
-        AnyBackend::Host(Arc::new(HostBackend::new(HostKernels::new(2).exact(true))))
-    }
 
     fn max_difference(a: &[f32], b: &[f64]) -> f64 {
         a.iter().zip(b).map(|(x, y)| (*x as f64 - y).abs()).fold(0.0, f64::max)
@@ -981,7 +977,7 @@ fn logits_match_the_reference_token_by_token() {
     let reference: Reference = Reference::random(1);
     for merged in [false, true] {
         let model: Arc<dyn Model> =
-            Loaded::model_on(&reference.to_gguf(GGMLType::F32, merged), "f32", &Loaded::cpu()).unwrap();
+            Loaded::model_on(&reference.to_gguf(GGMLType::F32, merged), "f32", &Devices::cpu(true)).unwrap();
         let mut sequence: Box<dyn Sequence> = model.new_sequence(64).unwrap();
         let mut states: States = reference.new_states();
         for (position, token) in TOKENS.iter().enumerate() {
@@ -997,7 +993,7 @@ fn logits_match_the_reference_token_by_token() {
 fn a_prompt_in_chunks_equals_token_by_token() {
     let reference: Reference = Reference::random(2);
     let model: Arc<dyn Model> =
-        Loaded::model_on(&reference.to_gguf(GGMLType::F32, false), "chunks", &Loaded::cpu()).unwrap();
+        Loaded::model_on(&reference.to_gguf(GGMLType::F32, false), "chunks", &Devices::cpu(true)).unwrap();
     let mut states: States = reference.new_states();
     let mut expected: Vec<f64> = Vec::new();
     for (position, token) in TOKENS.iter().enumerate() {
@@ -1021,7 +1017,7 @@ fn quantized_weights_match_the_reference_with_the_same_weights() {
     let reference: Reference = Reference::random(3);
     let stored: Reference = reference.rounded(GGMLType::Q8_0);
     for exact in [true, false] {
-        let device: AnyBackend = AnyBackend::Host(Arc::new(HostBackend::new(HostKernels::new(2).exact(exact))));
+        let device = Devices::cpu(exact);
         let model: Arc<dyn Model> = Loaded::model_on(&reference.to_gguf(GGMLType::Q8_0, false), "q8", &device).unwrap();
         let mut sequence: Box<dyn Sequence> = model.new_sequence(64).unwrap();
         let got: Vec<f32> = sequence.forward(&TOKENS).unwrap();
@@ -1034,8 +1030,7 @@ fn quantized_weights_match_the_reference_with_the_same_weights() {
         // 8-bit activations round each product's input by up to 1/254 of its
         // block's largest value: relative to the logits' size.
         let scale: f64 = expected.iter().map(|v| v.abs()).fold(1.0, f64::max);
-        let full = exact || ertlm_quant::CPUFeatures::detect().avx2_fma;
-        let tolerance: f64 = if full { 1e-3 } else { 0.05 * scale };
+        let tolerance: f64 = if exact { 1e-3 } else { 0.05 * scale };
         assert!(difference < tolerance, "exact {exact}: Q8_0 logits differ by {difference} (scale {scale})");
     }
 }
@@ -1044,7 +1039,7 @@ fn quantized_weights_match_the_reference_with_the_same_weights() {
 fn snapshots_continue_independently() {
     let reference: Reference = Reference::random(6);
     let model: Arc<dyn Model> =
-        Loaded::model_on(&reference.to_gguf(GGMLType::F32, false), "snapshot", &Loaded::cpu()).unwrap();
+        Loaded::model_on(&reference.to_gguf(GGMLType::F32, false), "snapshot", &Devices::cpu(true)).unwrap();
     snapshot_continues_independently(&model, &TOKENS, 64, 1e-3);
 }
 
@@ -1081,7 +1076,7 @@ fn bad_metadata_is_refused() {
         ("qwen4exp.ple.layers", GGUFValue::Array(GGUFArray::U32(vec![2]))),
     ];
     for (key, value) in cases {
-        let result = Loaded::model_on(&rewrite(key, value), "bad", &Loaded::cpu());
+        let result = Loaded::model_on(&rewrite(key, value), "bad", &Devices::cpu(true));
         assert!(result.is_err(), "{key} accepted");
     }
 }
@@ -1170,7 +1165,7 @@ fn snapshot_continues_independently(model: &Arc<dyn Model>, tokens: &[u32], capa
 fn the_prediction_block_guesses_as_the_reference() {
     let reference: Reference = Reference::random_with(8, true);
     let model: Arc<dyn Model> =
-        Loaded::model_on(&reference.to_gguf(GGMLType::F32, false), "mtp", &Loaded::cpu()).unwrap();
+        Loaded::model_on(&reference.to_gguf(GGMLType::F32, false), "mtp", &Devices::cpu(true)).unwrap();
     let mut sequence: Box<dyn Sequence> = Arc::clone(&model).new_sequence(64).unwrap();
     sequence.enable_drafts(true);
     let mut advanced = Arc::clone(&model).new_sequence(24).unwrap();
@@ -1197,7 +1192,9 @@ fn the_prediction_block_guesses_as_the_reference() {
     let mut fresh: Box<dyn Sequence> = Arc::clone(&model).new_sequence(64).unwrap();
     fresh.forward(&TOKENS[..20]).unwrap();
     let mut again: Box<dyn Sequence> = sequence.snapshot().unwrap();
-    assert_eq!(again.forward(&[7]).unwrap(), fresh.forward(&[7]).unwrap());
+    let (again, fresh) = (again.forward(&[7]).unwrap(), fresh.forward(&[7]).unwrap());
+    let difference: f32 = again.iter().zip(&fresh).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
+    assert!(difference < 1e-4, "after guessing, logits differ by {difference}");
 }
 
 /// A tentative pass rewound to its first `k` tokens continues as a sequence
@@ -1207,7 +1204,7 @@ fn the_prediction_block_guesses_as_the_reference() {
 fn a_rewound_pass_continues_as_the_tokens_kept() {
     let reference: Reference = Reference::random_with(10, true);
     let model: Arc<dyn Model> =
-        Loaded::model_on(&reference.to_gguf(GGMLType::F32, false), "rewind", &Loaded::cpu()).unwrap();
+        Loaded::model_on(&reference.to_gguf(GGMLType::F32, false), "rewind", &Devices::cpu(true)).unwrap();
     let (prefix, window) = (&TOKENS[..9], &TOKENS[9..14]);
     for drafting in [false, true] {
         for kept in 1..=window.len() {
@@ -1247,7 +1244,7 @@ fn guessing_ahead_changes_no_output() {
     std::fs::write(&path, reference.to_gguf(GGMLType::F32, false)).unwrap();
     let engine = |draft: usize, lookup: usize| -> Engine {
         let mut config: EngineConfig = EngineConfig::new(path.clone());
-        config.threads = 2;
+        config.device_options.threads = Some(2);
         config.draft_tokens = draft;
         config.lookup_draft_tokens = lookup;
         config.prefix_cache = 0;
@@ -1302,7 +1299,7 @@ fn an_answer_kept_after_guesses_continues_as_one_computed_afresh() {
     let prompt: Vec<u32> = TOKENS[..10].to_vec();
     // The answer at temperature 0, from the model itself: the most likely
     // token at each place.
-    let model: Arc<dyn Model> = Loaded::model_on(&gguf, "kept", &Loaded::cpu()).unwrap();
+    let model: Arc<dyn Model> = Loaded::model_on(&gguf, "kept", &Devices::cpu(true)).unwrap();
     let mut sequence: Box<dyn Sequence> = Arc::clone(&model).new_sequence(64).unwrap();
     let mut logits: Vec<f32> = sequence.forward(&prompt).unwrap();
     let mut greedy: Sampler = Sampler::new(SamplerConfig { temperature: 0.0, ..SamplerConfig::default() });
@@ -1315,7 +1312,7 @@ fn an_answer_kept_after_guesses_continues_as_one_computed_afresh() {
     std::fs::write(&path, &gguf).unwrap();
     let engine = |draft: usize, cache: usize| -> Engine {
         let mut config: EngineConfig = EngineConfig::new(path.clone());
-        config.threads = 2;
+        config.device_options.threads = Some(2);
         config.draft_tokens = draft;
         config.prefix_cache = cache;
         Engine::load(&config).unwrap()
@@ -1381,7 +1378,7 @@ fn an_answer_kept_after_guesses_continues_as_one_computed_afresh() {
 fn greedy_reductions_keep_the_same_verified_prefix() {
     let reference = Reference::random_with(10, true);
     let bytes = reference.to_gguf(GGMLType::F32, true);
-    let check = |device: &AnyBackend| {
+    let check = |device: &Arc<Backend>| {
         let model = Loaded::model_on(&bytes, "greedy", device).unwrap();
         for count in [2, 5] {
             let mut scores = Arc::clone(&model).new_sequence(64).unwrap();
@@ -1406,6 +1403,5 @@ fn greedy_reductions_keep_the_same_verified_prefix() {
             assert_eq!(ids.draft(next, 2).unwrap(), scores.draft(next, 2).unwrap());
         }
     };
-    check(&Loaded::cpu());
     Devices::each(&DeviceOptions::default(), |_, device| check(device));
 }

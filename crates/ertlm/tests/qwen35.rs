@@ -13,9 +13,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use common::Devices;
-use ertlm::{
-    AnyBackend, Architectures, DeviceOptions, HostBackend, HostKernels, MetadataOverride, Model, Sequence, Weights,
-};
+use ertlm::{Architectures, Backend, DeviceOptions, MetadataOverride, Model, Sequence, Weights};
 use ertlm_gguf::{GGUFArray, GGUFLimits, GGUFSplit, GGUFValue, GGUFWriter};
 use ertlm_quant::GGMLType;
 
@@ -502,16 +500,16 @@ struct Loaded;
 
 impl Loaded {
     fn model(bytes: &[u8], name: &str) -> Arc<dyn Model> {
-        Loaded::model_on(bytes, name, &AnyBackend::Host(Arc::new(HostBackend::new(HostKernels::new(2)))))
+        Loaded::model_on(bytes, name, &Devices::cpu(true))
     }
 
-    fn model_on(bytes: &[u8], name: &str, device: &AnyBackend) -> Arc<dyn Model> {
+    fn model_on(bytes: &[u8], name: &str, device: &Arc<Backend>) -> Arc<dyn Model> {
         let path: PathBuf = std::env::temp_dir().join(format!("ertlm-test-{}-{name}.gguf", std::process::id()));
         std::fs::write(&path, bytes).unwrap();
         let split: GGUFSplit = GGUFSplit::open_paths(std::slice::from_ref(&path), GGUFLimits::default()).unwrap();
         std::fs::remove_file(&path).unwrap();
         let weights: Weights = Weights::new(Arc::new(split)).unwrap();
-        Architectures::load(&weights, device).unwrap()
+        Architectures::load(&weights, Arc::clone(device)).unwrap()
     }
 
     /// The model of `bytes` with `overrides` of its metadata.
@@ -522,8 +520,8 @@ impl Loaded {
         std::fs::remove_file(&path).unwrap();
         let overrides: Vec<MetadataOverride> = overrides.iter().map(|o| MetadataOverride::parse(o).unwrap()).collect();
         let weights: Weights = Weights::new(Arc::new(split)).unwrap().with_overrides(&overrides).unwrap();
-        let device: AnyBackend = AnyBackend::Host(Arc::new(HostBackend::new(HostKernels::new(2))));
-        Architectures::load(&weights, &device).unwrap()
+        let device = Devices::cpu(false);
+        Architectures::load(&weights, Arc::clone(&device)).unwrap()
     }
 
     fn max_difference(a: &[f32], b: &[f64]) -> f64 {
@@ -835,10 +833,10 @@ impl Broken {
         let split: GGUFSplit = GGUFSplit::open_paths(std::slice::from_ref(&path), GGUFLimits::default()).unwrap();
         std::fs::remove_file(&path).unwrap();
         let overrides: Vec<MetadataOverride> = overrides.iter().map(|o| MetadataOverride::parse(o).unwrap()).collect();
-        let device: AnyBackend = AnyBackend::Host(Arc::new(HostBackend::new(HostKernels::new(2))));
+        let device = Devices::cpu(false);
         Weights::new(Arc::new(split))
             .and_then(|w| w.with_overrides(&overrides))
-            .and_then(|w| Architectures::load(&w, &device))
+            .and_then(|w| Architectures::load(&w, Arc::clone(&device)))
             .is_ok()
     }
 
@@ -937,6 +935,8 @@ fn a_recurrent_layer_takes_only_shapes_it_can_hold() {
     use ertlm::compute::{DeltaNetShape, GateActivation};
     let shape =
         |key_heads: usize, value_heads: usize, key_dim: usize, value_dim: usize, conv_kernel: usize| DeltaNetShape {
+            updates: 1,
+            decay_min: None,
             key_heads,
             value_heads,
             key_dim,

@@ -155,7 +155,11 @@ impl GGMLType {
             }
             Self::Q4_K | Self::Q5_K | Self::Q6_K | Self::Q8_0 => {
                 #[cfg(target_arch = "x86_64")]
-                if crate::CPUFeatures::detect().avx2_fma {
+                // (Each by itself: a virtual CPU may have one without another.)
+                if is_x86_feature_detected!("avx2")
+                    && is_x86_feature_detected!("fma")
+                    && is_x86_feature_detected!("f16c")
+                {
                     // SAFETY: AVX2, F16C and FMA were checked above.
                     unsafe { self.decode_packed_avx2(src, dst) };
                     return Ok(());

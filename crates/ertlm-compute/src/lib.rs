@@ -1,39 +1,48 @@
 //! The arithmetic of models on whatever computes it.
 //!
-//! [`Backend`] is the interface: the operations that model architectures are
-//! made of. Two implementations share it:
-//!
-//! - [`HostBackend`], kernels written for the processor;
-//! - [`DeviceBackend`], a GPU or any other device that Mibri reaches (the
-//!   kernels are in `ertlm-device`), with the processor beside it for what
-//!   does not fit.
-//!
-//! [`AnyBackend`] holds the one chosen when a program runs.
+//! [`Backend`] has the operations that model architectures are made of. It runs
+//! them on one device that Mibri reaches, a graphics card or the processor, with the
+//! kernels of `ertlm-device`, and decides where every weight lies. What a card
+//! has no room for is computed by the processor, with the same kernels.
 
 pub mod backend;
+mod caches;
 pub mod choice;
-pub mod device;
+pub mod compress;
+mod dense;
 pub mod error;
-pub mod host;
+pub mod experts;
 mod lock;
 pub mod matrix;
 pub mod operands;
+pub mod ops;
+pub mod options;
+mod profile;
+pub mod recurrent;
 pub mod rope;
 pub mod routing;
+pub mod values;
+pub mod weights;
+pub mod workers;
 
-pub use backend::{Backend, SharedExpert};
-pub use choice::{AnyBackend, DeviceChoice};
-pub use device::{DeviceBackend, DeviceOptions};
+pub use backend::{Backend, Tensor};
+pub use choice::DeviceChoice;
+pub use compress::Compressor;
 pub use error::ComputeError;
-pub use host::HostBackend;
-pub use host::kernels::{HostKernels, MatmulInput, SwiGLUJob};
-pub use host::ops::Ops;
-pub use host::values::HostValues;
+pub use experts::Experts;
 pub use matrix::Matrix;
+pub use operands::SharedExpert;
+pub use ops::Ops;
+pub use options::DeviceOptions;
+pub use recurrent::RecurrentState;
 pub use rope::{Rope, Yarn};
 pub use routing::{ExpertBatches, ExpertMatrices, Route, Routing};
+pub use values::HostValues;
+pub use weights::Weight;
+pub use workers::Workers;
 
 pub use ertlm_device::{
-    Activation, AttentionShape, BackendKind, DeltaNetShape, Device, DeviceInfo, GateActivation, Gating, HeadLayout,
-    KVType, NgramShape,
+    Activation, AttentionShape, AttentionSource, BackendKind, BlockSelection, Compression, DeltaNetShape, Device,
+    DeviceInfo, ExpertGate, GateActivation, Gating, HeadLayout, KVType, KeyGroups, NgramShape, PagedIndexer, PagedKV,
+    PagedKeys,
 };

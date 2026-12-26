@@ -7,10 +7,9 @@ mod support;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use ertlm::compute::SwiGLUJob;
 use ertlm::gguf::{GGUFArray, GGUFLimits, GGUFSplit, GGUFValue, GGUFWriter};
 use ertlm::quant::GGMLType;
-use ertlm::{AnyBackend, Architectures, DeviceChoice, DeviceOptions, HostKernels, Matrix, Model, Sequence, Weights};
+use ertlm::{Architectures, Backend, DeviceChoice, DeviceOptions, Model, Sequence, Weights};
 
 use support::{Bench, Random, Work};
 
@@ -110,16 +109,16 @@ impl Synthetic {
         path
     }
 
-    fn device() -> AnyBackend {
+    fn device() -> Backend {
         let choice: DeviceChoice =
             DeviceChoice::parse(&std::env::var("ERTLM_BENCH_DEVICE").unwrap_or_else(|_| "cpu".into())).unwrap();
-        AnyBackend::open(choice, HostKernels::new(0), DeviceOptions::default()).unwrap()
+        Backend::open(choice, DeviceOptions::default()).unwrap()
     }
 }
 
 fn main() {
     let bench: Bench = Bench::new("model");
-    let device: AnyBackend = Synthetic::device();
+    let device: Arc<Backend> = Arc::new(Synthetic::device());
     let tokens: Vec<u32> = (0..128).map(|i| (i * 7919 % Synthetic::VOCAB) as u32).collect();
     for matrix_type in [GGMLType::Q8_0, GGMLType::Q4_0] {
         let name: &str = matrix_type.name();
@@ -129,7 +128,8 @@ fn main() {
         let path: PathBuf = Synthetic::write(matrix_type);
         let split: GGUFSplit = GGUFSplit::open_paths(std::slice::from_ref(&path), GGUFLimits::default()).unwrap();
         std::fs::remove_file(&path).unwrap();
-        let model: Arc<dyn Model> = Architectures::load(&Weights::new(Arc::new(split)).unwrap(), &device).unwrap();
+        let model: Arc<dyn Model> =
+            Architectures::load(&Weights::new(Arc::new(split)).unwrap(), Arc::clone(&device)).unwrap();
         bench.run(&format!("{name} prompt, 128 tokens ({})", device.name()), Work::Tokens(128), || {
             let mut sequence: Box<dyn Sequence> = Arc::clone(&model).new_sequence(4096).unwrap();
             sequence.forward(&tokens).unwrap()
@@ -145,33 +145,5 @@ fn main() {
                 sequence.forward(&[*token]).unwrap();
             }
         });
-    }
-    let case: &str = "q4_0 experts, uneven token counts (cpu)";
-    if bench.wants(case) {
-        let path = Synthetic::write(GGMLType::Q4_0);
-        let split = GGUFSplit::open_paths(std::slice::from_ref(&path), GGUFLimits::default()).unwrap();
-        std::fs::remove_file(&path).unwrap();
-        let weights = Weights::new(Arc::new(split)).unwrap();
-        let (h, f) = (Synthetic::HIDDEN as usize, Synthetic::FFN as usize);
-        let matrices: Vec<[Matrix; 3]> = (0..8)
-            .map(|i| {
-                [
-                    weights.matrix(&format!("blk.{i}.ffn_gate.weight"), h, f).unwrap(),
-                    weights.matrix(&format!("blk.{i}.ffn_up.weight"), h, f).unwrap(),
-                    weights.matrix(&format!("blk.{i}.ffn_down.weight"), f, h).unwrap(),
-                ]
-            })
-            .collect();
-        let counts = [64, 1, 1, 32, 1, 4, 16, 1];
-        let inputs: Vec<Vec<f32>> =
-            counts.iter().enumerate().map(|(i, n)| Random(i as u64 + 1).values(n * h, 1.0)).collect();
-        let jobs: Vec<SwiGLUJob<'_>> = matrices
-            .iter()
-            .zip(&inputs)
-            .zip(counts)
-            .map(|(([gate, up, down], x), n)| SwiGLUJob { gate, up, down, x, n })
-            .collect();
-        let kernels = HostKernels::new(0);
-        bench.run(case, Work::Tokens(counts.iter().sum::<usize>() as u64), || kernels.swiglu_experts(&jobs, None));
     }
 }

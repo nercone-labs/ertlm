@@ -13,8 +13,9 @@ use std::time::Instant;
 
 use ertlm_device::{
     Activation, AttentionShape, BackendKind, DeltaNetArguments, DeltaNetShape, Device, DeviceBuffer, DeviceError,
-    ExpertJob, ExpertShape, ExpertWeights, GateActivation, KVType, PagePool, PagedKV,
+    ExpertGate, ExpertJob, ExpertShape, ExpertWeights, GateActivation, KVType, PagePool, PagedKV,
 };
+use ertlm_quant::GGMLType;
 
 /// Runs operations again and again on a GPU.
 struct Bench {
@@ -23,7 +24,7 @@ struct Bench {
 }
 
 impl Bench {
-    const Q8_0: u32 = 8;
+    const Q8_0: GGMLType = GGMLType::Q8_0;
 
     fn values(&self, count: usize) -> Result<DeviceBuffer, DeviceError> {
         let values: Vec<f32> = (0..count).map(|i| ((i * 7919) % 1000) as f32 * 0.002 - 1.0).collect();
@@ -86,6 +87,8 @@ impl Bench {
                     key_dim: dim,
                     value_dim: dim,
                     conv_kernel: taps,
+                    updates: 1,
+                    decay_min: None,
                     eps: 1e-6,
                     gate: GateActivation::SiLU,
                 },
@@ -104,8 +107,8 @@ impl Bench {
 
     fn attention(&self, n: usize, start: usize, [heads, kv_heads, head_dim]: [usize; 3]) -> Result<(), DeviceError> {
         let (width, positions) = (kv_heads * head_dim, start + n);
-        let page = KVType::F16.page_bytes(width).ok_or_else(|| DeviceError::Argument("page size".into()))?;
-        let mut cache = PagedKV::new(&PagePool::new(&self.device, page, 0)?, KVType::F16, width)?;
+        let page = KVType::F16.page_bytes(width, false).ok_or_else(|| DeviceError::Argument("page size".into()))?;
+        let mut cache = PagedKV::new(&PagePool::new(&self.device, page, 0)?, KVType::F16, width, false)?;
         let kv = self.values(positions * width)?;
         cache.append(&kv, &kv, positions)?;
         let query_gate = self.values(n * heads * 2 * head_dim)?;
@@ -141,7 +144,7 @@ impl Bench {
         let x = self.values(n * hidden)?;
         let mut out = self.device.alloc(n * routed * hidden * 4)?;
         self.time(&format!("experts, {n} tokens, {routed} of {count}"), || {
-            self.device.moe_experts(shape, &jobs, &x, n, None, &mut out, n * routed)
+            self.device.moe_experts(shape, &jobs, &x, n, ExpertGate::SwiGLU { limit: None }, &mut out, n * routed)
         })
     }
 

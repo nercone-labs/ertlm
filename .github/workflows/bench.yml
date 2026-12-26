@@ -1,7 +1,6 @@
 name: Bench
 
-# The benchmarks of ertlm-compute and ertlm (CPU kernels, the tokenizer, a
-# synthetic model on the CPU) through nercone-dev/workflows (docs/bench.md
+# The benchmarks of ertlm (the tokenizer, a synthetic model on the CPU) through nercone-dev/workflows (docs/bench.md
 # there). Runs by hand and from release.yml; not on pushes or pull requests:
 # shared runners are too noisy for the numbers to gate anything.
 # .docs/testing.md describes the harness and its variables.

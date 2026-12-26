@@ -11,17 +11,18 @@ use std::sync::{Arc, Mutex};
 
 use ertlm_device::{Device, DeviceError, SharedBuffer};
 
-pub(super) use self::cache::ExpertCaches;
+pub(crate) use self::cache::ExpertCaches;
 use self::cache::{ExpertCache, ExpertMemory, Slot};
-pub(super) use self::copies::{Copier, CopyRing};
+pub(crate) use self::copies::{Copier, CopyRing};
 use self::copies::{PinnedExperts, Prefetch};
 use self::layout::ExpertLayout;
-pub(super) use self::mixture::CallQueue;
-use super::DeviceBackend;
+pub(crate) use self::mixture::CallQueue;
+use crate::backend::Backend;
 use crate::error::ComputeError;
 use crate::lock::Locked;
 use crate::matrix::Matrix;
 use crate::routing::{ExpertMatrices, Route};
+use crate::weights::Placement;
 
 /// The routed experts of one layer: every expert's weights in the model
 /// file, and the ones in memory of the device.
@@ -36,13 +37,14 @@ use crate::routing::{ExpertMatrices, Route};
 /// a thread of the backend copies the new expert into it beside the main
 /// queue, after the work already queued that may read the slot. The slot is
 /// used again once its copy is done.
-pub struct DeviceExperts {
+pub struct Experts {
     /// Declared before the matrices, whose file mapping the memory lies in,
     /// so that it is unpinned first.
     pinned: Arc<PinnedExperts>,
     matrices: Arc<Vec<ExpertMatrices>>,
-    /// Whether the device has kernels for every matrix.
-    computable: bool,
+    /// Every expert where the processor reads it, unless the device holds all
+    /// in place.
+    host: Vec<Arc<ExpertMemory>>,
     cache: Arc<Mutex<ExpertCache>>,
     /// Experts copied ahead for the next call.
     prefetch: Mutex<Option<Prefetch>>,
@@ -51,13 +53,13 @@ pub struct DeviceExperts {
 /// The slots a layer is to get: `count` of `slot_bytes`, in blocks of `group`.
 #[derive(Default)]
 struct SlotPlan {
-    layout: ExpertLayout,
+    layout: Option<ExpertLayout>,
     slot_bytes: usize,
     count: usize,
     group: usize,
 }
 
-impl DeviceExperts {
+impl Experts {
     /// Calls of at most this many tokens (generation's) take a block given
     /// up to a long pass again.
     const REFILL_TOKENS: usize = 8;
@@ -67,12 +69,17 @@ impl DeviceExperts {
         self.cache.locked().slots.iter().filter(|slot| slot.holds.is_some()).count()
     }
 
+    /// Whether the device holds only some of them at a time.
+    pub(crate) fn moves(&self) -> bool {
+        !self.host.is_empty()
+    }
+
     /// Count the routes of a call (none, for one routed on the device), finish
     /// the moves whose copies are done, and every few calls start new ones.
-    fn count(&self, backend: &DeviceBackend, routes: &[Route]) -> Result<(), ComputeError> {
+    fn count(&self, backend: &Backend, routes: &[Route]) -> Result<(), ComputeError> {
         let mut cache = self.cache.locked();
         cache.count(routes);
-        let generating = !routes.is_empty() && routes.len() <= DeviceExperts::REFILL_TOKENS;
+        let generating = !routes.is_empty() && routes.len() <= Experts::REFILL_TOKENS;
         if generating {
             self.refill(backend, &mut cache)?;
         }
@@ -107,7 +114,7 @@ impl DeviceExperts {
     /// Take a block that was given up for a long pass again, if there is
     /// room for it; the counts then fill its slots. One a call, so that the
     /// layers' blocks lie as they were made (see [`ExpertCaches::give_up`]).
-    fn refill(&self, backend: &DeviceBackend, cache: &mut ExpertCache) -> Result<(), ComputeError> {
+    fn refill(&self, backend: &Backend, cache: &mut ExpertCache) -> Result<(), ComputeError> {
         let Some((first, count)) = cache.missing_block() else { return Ok(()) };
         let bytes = count * cache.slot_bytes;
         // With the margin an allocation keeps free, so that taking the block
@@ -123,9 +130,10 @@ impl DeviceExperts {
             backend.shed_pass_memory()?;
         }
         if backend.room() >= needed
+            && let Some(layout) = cache.layout
             && let Ok(block) = backend.device.alloc_exact(bytes)
         {
-            let memory = ExpertMemory::carve(block.into(), cache.layout, cache.slot_bytes, count);
+            let memory = ExpertMemory::carve(block.into(), layout, cache.slot_bytes, count);
             for (slot, memory) in cache.slots[first..].iter_mut().zip(memory) {
                 slot.memory = Some(memory);
             }
@@ -134,50 +142,68 @@ impl DeviceExperts {
     }
 }
 
-impl DeviceBackend {
-    /// Whether the device has kernels for the types of these matrices.
-    fn computes(experts: &[ExpertMatrices]) -> bool {
-        experts.iter().flat_map(ExpertMatrices::parts).all(|m| Device::supports_type(m.element_type.id()))
+impl Backend {
+    /// The memory of every expert of a layer without a copy, each part of the
+    /// matrices as `read` gives it to a device; `None` where it does not.
+    fn whole_memory(
+        &self,
+        experts: &[ExpertMatrices],
+        read: impl Fn(&[u8], &Matrix) -> Result<Option<SharedBuffer>, ComputeError>,
+    ) -> Result<Option<Vec<Arc<ExpertMemory>>>, ComputeError> {
+        let first_of = |m: &Matrix| m.bytes().as_ptr() as usize;
+        // For each part the buffer of each expert, and what address it starts at.
+        // The experts of a merged tensor lie together and share one.
+        let mut buffers: Vec<Vec<(Arc<SharedBuffer>, usize)>> = Vec::with_capacity(3);
+        for part in 0..3 {
+            let matrices = || experts.iter().map(|e| e.parts()[part]);
+            let Some(first) = matrices().next() else { return Ok(None) };
+            buffers.push(match Matrix::contiguous(matrices()) {
+                Some(data) => {
+                    let Some(buffer) = read(data, first)? else { return Ok(None) };
+                    vec![(Arc::new(buffer), first_of(first)); experts.len()]
+                }
+                None => {
+                    let mut own = Vec::with_capacity(experts.len());
+                    for m in matrices() {
+                        let Some(buffer) = read(m.bytes(), m)? else { return Ok(None) };
+                        own.push((Arc::new(buffer), first_of(m)));
+                    }
+                    own
+                }
+            });
+        }
+        let memory = experts.iter().enumerate().map(|(e, expert)| {
+            let parts = expert.parts();
+            Arc::new(ExpertMemory {
+                blocks: std::array::from_fn(|part| Arc::clone(&buffers[part][e].0)),
+                layout: std::array::from_fn(|part| {
+                    Placement::of_file(parts[part], first_of(parts[part]) - buffers[part][e].1)
+                }),
+            })
+        });
+        Ok(Some(memory.collect()))
     }
 
-    /// Every expert of a layer without a copy, where the device can read the
-    /// model file in place and has room to; none of them ever moves.
+    /// Every expert of a layer in the model file, where the device can read it in
+    /// place and has room to; none of them ever moves.
     fn experts_in_place(
         &self,
         experts: &[ExpertMatrices],
         room: usize,
     ) -> Result<Option<Arc<Mutex<ExpertCache>>>, ComputeError> {
-        let Some(first) = experts.first() else { return Ok(None) };
-        let mut blocks = Vec::with_capacity(3);
-        for (part, m) in first.parts().into_iter().enumerate() {
-            let Some(data) = Matrix::contiguous(experts.iter().map(|e| e.parts()[part])) else { return Ok(None) };
-            let Some(buffer) = self.in_place(data, m, room)? else { return Ok(None) };
-            blocks.push((Arc::new(buffer), data.as_ptr() as usize));
-        }
-        let of = |part: usize| -> &(Arc<SharedBuffer>, usize) { &blocks[part] };
-        let slots = experts
-            .iter()
-            .enumerate()
-            .map(|(e, expert)| {
-                let parts = expert.parts();
-                let memory = ExpertMemory {
-                    blocks: std::array::from_fn(|part| Arc::clone(&of(part).0)),
-                    layout: std::array::from_fn(|part| {
-                        let m = parts[part];
-                        self.place(m, m.bytes().as_ptr() as usize - of(part).1)
-                    }),
-                };
-                Slot { memory: Some(Arc::new(memory)), holds: Some(e), moving: None }
-            })
-            .collect();
+        let Some(memory) = self.whole_memory(experts, |data, m| self.in_place(data, m, room))? else {
+            return Ok(None);
+        };
         let count = experts.len();
+        let slots = memory.into_iter().enumerate();
+        let slots = slots.map(|(e, memory)| Slot { memory: Some(memory), holds: Some(e), moving: None }).collect();
         // (Not listed among the caches that give memory up: it is the file's.)
         Ok(Some(Arc::new(Mutex::new(ExpertCache {
             slots,
             resident: (0..count).map(Some).collect(),
             counts: vec![0.0; count],
             calls: 0,
-            layout: ExpertLayout::default(),
+            layout: None,
             slot_bytes: 0,
             group: count,
             ahead: Arc::default(),
@@ -199,7 +225,8 @@ impl DeviceBackend {
                 }
                 match self.device.alloc_exact(size * plan.slot_bytes) {
                     Ok(block) => {
-                        memory.extend(ExpertMemory::carve(block.into(), plan.layout, plan.slot_bytes, size));
+                        let Some(layout) = plan.layout else { continue };
+                        memory.extend(ExpertMemory::carve(block.into(), layout, plan.slot_bytes, size));
                         progress = true;
                     }
                     // Less room than planned: the layer keeps what it has.
@@ -213,26 +240,22 @@ impl DeviceBackend {
         }
     }
 
-    /// See [`crate::Backend::experts`]. Every layer gets the same number of
+    /// See [`Backend::experts`]. Every layer gets the same number of
     /// slots: each routes the same number of experts per token, so none
     /// needs the room more.
-    pub(super) fn place_experts(&self, layers: Vec<Vec<ExpertMatrices>>) -> Result<Vec<DeviceExperts>, ComputeError> {
-        let computable: Vec<bool> = layers.iter().map(|layer| DeviceBackend::computes(layer)).collect();
+    pub(crate) fn place_experts(&self, layers: Vec<Vec<ExpertMatrices>>) -> Result<Vec<Experts>, ComputeError> {
         // Every expert of a layer in the same layout, or none on the device.
-        let layouts: Vec<Option<(ExpertLayout, usize)>> = layers
-            .iter()
-            .zip(&computable)
-            .map(|(layer, computable)| if *computable { self.slot_layout(layer) } else { None })
-            .collect();
+        let layouts: Vec<Option<(ExpertLayout, usize)>> = layers.iter().map(|layer| self.slot_layout(layer)).collect();
         let largest = layouts.iter().flatten().map(|(_, bytes)| *bytes).max().unwrap_or(0);
         let mut room = if largest == 0 { 0 } else { self.caches.leave_room(self.room(), self.extra_work()) };
         let mut in_place = Vec::with_capacity(layers.len());
-        for (layer, computable) in layers.iter().zip(&computable) {
+        for layer in &layers {
             let size: usize = layer.iter().map(ExpertMatrices::bytes).sum();
-            let reads = self.is_unified() && *computable && size <= room && self.options.expert_limit.is_none();
+            let fits = size <= room || self.device.is_processor();
+            let reads = self.is_unified() && fits && self.options.expert_limit.is_none();
             let cache = if reads { self.experts_in_place(layer, room)? } else { None };
             if cache.is_some() {
-                room -= size;
+                room = room.saturating_sub(size);
             }
             in_place.push(cache);
         }
@@ -247,31 +270,29 @@ impl DeviceBackend {
             plans.push(match layout {
                 Some((layout, slot_bytes)) if cache.is_none() => {
                     let count = per_layer.min(layer.len());
-                    SlotPlan { layout, slot_bytes, count, group: ExpertCache::group(count, slot_bytes) }
+                    SlotPlan { layout: Some(layout), slot_bytes, count, group: ExpertCache::group(count, slot_bytes) }
                 }
                 _ => SlotPlan::default(),
             });
         }
         let memory = self.slot_memory(&mut plans)?;
-        let bytes: usize = layers.iter().flatten().flat_map(ExpertMatrices::parts).map(|m| self.device_bytes(m)).sum();
+        let bytes: usize =
+            layers.iter().flatten().flat_map(ExpertMatrices::matrices).map(|m| self.device_bytes(m)).sum();
         let pins = self.pins(bytes);
-        let mut placed: Vec<DeviceExperts> = Vec::with_capacity(layers.len());
-        for ((((layer, cache), plan), memory), computable) in
-            layers.into_iter().zip(in_place).zip(plans).zip(memory).zip(computable)
-        {
-            // Pinned memory is what the device copies experts from to compute
-            // them: experts of a type it has no kernels for are not pinned,
-            // and so stay the host's.
-            let pinned =
-                if pins && computable && cache.is_none() { self.pin_experts(&layer) } else { PinnedExperts::default() };
-            let cache = match cache {
-                Some(cache) => cache,
-                None => self.fill_slots(&layer, plan, memory)?,
+        let mut placed: Vec<Experts> = Vec::with_capacity(layers.len());
+        for (((layer, cache), plan), memory) in layers.into_iter().zip(in_place).zip(plans).zip(memory) {
+            let pinned = if pins && cache.is_none() { self.pin_experts(&layer) } else { PinnedExperts::default() };
+            let (cache, host) = match cache {
+                Some(cache) => (cache, Vec::new()),
+                None => {
+                    let host = self.whole_memory(&layer, |data, m| self.for_processor(data, m).map(Some))?;
+                    (self.fill_slots(&layer, plan, memory)?, host.unwrap_or_default())
+                }
             };
-            placed.push(DeviceExperts {
+            placed.push(Experts {
                 pinned: Arc::new(pinned),
                 matrices: Arc::new(layer),
-                computable,
+                host,
                 cache,
                 prefetch: Mutex::new(None),
             });
@@ -293,8 +314,8 @@ impl DeviceBackend {
         let mut slots = Vec::with_capacity(memory.len());
         let mut resident = vec![None; layer.len()];
         for (e, (expert, memory)) in layer.iter().zip(memory).enumerate() {
-            for (m, (block, place)) in expert.parts().into_iter().zip(memory.blocks.iter().zip(&memory.layout)) {
-                self.write_matrix(block, place, m)?;
+            for (part, m) in expert.distinct() {
+                self.write_matrix(&memory.blocks[part], &memory.layout[part], m)?;
             }
             slots.push(Slot { memory: Some(memory), holds: Some(e), moving: None });
             resident[e] = Some(e);

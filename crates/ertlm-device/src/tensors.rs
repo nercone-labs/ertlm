@@ -7,7 +7,7 @@ use crate::device::Device;
 use crate::error::{DeviceError, Size};
 use crate::memory::DeviceBuffer;
 use crate::rows::{Activations, Rows};
-use crate::shapes::{Activation, HeadLayout};
+use crate::shapes::{Activation, ExpertGate, HeadLayout};
 
 /// The norm of [`Device::heads`], with its epsilon.
 pub enum HeadNorm<'a> {
@@ -31,6 +31,17 @@ pub struct Rotation<'a> {
     /// How much the rotation scales the rotated values (positive; YaRN's
     /// attention factor, else 1).
     pub magnitude: f32,
+}
+
+/// Which way, and how far, [`Device::heads`] rotates.
+#[derive(Clone, Copy)]
+pub struct Turn<'a> {
+    pub rotation: Rotation<'a>,
+    /// Position of the first token, and from each token to the next.
+    pub start: usize,
+    pub step: usize,
+    /// Undo the rotation instead.
+    pub inverse: bool,
 }
 
 /// A rotation by position, inside a kernel.
@@ -88,6 +99,7 @@ fn activate_values(x: &mut [f32], scale: f32, #[constant] f: Activation) {
         Activation::Identity => value,
         Activation::SiLU => Activations::silu(value),
         Activation::Sigmoid => Activations::sigmoid(value),
+        Activation::ClampedSquare => Activations::clamped_square(value),
     };
 }
 
@@ -129,6 +141,27 @@ fn normalize_rows(
     let scale = Rows::inverse_rms(squares, width, eps);
     for i in (me..width).step_by(threads) {
         out[start + i] = x[start + i] * scale * weight[weights + i];
+    }
+}
+
+/// `x = (x - mean(x)) / sqrt(variance(x) + eps) * weight + bias` for each row.
+#[kernel(workgroup = threads)]
+fn center_rows(x: &mut [f32], weight: &[f32], bias: &[f32], eps: f32, width: u32, #[constant] threads: u32) {
+    let (start, me) = (Group::id().x * width, Local::index());
+    let mut total = 0.0f32;
+    for i in (me..width).step_by(threads) {
+        total += x[start + i];
+    }
+    let mean = Rows::sum(total) / width as f32;
+    Group::barrier();
+    let mut squares = 0.0f32;
+    for i in (me..width).step_by(threads) {
+        let value = x[start + i] - mean;
+        squares += value * value;
+    }
+    let scale = Rows::inverse_rms(squares, width, eps);
+    for i in (me..width).step_by(threads) {
+        x[start + i] = (x[start + i] - mean) * scale * weight[i] + bias[i];
     }
 }
 
@@ -223,8 +256,9 @@ struct HeadsShape {
     stride: u32,
     offset: u32,
     width: u32,
-    /// The position of the first token.
+    /// The position of the first token, and from one token to the next.
     start: u32,
+    step: u32,
     eps: f32,
     /// -1 to undo a rotation.
     sign: f32,
@@ -258,7 +292,7 @@ fn normalize_and_rotate(
         Group::barrier();
     }
     for i in (me..rotation.pairs).step_by(threads) {
-        let angle = (shape.start + token) as f32 * frequencies[i];
+        let angle = (shape.start + token * shape.step) as f32 * frequencies[i];
         let (sine, cosine) = (angle.sin() * shape.sign * rotation.magnitude, angle.cos() * rotation.magnitude);
         let [first, second] = rotation.places(i);
         let (a, b) = (x[start + first], x[start + second]);
@@ -380,21 +414,11 @@ impl Device {
     ) -> Result<(), DeviceError> {
         self.check_f32(gate, length, "swiglu gate")?;
         self.check_f32(up, length, "swiglu up")?;
-        let limit = Device::swiglu_limit(limit)?;
+        let limit = ExpertGate::SwiGLU { limit }.limit()?;
         if length == 0 {
             return Ok(());
         }
         self.run(swiglu_values(&gate.typed(length)?, &up.typed(length)?, limit), Size::index(length, "length")?.into())
-    }
-
-    /// A SwiGLU's limit as the kernels take it: 0 for none.
-    pub(crate) fn swiglu_limit(limit: Option<f32>) -> Result<f32, DeviceError> {
-        match limit {
-            Some(limit) if limit.is_nan() || limit <= 0.0 => {
-                Err(DeviceError::argument("swiglu: a limit must be positive"))
-            }
-            limit => Ok(limit.unwrap_or(0.0)),
-        }
     }
 
     /// Copy `width` values of `n` rows between two buffers of rows:
@@ -466,6 +490,30 @@ impl Device {
         self.run(kernel, Dispatch::Groups([Size::index(rows, "rows")?, 1, 1]))
     }
 
+    /// Layer normalization in place: `rows` rows of `width` values, each
+    /// `x = (x - mean) / sqrt(variance + eps) * weight + bias`.
+    pub fn layer_norm(
+        &self,
+        x: &mut DeviceBuffer,
+        weight: &DeviceBuffer,
+        bias: &DeviceBuffer,
+        eps: f32,
+        rows: usize,
+        width: usize,
+    ) -> Result<(), DeviceError> {
+        let values = Size::product(&[rows, width], "layer_norm")?;
+        if values == 0 {
+            return Err(DeviceError::argument("layer_norm: sizes"));
+        }
+        self.check_f32(x, values, "layer_norm input")?;
+        self.check_f32(weight, width, "layer_norm weight")?;
+        self.check_f32(bias, width, "layer_norm bias")?;
+        Size::index(values, "layer_norm")?;
+        let (weight, bias, threads) = (weight.typed(width)?, bias.typed(width)?, self.threads_for(width));
+        let kernel = center_rows(&x.typed(values)?, &weight, &bias, eps, Size::index(width, "width")?, threads);
+        self.run(kernel, Dispatch::Groups([Size::index(rows, "rows")?, 1, 1]))
+    }
+
     /// The mean over a hyper-connection's streams:
     /// `out[t] = mean_s(normed[t, s] * sigmoid(gate[t, s]))`.
     pub fn hyper_mix(
@@ -486,10 +534,10 @@ impl Device {
         self.run(kernel, [width, Size::index(n, "n")?].into())
     }
 
-    /// Values of `n` tokens without and with their streams.
     /// Streams of a hyper-connection at most.
     pub const MOST_STREAMS: usize = 64;
 
+    /// Values of `n` tokens without and with their streams.
     fn streams(n: usize, streams: usize, width: usize) -> Result<[usize; 2], DeviceError> {
         let all = Size::product(&[n, streams, width], "streams")?;
         // (The kernels are compiled for the number of streams.)
@@ -604,14 +652,13 @@ impl Device {
     }
 
     /// Normalize the heads of `x` in place, then rotate token `t` for
-    /// position `start + t`, or undo that rotation: `(rotation, start,
-    /// inverse)`.
+    /// position `start + t * step`, or undo that rotation.
     pub fn heads(
         &self,
         x: &mut DeviceBuffer,
         layout: HeadLayout,
         norm: HeadNorm<'_>,
-        rotation: Option<(Rotation<'_>, usize, bool)>,
+        turn: Option<Turn<'_>>,
     ) -> Result<(), DeviceError> {
         let l = layout;
         let count = Size::product(&[l.n, l.heads], "heads")?;
@@ -641,18 +688,19 @@ impl Device {
             }
         };
         let none = RotationShape { pairs: 0, offset: 0, interleaved: 0, magnitude: 1.0 };
-        let (shape, frequencies, start, inverse) = match rotation {
-            Some((r, start, inverse)) => {
-                let mut shape = r.shape(self, l.width)?;
+        let (shape, frequencies) = match turn {
+            Some(Turn { rotation, inverse, .. }) => {
+                let mut shape = rotation.shape(self, l.width)?;
                 if inverse {
                     shape.magnitude = 1.0 / shape.magnitude;
                 }
-                let frequencies = if shape.pairs > 0 { Some(r.inverse_frequencies.floats()?) } else { None };
-                (shape, frequencies, start, inverse)
+                let some = shape.pairs > 0;
+                (shape, some.then(|| rotation.inverse_frequencies.floats()).transpose()?)
             }
-            None => (none, None, 0, false),
+            None => (none, None),
         };
-        Size::index(Size::sum(&[start, l.n], "heads")?, "position")?;
+        let (start, step, inverse) = turn.map_or((0, 1, false), |turn| (turn.start, turn.step, turn.inverse));
+        Size::index(Size::sum(&[start, Size::product(&[l.n, step], "heads")?], "heads")?, "position")?;
         let index = |value: usize| Size::index(value, "heads");
         let sizes = HeadsShape {
             heads: index(l.heads)?,
@@ -661,6 +709,7 @@ impl Device {
             offset: index(l.offset)?,
             width: index(l.width)?,
             start: index(start)?,
+            step: index(step)?,
             eps,
             sign: if inverse { -1.0 } else { 1.0 },
         };

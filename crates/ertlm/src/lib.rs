@@ -22,10 +22,7 @@ pub use weights::{MetadataOverride, Weights};
 
 pub use ertlm_chat as chat;
 pub use ertlm_compute as compute;
-pub use ertlm_compute::{
-    AnyBackend, Backend, DeviceBackend, DeviceChoice, DeviceOptions, HostBackend, HostKernels, KVType, Matrix, Ops,
-    Rope,
-};
+pub use ertlm_compute::{Backend, DeviceChoice, DeviceOptions, KVType, Matrix, Ops, Rope};
 pub use ertlm_gguf as gguf;
 pub use ertlm_quant as quant;
 pub use ertlm_tokenizer as tokenizer;

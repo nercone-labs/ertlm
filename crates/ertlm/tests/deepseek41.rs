@@ -12,7 +12,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use common::Devices;
-use ertlm::{AnyBackend, Architectures, DeviceOptions, HostBackend, HostKernels, Model, Sequence, Weights};
+use ertlm::{Architectures, Backend, DeviceOptions, Model, Sequence, Weights};
 use ertlm_gguf::{GGUFArray, GGUFLimits, GGUFSplit, GGUFValue, GGUFWriter};
 use ertlm_quant::GGMLType;
 
@@ -236,7 +236,7 @@ impl Model4 {
         out
     }
 
-    fn load(device: &AnyBackend) -> Arc<dyn Model> {
+    fn load(device: &Arc<Backend>) -> Arc<dyn Model> {
         // One file per call: the tests run in parallel.
         static CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let call: usize = CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -244,7 +244,7 @@ impl Model4 {
         std::fs::write(&path, Model4::bytes()).unwrap();
         let split: GGUFSplit = GGUFSplit::open_paths(std::slice::from_ref(&path), GGUFLimits::default()).unwrap();
         std::fs::remove_file(&path).unwrap();
-        Architectures::load(&Weights::new(Arc::new(split)).unwrap(), device).unwrap()
+        Architectures::load(&Weights::new(Arc::new(split)).unwrap(), Arc::clone(device)).unwrap()
     }
 
     /// llama.cpp's logits: positions x vocabulary.
@@ -287,37 +287,14 @@ fn write_model() {
 
 #[test]
 fn snapshots_continue_independently() {
-    let device: AnyBackend = AnyBackend::Host(Arc::new(HostBackend::new(HostKernels::new(2).exact(true))));
-    snapshot_continues_independently(&Model4::load(&device), &TOKENS[..40], TOKENS.len());
+    Devices::each(&DeviceOptions::default(), |_, device| {
+        snapshot_continues_independently(&Model4::load(device), &TOKENS[..40], TOKENS.len());
+    });
 }
 
+/// With every weight on the device, and with every expert on the host.
 #[test]
 fn logits_match_llama_cpp() {
-    let reference: Vec<f32> = Model4::reference();
-    let v: usize = Shape::VOCAB;
-    let device: AnyBackend = AnyBackend::Host(Arc::new(HostBackend::new(HostKernels::new(2).exact(true))));
-    let model: Arc<dyn Model> = Model4::load(&device);
-    let mut one: Box<dyn Sequence> = Arc::clone(&model).new_sequence(TOKENS.len()).unwrap();
-    for (p, token) in TOKENS.iter().enumerate() {
-        let got: Vec<f32> = one.forward(&[*token]).unwrap();
-        let difference: f32 = max_difference(&got, &reference[p * v..(p + 1) * v]);
-        assert!(difference < 2e-3, "position {p}: logits differ by {difference}");
-    }
-    for split in [5, 64, TOKENS.len()] {
-        let mut chunked: Box<dyn Sequence> = Arc::clone(&model).new_sequence(TOKENS.len()).unwrap();
-        let mut got: Vec<f32> = Vec::new();
-        for chunk in TOKENS.chunks(split) {
-            got = chunked.forward(chunk).unwrap();
-        }
-        let difference: f32 = max_difference(&got, &reference[(TOKENS.len() - 1) * v..]);
-        assert!(difference < 2e-3, "chunks of {split}: logits differ by {difference}");
-    }
-}
-
-/// The same on devices, with every weight on them and with every expert on
-/// the host.
-#[test]
-fn device_logits_match_llama_cpp() {
     let reference: Vec<f32> = Model4::reference();
     let v: usize = Shape::VOCAB;
     for limit in [None, Some(0)] {
@@ -333,13 +310,18 @@ fn device_logits_match_llama_cpp() {
                     "{name}, experts on the device at most {limit:?}, position {p}: logits differ by {difference}"
                 );
             }
-            let mut all: Box<dyn Sequence> = Arc::clone(&model).new_sequence(TOKENS.len()).unwrap();
-            let got: Vec<f32> = all.forward(&TOKENS).unwrap();
-            let difference: f32 = max_difference(&got, &reference[(TOKENS.len() - 1) * v..]);
-            assert!(
-                difference < 2e-3,
-                "{name}, experts on the device at most {limit:?}, all at once: logits differ by {difference}"
-            );
+            for split in [5, 64, TOKENS.len()] {
+                let mut chunked: Box<dyn Sequence> = Arc::clone(&model).new_sequence(TOKENS.len()).unwrap();
+                let mut got: Vec<f32> = Vec::new();
+                for chunk in TOKENS.chunks(split) {
+                    got = chunked.forward(chunk).unwrap();
+                }
+                let difference: f32 = max_difference(&got, &reference[(TOKENS.len() - 1) * v..]);
+                assert!(
+                    difference < 2e-3,
+                    "{name}, experts on the device at most {limit:?}, chunks of {split}: logits differ by {difference}"
+                );
+            }
         });
     }
 }

@@ -40,17 +40,6 @@ fn keys_the_environment_names_are_never_quietly_none() {
 }
 
 #[test]
-fn cpu_precision_options_are_mutually_exclusive() {
-    let output = Command::new(env!("CARGO_BIN_EXE_ertlm"))
-        .args(["bench", "/nonexistent/unused.gguf", "--cpu-q16", "--exact"])
-        .output()
-        .unwrap();
-    let message = String::from_utf8_lossy(&output.stderr);
-    assert!(!output.status.success());
-    assert!(message.contains("--cpu-q16") && message.contains("--exact"), "{message}");
-}
-
-#[test]
 fn invalid_draft_options_fail_before_opening_either_model() {
     for (args, reason) in [
         (&["--draft-device", "cpu"][..], "--draft-model"),

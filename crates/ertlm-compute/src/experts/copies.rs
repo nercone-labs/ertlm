@@ -9,19 +9,18 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
 
 use ertlm_device::{Device, DeviceBuffer, DeviceEvent, PinnedBuffer, PinnedSource, Registration};
-use rayon::prelude::*;
 
-use super::DeviceExperts;
+use super::Experts;
 use super::cache::ExpertCache;
 use super::layout::{ExpertLayout, ExpertParts};
-use crate::device::DeviceBackend;
-use crate::device::weights::PinnedShare;
+use crate::Backend;
 use crate::error::ComputeError;
-use crate::host::HostBackend;
-use crate::host::ops::Ops;
 use crate::lock::Locked;
 use crate::matrix::Matrix;
+use crate::ops::Ops;
 use crate::routing::ExpertMatrices;
+use crate::weights::PinnedShare;
+use crate::workers::Workers;
 
 /// A copy to the device: its event once it is queued, or why it was not.
 #[derive(Clone, Default)]
@@ -53,7 +52,7 @@ type Job = Box<dyn FnOnce() + Send>;
 /// meanwhile. It starts with its first copy and is joined when this is
 /// dropped: it holds the device, whose driver may crash when a program ends
 /// before it was closed (seen in `hipFree`).
-pub(in crate::device) struct Copier {
+pub(crate) struct Copier {
     name: &'static str,
     thread: Mutex<Option<(Sender<Job>, JoinHandle<()>)>>,
 }
@@ -144,14 +143,13 @@ impl PinnedExperts {
     /// Whether every matrix of expert `e` has a pinned source, given its
     /// bytes on the device.
     pub fn holds(&self, e: usize, expert: &ExpertMatrices, bytes: impl Fn(&Matrix) -> usize) -> bool {
-        expert.parts().into_iter().enumerate().all(|(part, m)| self.source(e, part, m, bytes(m)).is_some())
+        expert.distinct().all(|(part, m)| self.source(e, part, m, bytes(m)).is_some())
     }
 }
 
 /// Experts to copy into one buffer, each to its place.
 pub(super) struct ExpertCopy {
     device: Arc<Device>,
-    host: Arc<HostBackend>,
     // Before the matrices, whose mapping it pins.
     pinned: Arc<PinnedExperts>,
     matrices: Arc<Vec<ExpertMatrices>>,
@@ -159,9 +157,8 @@ pub(super) struct ExpertCopy {
     experts: Vec<(usize, ExpertLayout)>,
     /// What the copy waits for: work that may use the memory still.
     after: Arc<DeviceEvent>,
-    /// Whether the host's workers fill staging memory together, or the thread
-    /// that copies alone.
-    parallel: bool,
+    /// The threads that fill staging memory; the one that copies, without.
+    workers: Option<Workers>,
 }
 
 /// Rows of a matrix that a worker writes at once.
@@ -177,7 +174,7 @@ impl Piece<'_> {
 
     fn write(&self, out: &mut [u8]) {
         if self.compact {
-            DeviceBackend::compact_rows(self.matrix, self.rows.clone(), out, None);
+            Backend::compact_rows(self.matrix, self.rows.clone(), out);
         } else {
             let row_bytes = self.matrix.row_bytes;
             Ops::copy_streaming(out, &self.matrix.bytes()[self.rows.start * row_bytes..self.rows.end * row_bytes]);
@@ -190,7 +187,8 @@ impl ExpertCopy {
     fn direct(&self) -> Option<Vec<(PinnedSource<'_>, usize)>> {
         let mut sources = Vec::with_capacity(3 * self.experts.len());
         for (e, layout) in &self.experts {
-            for (part, (m, place)) in self.matrices[*e].parts().into_iter().zip(layout).enumerate() {
+            for (part, m) in self.matrices[*e].distinct() {
+                let place = layout[part];
                 sources.push((self.pinned.source(*e, part, m, place.bytes())?, place.offset));
             }
         }
@@ -198,7 +196,7 @@ impl ExpertCopy {
     }
 
     /// Queue the copy: straight from pinned memory, else through staging
-    /// memory that this thread fills with the host's workers.
+    /// memory.
     pub fn run(&self, memory: &DeviceBuffer) -> Result<DeviceEvent, ComputeError> {
         if let Some(direct) = self.direct() {
             return Ok(self.device.copy_pinned_batch(memory, &direct, Some(&self.after))?);
@@ -206,8 +204,9 @@ impl ExpertCopy {
         let mut pieces: Vec<Piece<'_>> = Vec::new();
         let mut places: Vec<Range<usize>> = Vec::new();
         for (e, layout) in &self.experts {
-            for (matrix, place) in self.matrices[*e].parts().into_iter().zip(layout) {
-                let compact = place.element_type != matrix.element_type.id();
+            for (part, matrix) in self.matrices[*e].distinct() {
+                let place = layout[part];
+                let compact = place.element_type != matrix.element_type;
                 let count = (Piece::BYTES / place.row_bytes).max(1);
                 for first in (0..matrix.rows).step_by(count) {
                     let rows = first..(first + count).min(matrix.rows);
@@ -218,11 +217,9 @@ impl ExpertCopy {
         }
         let event = self.device.stream_behind(memory, &places, Some(&self.after), |parts| {
             let write = |(piece, out): &mut (usize, &mut [u8])| pieces[*piece].write(out);
-            // A single worker may be the one that waits for this copy.
-            if self.parallel && self.host.kernels().threads() > 1 {
-                self.host.kernels().apart(parts, write);
-            } else {
-                parts.iter_mut().for_each(write);
+            match &self.workers {
+                Some(workers) => workers.each(parts, write),
+                None => parts.iter_mut().for_each(write),
             }
         })?;
         Ok(event)
@@ -237,7 +234,7 @@ impl ExpertCopy {
 /// be memory that work frees), which held each layer's copy back until the
 /// device reached the layer.
 #[derive(Default)]
-pub(in crate::device) struct CopyRing {
+pub(crate) struct CopyRing {
     slots: Mutex<Vec<Arc<RingSlot>>>,
 }
 
@@ -375,7 +372,7 @@ impl Drop for Prefetch {
     }
 }
 
-impl DeviceBackend {
+impl Backend {
     /// Passes of at least this many tokens copy the experts the device does
     /// not hold before their layer runs: with 8 of 256 experts per token, an
     /// expert serves none of 256 tokens with a probability of 0.03%. (From
@@ -393,7 +390,7 @@ impl DeviceBackend {
 
     /// Device memory a pass's temporaries take per token, at most (measured
     /// on Qwen4 35B A3B: about 200 KB, with a hidden size of 2048 in 4 streams).
-    pub(in crate::device) const TEMPORARY_PER_TOKEN: usize = 256 << 10;
+    pub(crate) const TEMPORARY_PER_TOKEN: usize = 256 << 10;
     /// Device memory a long pass takes per token, temporaries and all
     /// (measured on Qwen4 35B A3B: passes of 8192 tokens ran with 1.5 GiB
     /// more reserved than passes of 4096).
@@ -402,7 +399,7 @@ impl DeviceBackend {
     const PASS_SPARE: usize = 1 << 30;
     /// The longest pass placement leaves room for (a 4096-token chunk and
     /// the tail merged into it).
-    pub(in crate::device) const PLACED_PASS_TOKENS: usize = 4096 + 512;
+    pub(crate) const PLACED_PASS_TOKENS: usize = 4096 + 512;
 
     /// The least device memory for experts copied in one call.
     pub(super) const STREAM_FLOOR: usize = 64 << 20;
@@ -412,7 +409,7 @@ impl DeviceBackend {
     /// other temporaries share (more ran out of memory with 2048-token
     /// prompt chunks and the 2 GiB default reserve on a 16 GB card).
     pub(super) fn stream_budget(&self) -> usize {
-        (self.reserve() / 3).max(DeviceBackend::STREAM_FLOOR)
+        (self.reserve() / 3).max(Backend::STREAM_FLOOR)
     }
 
     /// Pin the memory of one layer's experts (each merged tensor whole), for
@@ -422,25 +419,25 @@ impl DeviceBackend {
     pub(super) fn pin_experts(&self, experts: &[ExpertMatrices]) -> PinnedExperts {
         let mut pinned = PinnedExperts::default();
         let Some(first) = experts.first() else { return pinned };
-        for (part, m) in first.parts().into_iter().enumerate() {
+        for (part, m) in first.distinct() {
             // The experts of one merged tensor lie one after another, and are
             // pinned as one range. (Others are not pinned: the range from the
             // first to the last would hold memory that is none of theirs.)
             if !self.compacts(m)
                 && let Some(data) = Matrix::contiguous(experts.iter().map(|e| e.parts()[part]))
-                && let Ok(registration) = self.register(data, m)
+                && let Ok(registration) = Backend::register(&self.device, data, m)
             {
                 pinned.registrations.push(registration);
             }
         }
-        if experts.iter().flat_map(ExpertMatrices::parts).any(|m| self.compacts(m)) {
+        if experts.iter().flat_map(ExpertMatrices::matrices).any(|m| self.compacts(m)) {
             pinned.compacted = self.compact_experts(experts).ok();
         }
         let whole = experts.iter().enumerate().all(|(e, expert)| pinned.holds(e, expert, |m| self.device_bytes(m)));
         if !whole {
             return PinnedExperts::default();
         }
-        let bytes = experts.iter().flat_map(ExpertMatrices::parts).map(|m| self.device_bytes(m)).sum();
+        let bytes = experts.iter().flat_map(ExpertMatrices::matrices).map(|m| self.device_bytes(m)).sum();
         pinned._share = Some(PinnedShare::new(&self.pinned, bytes));
         pinned
     }
@@ -452,43 +449,42 @@ impl DeviceBackend {
         let offsets: Vec<[Option<usize>; 3]> = experts
             .iter()
             .map(|e| {
-                e.parts().map(|m| {
-                    let at = bytes;
-                    self.compacts(m).then(|| bytes += self.device_bytes(m)).map(|()| at)
-                })
+                let mut offsets = [None; 3];
+                for (part, m) in e.distinct().filter(|(_, m)| self.compacts(m)) {
+                    offsets[part] = Some(bytes);
+                    bytes += self.device_bytes(m);
+                }
+                offsets
             })
             .collect();
         let mut memory = self.device.pinned(bytes)?;
         // SAFETY: nothing was copied from the new buffer yet.
         let mut rest: &mut [u8] = unsafe { memory.as_mut_slice() }?;
         let mut parts: Vec<(&Matrix, &mut [u8])> = Vec::new();
-        for m in experts.iter().flat_map(ExpertMatrices::parts).filter(|m| self.compacts(m)) {
+        for m in experts.iter().flat_map(ExpertMatrices::matrices).filter(|m| self.compacts(m)) {
             let (part, tail) = rest.split_at_mut(self.device_bytes(m));
             parts.push((m, part));
             rest = tail;
         }
-        self.host.kernels().install(|| {
-            parts.par_iter_mut().for_each(|(m, part)| DeviceBackend::compact_rows(m, 0..m.rows, part, None));
-        });
+        self.compact_all(parts.into_iter());
         Ok(CompactedExperts { memory, offsets })
     }
 
     /// A copy of `chosen` of `experts` to their places.
     pub(super) fn expert_copy(
         &self,
-        experts: &DeviceExperts,
+        experts: &Experts,
         chosen: Vec<(usize, ExpertLayout)>,
         after: Arc<DeviceEvent>,
         parallel: bool,
     ) -> ExpertCopy {
         ExpertCopy {
             device: Arc::clone(&self.device),
-            host: Arc::clone(&self.host),
             pinned: Arc::clone(&experts.pinned),
             matrices: Arc::clone(&experts.matrices),
             experts: chosen,
             after,
-            parallel,
+            workers: parallel.then(|| self.workers.clone()),
         }
     }
 
@@ -508,12 +504,12 @@ impl DeviceBackend {
     /// device: without that room the pass copies them a few at a time and
     /// computes many on the host (Qwen4 35B, 8K prompt in passes of 8192:
     /// 1172 tok/s against 2272 with the room reserved).
-    fn make_room_for_pass(&self, experts: &DeviceExperts, n: usize) -> Result<(), ComputeError> {
+    fn make_room_for_pass(&self, experts: &Experts, n: usize) -> Result<(), ComputeError> {
         let outside = {
             let cache = experts.cache.locked();
             cache.outside().count() * cache.slot_bytes
         };
-        let wanted = n.saturating_mul(DeviceBackend::PASS_PER_TOKEN).saturating_add(outside.saturating_mul(2));
+        let wanted = n.saturating_mul(Backend::PASS_PER_TOKEN).saturating_add(outside.saturating_mul(2));
         // (A free slot of the ring is memory for one of the copies.)
         let available = self.device.available().saturating_add(self.ring.spare());
         if available < wanted {
@@ -527,20 +523,15 @@ impl DeviceBackend {
         Ok(())
     }
 
-    /// See [`crate::Backend::prepare_experts`].
-    pub(in crate::device) fn copy_experts_ahead(
-        &self,
-        experts: &DeviceExperts,
-        n: usize,
-        ahead: bool,
-    ) -> Result<bool, ComputeError> {
+    /// See [`Backend::prepare_experts`].
+    pub(crate) fn copy_experts_ahead(&self, experts: &Experts, n: usize, ahead: bool) -> Result<bool, ComputeError> {
         // Only for passes that will use nearly every expert.
-        if n < DeviceBackend::PREFETCH_TOKENS || !experts.computable {
+        if n < Backend::PREFETCH_TOKENS || !experts.moves() {
             return Ok(false);
         }
         if !ahead {
             self.pace()?;
-            if n > DeviceBackend::PLACED_PASS_TOKENS {
+            if n > Backend::PLACED_PASS_TOKENS {
                 self.make_room_for_pass(experts, n)?;
             }
         }
@@ -564,7 +555,7 @@ impl DeviceBackend {
         let left = self
             .device
             .available()
-            .saturating_sub(n.saturating_mul(DeviceBackend::TEMPORARY_PER_TOKEN))
+            .saturating_sub(n.saturating_mul(Backend::TEMPORARY_PER_TOKEN))
             .saturating_add(self.ring.spare());
         let all = wanted.iter().map(|e| &experts.matrices[*e]);
         let (layouts, bytes) = self.packed_layout(all, self.stream_budget().min(left));
@@ -596,8 +587,8 @@ impl DeviceBackend {
         Ok(complete)
     }
 
-    /// See [`crate::Backend::pass_tokens`].
-    pub(in crate::device) fn longest_pass(&self, chunk: usize, most: usize) -> usize {
+    /// See [`Backend::pass_tokens`].
+    pub(crate) fn longest_pass(&self, chunk: usize, most: usize) -> usize {
         let chunk = chunk.max(1);
         // (Longer passes spare copies of experts, which only cards make.)
         if most <= chunk || self.is_unified() {
@@ -611,9 +602,9 @@ impl DeviceBackend {
             .device
             .available()
             .saturating_add(held)
-            .saturating_sub(layer.saturating_mul(2).saturating_add(DeviceBackend::PASS_SPARE));
+            .saturating_sub(layer.saturating_mul(2).saturating_add(Backend::PASS_SPARE));
         // A short tail may join the pass (an eighth more; Engine::pass_length).
-        let fits = room / (DeviceBackend::PASS_PER_TOKEN + DeviceBackend::PASS_PER_TOKEN / 8) / chunk * chunk;
+        let fits = room / (Backend::PASS_PER_TOKEN + Backend::PASS_PER_TOKEN / 8) / chunk * chunk;
         fits.clamp(chunk, most / chunk * chunk)
     }
 }

@@ -11,15 +11,11 @@ running big open-weight models on consumer hardware.
   completions, models) and an Anthropic-compatible API (messages, token
   counting), with streaming, tool calls and reasoning.
 - Runs on the CPU and on GPUs, through Vulkan, CUDA, HIP (ROCm) or Metal. The
-  GPU kernels are one source, written in Rust with
-  [Mibri](https://github.com/nercone-dev/mibri); one binary serves every GPU
-  and needs no SDK to build. An architecture is written against a shared
-  backend interface. The device is chosen at load time.
+  kernels are one source for all of them, written in Rust with
+  [Mibri](https://github.com/nercone-dev/mibri); one binary serves every
+  device and needs no SDK to build. The device is chosen at load time.
 - Reads every ggml quantization type, decoding them bit for bit like ggml.
-  Short CPU products can use integer SIMD with 8-bit or 16-bit activations.
-  Larger batches can share f32 panels across projections on x86-64 and use
-  Accelerate on Apple Silicon. GPU kernels decode common formats (Q4_0 to
-  Q8_0, Q2_K to Q6_K, IQ4_NL, IQ4_XS) as they run.
+  Kernels decode every format as they run.
 - A [separate draft model](docs/cli.md#using-a-smaller-draft-model) can
   propose tokens for the target to verify. The target controls sampling.
   The [prefix cache](docs/cli.md#benchmarks) can also reuse prompt state
@@ -39,9 +35,9 @@ running big open-weight models on consumer hardware.
 |---|---|---|
 | `qwen35` | Qwen3.5, Qwen3.6 27B, Qwen3.8 27B | CPU and GPU; output checked against llama.cpp |
 | `qwen4exp` | Qwen3.8 Flash Next, Qwen4 35B A3B | CPU and GPU (experts that do not fit in VRAM run on the CPU); output checked against llama.cpp |
-| `deepseek4` | DeepSeek V4 Pro, DeepSeek V4 Flash | CPU and GPU (attention on the CPU); output checked against llama.cpp (V4 Flash) |
-| `deepseek41` | DeepSeek V4.1 Flash | CPU and GPU (attention on the CPU); output checked against llama.cpp (V4.1 Flash 1214) |
-| `nemochonk` | Mistral 5 Nano and Flash Preview (canonical llama.cpp GGUF) | Text and tools. Dense projections use the selected device. Synthetic logits checked against llama.cpp |
+| `deepseek4` | DeepSeek V4 Pro, DeepSeek V4 Flash | CPU and GPU (experts that do not fit in VRAM run on the CPU); output checked against llama.cpp (V4 Flash) |
+| `deepseek41` | DeepSeek V4.1 Flash | CPU and GPU (experts that do not fit in VRAM run on the CPU); output checked against llama.cpp (V4.1 Flash 1214) |
+| `nemochonk` | Mistral 5 Nano and Flash Preview (canonical llama.cpp GGUF) | CPU and GPU; text and tools. Synthetic logits checked against llama.cpp |
 
 ## Performance
 

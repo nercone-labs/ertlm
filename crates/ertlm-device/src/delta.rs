@@ -3,9 +3,10 @@
 
 use std::sync::Arc;
 
-use mibri::kernel::Expr;
+use mibri::kernel::{Expr, View};
 use mibri::prelude::*;
 
+use crate::blocks::Share;
 use crate::device::Device;
 use crate::error::{DeviceError, Size};
 use crate::memory::DeviceBuffer;
@@ -24,13 +25,15 @@ pub struct DeltaNetArguments<'a> {
     pub z: &'a DeviceBuffer,
     /// Decay and update inputs, `n` rows of `value_heads`.
     pub alpha: &'a DeviceBuffer,
+    /// (A value for each update of a head: those of the first update of
+    /// every head, then of the second.)
     pub beta: &'a DeviceBuffer,
     /// `conv_kernel` rows of channels, the oldest first.
     pub conv: &'a DeviceBuffer,
     /// `-exp(A_log)` and the time step's bias, per value head.
     pub a: &'a DeviceBuffer,
     pub dt_bias: &'a DeviceBuffer,
-    /// The output norm's weight, `value_dim` values.
+    /// The output norm's weight ([`DeltaNetShape::norm_values`]).
     pub norm: &'a DeviceBuffer,
 }
 
@@ -43,6 +46,9 @@ struct DeltaSizes {
     key_heads: u32,
     value_heads: u32,
     value_dim: u32,
+    /// The least logarithm of a decay, which then is 0 at most; or negative
+    /// infinity.
+    decay_min: f32,
 }
 
 /// `out[t, c] = silu(sum_j conv[j, c] * input(t + j)[c])`, where the inputs
@@ -87,11 +93,18 @@ fn update_history(
 }
 
 /// Queries and keys to length one, queries also times `1 / sqrt(key_dim)`:
-/// one workgroup for each head of a token.
+/// one workgroup for each of the `heads` heads of a token, the first of which
+/// are the queries.
 #[kernel(workgroup = threads)]
-fn normalize_queries_and_keys(x: &mut [f32], sizes: DeltaSizes, key_dim: u32, #[constant] threads: u32) {
+fn normalize_queries_and_keys(
+    x: &mut [f32],
+    sizes: DeltaSizes,
+    key_dim: u32,
+    #[constant] heads: u32,
+    #[constant] threads: u32,
+) {
     let me = Local::index();
-    let (token, head) = (Group::id().x / (2 * sizes.key_heads), Group::id().x % (2 * sizes.key_heads));
+    let (token, head) = (Group::id().x / heads, Group::id().x % heads);
     let start = token * sizes.channels + head * key_dim;
     let mut squares = 0.0f32;
     for i in (me..key_dim).step_by(threads) {
@@ -113,6 +126,8 @@ struct DeltaPlan {
     /// Neighbouring lanes that hold a column of a head's state, as many rows
     /// each.
     parts: u32,
+    updates: u32,
+    keeps_first: bool,
 }
 
 impl DeltaPlan {
@@ -131,9 +146,13 @@ impl DeltaPlan {
         (0..self.parts.ilog2()).fold(value, |sum, step| sum + Subgroup::shuffle(sum, Subgroup::lane() ^ (1u32 << step)))
     }
 
-    /// The logarithm of a token's decay, and its update's weight.
-    fn gates(alpha: Expr<f32>, beta: Expr<f32>, a: Expr<f32>, dt_bias: Expr<f32>) -> [Expr<f32>; 2] {
-        [a * Activations::softplus(alpha + dt_bias), Activations::sigmoid(beta)]
+    /// The logarithm of a token's decay.
+    fn decay(sizes: DeltaSizesValue, alpha: Expr<f32>, a: Expr<f32>, dt_bias: Expr<f32>) -> Expr<f32> {
+        let decay = a * Activations::softplus(alpha + dt_bias);
+        let bounded = Language::gt(sizes.decay_min, f32::NEG_INFINITY);
+        // (`max` and `min` would hide a NaN.)
+        let decay = Language::lt(decay, sizes.decay_min).select::<f32>(sizes.decay_min, decay);
+        (bounded & Language::gt(decay, 0.0f32)).select::<f32>(0.0, decay)
     }
 }
 
@@ -142,6 +161,8 @@ impl DeltaPlan {
 /// ```text
 /// S <- exp(g_t) S,  S <- S + k_t beta_t (v_t - S' k_t)',  o_t = S' q_t
 /// ```
+///
+/// where the second step is done for each update of the token.
 ///
 /// A workgroup holds some columns of the head's state in registers, each
 /// spread over the lanes that reduce it together.
@@ -157,49 +178,42 @@ fn delta_by_token(
     out: &mut [f32],
     first_state: &mut [f32],
     #[constant] plan: DeltaPlan,
-    #[constant] keeps_first: bool,
 ) {
     let (head, key_head) = (Group::id().y, Group::id().y % sizes.key_heads);
     let me = Local::index();
     let (part, column) = (me % plan.parts, Group::id().x * plan.columns() + me / plan.parts);
     let has_column = column < sizes.value_dim;
     let first = head * plan.key_dim * sizes.value_dim + column;
-    let place = |row: u32| first + (part * plan.rows() + row) * sizes.value_dim;
-    let held: Vec<Place<f32>> =
-        (0..plan.rows()).map(|row| Flow::variable(has_column.select::<f32>(state.at(place(row)).get(), 0.0))).collect();
+    let place = |row: Expr<u32>| first + (part * plan.rows() + row) * sizes.value_dim;
+    let held = host!(HeldRows::new(plan));
+    held.each(|row, held| held.set(has_column.select::<f32>(state.at(place(row)).get(), 0.0)));
     for token in 0..sizes.tokens {
         let start = token * sizes.channels;
         let of_head = token * sizes.value_heads + head;
-        let [decay, weight] = host!(DeltaPlan::gates(
-            alpha.at(of_head).get(),
-            beta.at(of_head).get(),
-            a.at(head).get(),
-            dt_bias.at(head).get(),
-        ));
-        let decay = decay.exp();
+        let decay =
+            host!(DeltaPlan::decay(sizes, alpha.at(of_head).get(), a.at(head).get(), dt_bias.at(head).get())).exp();
         let query = start + key_head * plan.key_dim + part * plan.rows();
-        let key = query + sizes.key_heads * plan.key_dim;
-        let keys: Vec<Expr<f32>> = (0..plan.rows()).map(|row| x.at(key + row).get()).collect();
-        let mut memory = 0.0f32;
         #[unroll]
-        for (held, key) in held.iter().zip(keys.iter().copied()) {
-            held.set(held.get() * decay);
-            memory += held.get() * key;
+        for update in 0..plan.updates {
+            let key = query + (update + 1) * sizes.key_heads * plan.key_dim;
+            let mut memory = 0.0f32;
+            held.each(|row, held| {
+                let kept = if update == 0 { held.get() * decay } else { held.get() };
+                held.set(kept);
+                memory += kept * x[key + row];
+            });
+            let values = start
+                + (plan.updates + 1) * sizes.key_heads * plan.key_dim
+                + (update * sizes.value_heads + head) * sizes.value_dim;
+            let value = if has_column { x[values + column] } else { 0.0 };
+            let weight = Activations::sigmoid(beta[(token * plan.updates + update) * sizes.value_heads + head]);
+            let change = (value - plan.sum(memory)) * weight;
+            held.each(|row, held| held.set(held.get() + x[key + row] * change));
         }
-        let values = start + 2 * sizes.key_heads * plan.key_dim + head * sizes.value_dim;
-        let value = if has_column { x[values + column] } else { 0.0 };
-        let update = (value - plan.sum(memory)) * weight;
         let mut result = 0.0f32;
-        #[unroll]
-        for (row, (held, key)) in (0u32..).zip(held.iter().zip(keys.iter().copied())) {
-            held.set(held.get() + key * update);
-            result += held.get() * x[query + row];
-        }
-        if keeps_first && token == 0 && has_column {
-            #[unroll]
-            for (row, held) in (0u32..).zip(held.iter()) {
-                first_state[place(row)] = held.get();
-            }
+        held.each(|row, held| result += held.get() * x[query + row]);
+        if plan.keeps_first && token == 0 && has_column {
+            held.each(|row, held| first_state[place(row)] = held.get());
         }
         let result = plan.sum(result);
         if part == 0 && has_column {
@@ -207,9 +221,33 @@ fn delta_by_token(
         }
     }
     if has_column {
-        #[unroll]
-        for (row, held) in (0u32..).zip(held.iter()) {
-            state[place(row)] = held.get();
+        held.each(|row, held| state[place(row)] = held.get());
+    }
+}
+
+/// The rows of a state that an invocation of [`delta_by_token`] holds.
+enum HeldRows {
+    /// In registers, of which graphics cards have many.
+    Registers(Vec<Place<f32>>),
+    /// In memory of its own, which a processor has in its nearest cache.
+    Memory(View<f32>, u32),
+}
+
+impl HeldRows {
+    fn new(plan: DeltaPlan) -> HeldRows {
+        if plan.parts == 1 {
+            return HeldRows::Memory(Flow::array(0.0f32.constant(), plan.rows()), plan.rows());
+        }
+        HeldRows::Registers((0..plan.rows()).map(|_| Flow::variable(0.0f32.constant())).collect())
+    }
+
+    /// Calls `f` for each row, with its number.
+    fn each(&self, mut f: impl FnMut(Expr<u32>, Place<f32>)) {
+        match self {
+            HeldRows::Registers(rows) => (0u32..).zip(rows).for_each(|(row, held)| f(row.constant(), *held)),
+            HeldRows::Memory(rows, count) => {
+                Flow::for_each(Flow::range::<u32>(0, *count), |row: Expr<u32>| f(row, rows.at(row)));
+            }
         }
     }
 }
@@ -312,12 +350,9 @@ fn prepare_chunks(
         if me < chunk {
             let exists = me < length;
             let of_head = (start + me.min(length - 1)) * sizes.value_heads + head;
-            let [decay, weight] = host!(DeltaPlan::gates(
-                alpha.at(of_head).get(),
-                beta.at(of_head).get(),
-                a.at(head).get(),
-                dt_bias.at(head).get(),
-            ));
+            let decay =
+                host!(DeltaPlan::decay(sizes, alpha.at(of_head).get(), a.at(head).get(), dt_bias.at(head).get()));
+            let weight = Activations::sigmoid(beta[of_head]);
             logarithms[me] = if exists { decay } else { 0.0 };
             weights[me] = if exists { weight } else { 0.0 };
         }
@@ -504,7 +539,8 @@ fn delta_by_chunk(
     unsafe { Language::unchecked(body) };
 }
 
-/// `out = out / rms(out) * norm * f(z)`, one workgroup for each head.
+/// `out = norm(out) * f(z)`, or `norm(out * f(z))`: one workgroup for each of
+/// the `heads` heads of a token.
 #[kernel(workgroup = threads)]
 fn gate_outputs(
     out: &mut [f32],
@@ -512,20 +548,29 @@ fn gate_outputs(
     norm: &[f32],
     eps: f32,
     width: u32,
-    #[constant] sigmoid: bool,
+    heads: u32,
+    #[constant] gate: GateActivation,
     #[constant] threads: u32,
 ) {
     let (me, start) = (Local::index(), Group::id().x * width);
+    let gates_first = host!(gate == GateActivation::SiLUFirst);
+    let gate_of = |i: Expr<u32>| {
+        let value = z[start + i];
+        if host!(gate == GateActivation::Sigmoid) { Activations::sigmoid(value) } else { Activations::silu(value) }
+    };
     let mut squares = 0.0f32;
     for i in (me..width).step_by(threads) {
+        if gates_first {
+            out[start + i] *= gate_of(i);
+        }
         let value = out[start + i];
         squares += value * value;
     }
     let scale = Rows::inverse_rms(squares, width, eps);
+    let weights = if gates_first { Group::id().x % heads * width } else { 0u32.constant() };
     for i in (me..width).step_by(threads) {
-        let gate = z[start + i];
-        let gate = if sigmoid { Activations::sigmoid(gate) } else { Activations::silu(gate) };
-        out[start + i] = out[start + i] * scale * norm[i] * gate;
+        let normed = out[start + i] * scale * norm[weights + i];
+        out[start + i] = if gates_first { normed } else { normed * gate_of(i) };
     }
 }
 
@@ -542,6 +587,7 @@ fn gate_ngrams(
     width: u32,
     eps: f32,
     gated: &mut [f32],
+    #[constant] sees_zero: bool,
     #[constant] threads: u32,
 ) {
     let (row, me) = (Group::id().x, Local::index());
@@ -560,7 +606,8 @@ fn gate_ngrams(
     // (`max` would hide a NaN.)
     let size = dot.abs();
     let root = Language::lt(size, 1e-6f32).select::<f32>(1e-6, size).sqrt();
-    let signed = if dot == 0.0 {
+    // (With `sees_zero` nothing in common is no common ground, else a little.)
+    let signed = if sees_zero && dot == 0.0 {
         0.0
     } else if dot < 0.0 {
         -root
@@ -597,6 +644,8 @@ fn convolve_ngrams(
 impl Device {
     /// Calls of at least this many tokens take them a chunk at a time.
     const DELTA_CHUNKED: usize = 32;
+    /// The most values of a key: a lane holds a column of a head's state.
+    const DELTA_KEYS: usize = 1024;
 
     /// One Gated DeltaNet step over `d.n` tokens. `history` holds
     /// `conv_kernel - 1` rows of channels, `state` `value_heads * key_dim *
@@ -613,17 +662,16 @@ impl Device {
         const WHAT: &str = "delta_net";
         let shape = d.shape;
         shape.check()?;
-        let keys = Size::product(&[2, shape.key_heads, shape.key_dim], WHAT)?;
+        let keys = Size::product(&[1 + shape.updates, shape.key_heads, shape.key_dim], WHAT)?;
         let inner = Size::product(&[shape.value_heads, shape.value_dim], WHAT)?;
-        let channels = Size::sum(&[keys, inner], WHAT)?;
+        let channels = shape.channels();
         let total = Size::product(&[d.n, channels], WHAT)?;
         if d.n == 0
             || keys == 0
             || inner == 0
             || !shape.value_heads.is_multiple_of(shape.key_heads)
             || shape.conv_kernel == 0
-            || !(8..=256).contains(&shape.key_dim)
-            || !shape.key_dim.is_power_of_two()
+            || shape.key_dim > Device::DELTA_KEYS
         {
             return Err(DeviceError::argument("delta_net: unsupported shape"));
         }
@@ -633,11 +681,11 @@ impl Device {
         self.check_f32(d.qkv, total, "qkv")?;
         self.check_f32(d.z, Size::product(&[d.n, inner], WHAT)?, "z")?;
         self.check_f32(d.alpha, gates, "alpha")?;
-        self.check_f32(d.beta, gates, "beta")?;
+        self.check_f32(d.beta, gates * shape.updates, "beta")?;
         self.check_f32(d.conv, Size::product(&[shape.conv_kernel, channels], WHAT)?, "conv")?;
         self.check_f32(d.a, shape.value_heads, "a")?;
         self.check_f32(d.dt_bias, shape.value_heads, "dt_bias")?;
-        self.check_f32(d.norm, shape.value_dim, "norm")?;
+        self.check_f32(d.norm, shape.norm_values(), "norm")?;
         self.check_f32(history, held, "history")?;
         self.check_f32(state, states, "state")?;
         self.check_f32(out, d.n * inner, "delta_net output")?;
@@ -657,6 +705,7 @@ impl Device {
             key_heads: index(shape.key_heads)?,
             value_heads: index(shape.value_heads)?,
             value_dim: index(shape.value_dim)?,
+            decay_min: shape.decay_min.unwrap_or(f32::NEG_INFINITY),
         };
         let taps = index(shape.conv_kernel)?;
         let unused = self.unused()?;
@@ -678,13 +727,21 @@ impl Device {
             self.run(kernel, sizes.channels.into())?;
         }
         let key_dim = index(shape.key_dim)?;
-        let kernel = normalize_queries_and_keys(&mixed, sizes, key_dim, self.threads_for(shape.key_dim));
-        self.run(kernel, Dispatch::Groups([index(d.n * 2 * shape.key_heads)?, 1, 1]))?;
-        let (alpha, beta) = (d.alpha.typed(gates)?, d.beta.typed(gates)?);
+        let heads = (1 + shape.updates) * shape.key_heads;
+        let threads = self.threads_for(shape.key_dim);
+        let kernel = normalize_queries_and_keys(&mixed, sizes, key_dim, index(heads)?, threads);
+        self.run(kernel, Dispatch::Groups([index(d.n * heads)?, 1, 1]))?;
+        let (alpha, beta) = (d.alpha.typed(gates)?, d.beta.typed(gates * shape.updates)?);
         let (a, dt_bias) = (d.a.typed(shape.value_heads)?, d.dt_bias.typed(shape.value_heads)?);
         let (states, results) = (state.typed(states)?, out.typed::<f32>(d.n * inner)?);
         let lanes = self.info().subgroup_size;
-        let chunked = d.n >= Device::DELTA_CHUNKED && lanes >= 4 && (lanes..=128).contains(&key_dim);
+        let processor = self.plan.share != Share::Runs;
+        let chunked = !processor
+            && shape.updates == 1
+            && d.n >= Device::DELTA_CHUNKED
+            && lanes >= 4
+            && key_dim.is_power_of_two()
+            && (lanes..=128).contains(&key_dim);
         let (kernel, columns) = if chunked {
             // Measured with 4096 tokens: long chunks spare an RX 9060 XT
             // waiting for memory, and take an M5 more registers than it has.
@@ -699,10 +756,18 @@ impl Device {
             self.run(kernel, Dispatch::Groups([chunks, sizes.value_heads, 1]))?;
             (delta_by_chunk(&mixed, &prepared, sizes, &states, &results, plan), plan.columns())
         } else {
-            let plan = DeltaPlan { threads: 256, key_dim, parts: 4 };
-            let (kept, keeps) = (first_state.as_ref().unwrap_or(&unused), first_state.is_some());
-            let kernel =
-                delta_by_token(&mixed, &alpha, &beta, &a, &dt_bias, sizes, &states, &results, kept, plan, keeps);
+            // The lanes of a processor are neighbouring columns, which lie
+            // together in the state.
+            // Sums over lanes need keys of a power of two.
+            let is_even = (8..=256).contains(&key_dim) && key_dim.is_power_of_two();
+            let (threads, parts) = match (processor, is_even) {
+                (true, _) => (lanes, 1),
+                (false, true) => (256, 4),
+                (false, false) => (256, 1),
+            };
+            let (kept, keeps_first) = (first_state.as_ref().unwrap_or(&unused), first_state.is_some());
+            let plan = DeltaPlan { threads, key_dim, parts, updates: index(shape.updates)?, keeps_first };
+            let kernel = delta_by_token(&mixed, &alpha, &beta, &a, &dt_bias, sizes, &states, &results, kept, plan);
             (kernel, plan.columns())
         };
         let groups = sizes.value_dim.div_ceil(columns);
@@ -710,13 +775,64 @@ impl Device {
         let kernel = gate_outputs(
             &results,
             &d.z.typed(d.n * inner)?,
-            &d.norm.typed(shape.value_dim)?,
+            &d.norm.typed(shape.norm_values())?,
             shape.eps,
             sizes.value_dim,
-            shape.gate == GateActivation::Sigmoid,
+            sizes.value_heads,
+            shape.gate,
             self.threads_for(shape.value_dim),
         );
         self.run(kernel, Dispatch::Groups([index(gates)?, 1, 1]))
+    }
+
+    /// An embedding added to each stream of a hyper-connected residual `hidden`
+    /// (`n` rows of `streams * width`) as far as the stream asks for it
+    /// (DeepSeek's Engram):
+    ///
+    /// ```text
+    /// g[t, s] = sigmoid(signed_sqrt(norm(key[t, s]) * weight[s] · norm(hidden[t, s]) / sqrt(width)))
+    /// hidden[t, s] += value[t] * g[t, s]
+    /// ```
+    ///
+    /// where `signed_sqrt(0)` is that of a small positive number.
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_gated(
+        self: &Arc<Device>,
+        n: usize,
+        [streams, width]: [usize; 2],
+        key: &DeviceBuffer,
+        value: &DeviceBuffer,
+        weight: &DeviceBuffer,
+        eps: f32,
+        hidden: &mut DeviceBuffer,
+    ) -> Result<(), DeviceError> {
+        const WHAT: &str = "add_gated";
+        let channels = Size::product(&[streams, width], WHAT)?;
+        let all = Size::product(&[n, channels], WHAT)?;
+        if all == 0 {
+            return Err(DeviceError::argument("add_gated: sizes"));
+        }
+        self.check_f32(key, all, "gated key")?;
+        self.check_f32(value, n * width, "gated value")?;
+        self.check_f32(weight, channels, "gate weight")?;
+        self.check_f32(hidden, all, "gated hidden")?;
+        Size::index(all, WHAT)?;
+        let (gated, ones) = (self.alloc(all * 4)?, self.upload_f32(&vec![1.0; channels])?);
+        let kernel = gate_ngrams(
+            &key.typed(all)?,
+            &hidden.typed(all)?,
+            &value.typed(n * width)?,
+            &weight.typed(channels)?,
+            &ones.typed(channels)?,
+            Size::index(streams, WHAT)?,
+            Size::index(width, WHAT)?,
+            eps,
+            &gated.typed(all)?,
+            false,
+            self.threads_for(width),
+        );
+        self.run(kernel, Dispatch::Groups([Size::index(n * streams, WHAT)?, 1, 1]))?;
+        self.add(hidden, &gated, all)
     }
 
     /// An n-gram embedding added to a hyper-connected residual `hidden` (`n`
@@ -779,6 +895,7 @@ impl Device {
             index(shape.width)?,
             shape.eps,
             &gated.typed(new)?,
+            true,
             threads,
         );
         self.run(kernel, Dispatch::Groups([index(n * shape.streams)?, 1, 1]))?;

@@ -1,38 +1,46 @@
-//! Throughput of `HostKernels::matmul` on one tensor of a real model, for a
-//! number of tokens and threads.
+//! Throughput of a matrix product with one tensor of a real model, for a number
+//! of tokens, on a device (`cpu`, `gpu`, …).
 //!
-//! `matmul MODEL.gguf TENSOR TOKENS THREADS`
+//! `matmul MODEL.gguf TENSOR TOKENS DEVICE`
 
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
 use ertlm::gguf::GGUFSplit;
-use ertlm::{HostKernels, Matrix, Weights};
+use ertlm::{Backend, DeviceChoice, DeviceOptions, Matrix, Weights};
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    let split: Arc<GGUFSplit> = Arc::new(GGUFSplit::open(&PathBuf::from(&args[1])).expect("model"));
-    let info = split.tensor(&args[2]).expect("tensor").info.clone();
+    let [_, model, tensor, tokens, device] = args.as_slice() else {
+        eprintln!("usage: matmul MODEL.gguf TENSOR TOKENS DEVICE");
+        std::process::exit(2);
+    };
+    let split: Arc<GGUFSplit> = Arc::new(GGUFSplit::open(&PathBuf::from(model)).expect("model"));
+    let info = split.tensor(tensor).expect("tensor").info.clone();
     let (columns, rows) = (info.columns() as usize, info.rows() as usize);
     let weights: Weights = Weights::new(split).expect("weights");
-    let m: Matrix = weights.matrix(&args[2], columns, rows).expect("matrix");
-    let n: usize = args[3].parse().unwrap();
-    let kernels: HostKernels = HostKernels::new(args[4].parse().unwrap());
+    let m: Matrix = weights.matrix(tensor, columns, rows).expect("matrix");
+    let n: usize = tokens.parse().expect("tokens");
+    let choice: DeviceChoice = DeviceChoice::parse(device).expect("device");
+    let backend: Backend = Backend::open(choice, DeviceOptions::default()).expect("device");
     let x: Vec<f32> = (0..n * columns).map(|i| ((i * 37) % 101) as f32 / 50.0 - 1.0).collect();
-    let mut out: Vec<f32> = vec![0.0; n * rows];
-    kernels.matmul(&m, &x, n, &mut out);
-    let repeats: usize = 5;
-    let started: Instant = Instant::now();
-    for _ in 0..repeats {
-        kernels.matmul(&m, &x, n, &mut out);
-    }
-    let seconds: f64 = started.elapsed().as_secs_f64() / repeats as f64;
+    let (weight, x) = (backend.weight(&m).expect("weight"), backend.tensor(&x).expect("input"));
+    let mut out = backend.output(n * rows).expect("output");
+    let mut run = |repeats: usize| -> f64 {
+        let started: Instant = Instant::now();
+        for _ in 0..repeats {
+            backend.matmuls(&x, n, &mut [(&weight, &mut out)]).expect("product");
+        }
+        backend.finish_pass().expect("product");
+        started.elapsed().as_secs_f64() / repeats as f64
+    };
+    run(3);
+    let seconds: f64 = run(20);
     println!(
-        "{} {} {rows}x{columns}, {n} tokens, {} threads: {:.1} ms, {:.0} G multiply-adds/s, {:.1} GB/s of weights",
-        args[2],
+        "{tensor} {} {rows}x{columns}, {n} tokens on {}: {:.2} ms, {:.0} G multiply-adds/s, {:.1} GB/s of weights",
         m.element_type.name(),
-        kernels.threads(),
+        backend.name(),
         seconds * 1e3,
         (rows * columns * n) as f64 / seconds / 1e9,
         m.bytes().len() as f64 / seconds / 1e9

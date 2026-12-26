@@ -2,33 +2,37 @@
 
 #![allow(dead_code)]
 
+pub mod engine;
+
 use std::sync::Arc;
 
 use ertlm::compute::{Device, DeviceInfo};
-use ertlm::{AnyBackend, DeviceBackend, DeviceOptions, HostKernels};
+use ertlm::{Backend, DeviceChoice, DeviceOptions};
 
 pub struct Devices;
 
 impl Devices {
-    /// The best GPU of the machine and, with the feature `cpu`, the processor
-    /// as a device, so that machines without a GPU run the same code.
+    /// The best GPU of the machine and the processor.
     pub fn all() -> Vec<DeviceInfo> {
-        let gpu = Device::list().into_iter().next();
+        let processor = Device::processor().expect("the processor");
+        let gpu = Device::list().into_iter().find(|info| info.backend != processor.backend);
         assert!(
             std::env::var_os("ERTLM_REQUIRE_GPU").is_none() || gpu.is_some(),
             "a GPU was required but none was found"
         );
-        let devices: Vec<DeviceInfo> = gpu.into_iter().chain(Device::processor()).collect();
-        if devices.is_empty() {
-            eprintln!("no device: skipping");
-        }
-        devices
+        gpu.into_iter().chain([processor]).collect()
+    }
+
+    /// The processor; `exact`: with activations as they are.
+    pub fn cpu(exact: bool) -> Arc<Backend> {
+        let options = DeviceOptions { threads: Some(2), exact, ..DeviceOptions::default() };
+        Arc::new(Backend::open(DeviceChoice::CPU, options).unwrap())
     }
 
     /// Run `test` on each with these options, but weights in their own types
     /// and nothing pinned unless asked for. A device that uses the host's
     /// memory runs it a second time with weights copied and moved as on a card.
-    pub fn each(options: &DeviceOptions, test: impl Fn(&str, &AnyBackend)) {
+    pub fn each(options: &DeviceOptions, test: impl Fn(&str, &Arc<Backend>)) {
         for info in Devices::all() {
             for in_place in [true, false] {
                 if !in_place && !info.unified_memory {
@@ -37,12 +41,14 @@ impl Devices {
                 let options = DeviceOptions {
                     compact_weights: false,
                     pin_experts: options.pin_experts.or(Some(false)),
+                    threads: Some(2),
+                    exact: true,
                     in_place,
                     ..options.clone()
                 };
-                let backend = DeviceBackend::open(&info, HostKernels::new(2).exact(true), options).unwrap();
+                let backend = Backend::open_device(&info, options).unwrap();
                 let name = format!("{} ({}, in place: {in_place})", info.name, info.backend);
-                test(&name, &AnyBackend::Device(Arc::new(backend)));
+                test(&name, &Arc::new(backend));
             }
         }
     }

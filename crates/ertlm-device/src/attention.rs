@@ -11,6 +11,7 @@ use mibri::kernel::{Expr, Float, Tile};
 use mibri::prelude::*;
 use mibri::{Access, Buffer, half};
 
+use crate::blocks::Share;
 use crate::device::Device;
 use crate::error::{DeviceError, Size};
 use crate::index::BlockSelection;
@@ -32,8 +33,15 @@ struct Sizes {
     /// Blocks listed for each token at most, and the positions of a block.
     listed: u32,
     block: u32,
-    /// Parts the positions are divided into.
+    /// Parts the positions are divided into, of all sources together, and the
+    /// first of this one's and how many it has.
     splits: u32,
+    first_split: u32,
+    own_splits: u32,
+    /// Positions of tokens for each row of the cache: a token sees the rows
+    /// that are complete with it, and of those the last `window`.
+    per_row: u32,
+    window: u32,
     /// Words of a token's mask of blocks, and entries of a group's list.
     words: u32,
     stride: u32,
@@ -47,11 +55,10 @@ impl Scores {
         std::f32::consts::LOG2_E / (head_dim as f32).sqrt()
     }
 
-    /// `numerator / denominator * sigmoid(gate)`; 0 where nothing was seen.
-    /// (Not where the denominator is NaN: a broken input must show.)
-    fn gated(numerator: Expr<f32>, denominator: Expr<f32>, gate: Expr<f32>) -> Expr<f32> {
-        let unseen = Language::eq(denominator, 0.0f32);
-        unseen.select::<f32>(0.0, numerator / denominator) * Activations::sigmoid(gate)
+    /// `numerator / denominator`; 0 where nothing was seen. (Not where the
+    /// denominator is NaN: a broken input must show.)
+    fn mean(numerator: Expr<f32>, denominator: Expr<f32>) -> Expr<f32> {
+        Language::eq(denominator, 0.0f32).select::<f32>(0.0, numerator / denominator)
     }
 
     /// 2 to the power of `difference`, where negative infinity (nothing
@@ -68,13 +75,39 @@ struct FewPlan {
     /// Query heads of a workgroup, which share the reading of keys and values.
     group: u32,
     kv_type: KVType,
+    /// Whether the cache's keys are its values too.
+    tied: bool,
+    /// Whether tokens attend to the blocks listed for them, and then whether
+    /// also to their own incomplete one.
     selects: bool,
+    tails: bool,
+    /// Whether a gate follows each query.
+    gated: bool,
+    threads: u32,
+    /// How the lanes divide a head's values.
+    share: Share,
 }
 
 impl FewPlan {
+    /// Query heads of a workgroup.
+    fn group(head_dim: usize) -> usize {
+        if head_dim <= 256 { 8 } else { 4 }
+    }
+
     /// How far a score may lie above a head's reference before that rises:
     /// 2^64 leaves `f32` room for the sums.
     const RISE: f32 = 64.0;
+
+    /// Values of a head that a lane holds, at most.
+    fn each(self, lanes: u32) -> u32 {
+        let each = self.head_dim.div_ceil(lanes);
+        if self.share == Share::Runs { each.next_power_of_two() } else { each }
+    }
+
+    /// Values from one query to the next.
+    fn line(self) -> u32 {
+        if self.gated { 2 * self.head_dim } else { self.head_dim }
+    }
 }
 
 /// Few tokens over many positions. A workgroup takes a split of a token's
@@ -82,7 +115,7 @@ impl FewPlan {
 /// takes every so-many-th position and keeps its own running softmax, so
 /// that subgroups wait for each other only at the end. A subgroup reads a
 /// whole key and value for each position, spread over its lanes.
-#[kernel(workgroup = 256)]
+#[kernel(workgroup = plan.threads)]
 fn attend_few(
     query_gate: &[f32],
     pages: &[u64],
@@ -93,31 +126,45 @@ fn attend_few(
 ) {
     let body = || {
         let (lanes, d) = host!((Subgroup::size(), plan.head_dim));
-        let subgroups = host!(256 / lanes);
-        // Values of a head in each lane, and the lanes that have some.
-        let each = host!(d.div_ceil(lanes).next_power_of_two());
-        let used = host!(d / each);
+        let subgroups = host!(plan.threads / lanes);
+        // Values of a head in each lane.
+        let each = host!(plan.each(lanes));
         let (split, token) = (Group::id().x, Group::id().z);
         let of_kv = sizes.heads / sizes.kv_heads;
         let chunks = of_kv.div_ceil(plan.group);
         let kv = Group::id().y / chunks;
         let first_head = kv * of_kv + Group::id().y % chunks * plan.group;
-        let position = sizes.start + token;
+        // The rows complete with the token.
+        let complete = (sizes.start + token + 1) / sizes.per_row;
         let (lane, subgroup) = (Subgroup::lane(), Subgroup::id());
-        let has_values = lane < used;
-        let column = if has_values { lane * each } else { 0u32 };
-        let cache = host!(CacheView { pages, width: sizes.kv_heads * d, kv_type: plan.kv_type });
+        // Which values, and whether they exist. (Those that do not are the first
+        // again.)
+        let is_even = host!(each * lanes == d);
+        let columns: Vec<(Expr<u32>, Expr<bool>)> = host!(plan.share.spread(each))
+            .into_iter()
+            .map(|c| {
+                if is_even {
+                    (c, true.constant())
+                } else {
+                    (Language::lt(c, d).select::<u32>(c, 0u32), Language::lt(c, d))
+                }
+            })
+            .collect();
+        let places: Vec<Expr<u32>> = columns.iter().copied().map(|(column, _)| column).collect();
+        let cache = host!(CacheView { pages, width: sizes.kv_heads * d, kv_type: plan.kv_type, tied: plan.tied });
         let row = |g: u32| token * sizes.heads + first_head + g;
         let exists = |g: u32| first_head + g < (kv + 1) * of_kv;
         let queries: Vec<Vec<Expr<f32>>> = (0..plan.group)
             .map(|g| {
-                (0..each)
-                    .map(|i| {
+                columns
+                    .iter()
+                    .copied()
+                    .map(|(column, has_value)| {
                         // (A head that does not exist reads the last again.)
                         let head = (first_head + g).min((kv + 1) * of_kv - 1);
-                        let from = (token * sizes.heads + head) * (2 * d) + column + i;
+                        let from = (token * sizes.heads + head) * plan.line() + column;
                         let value = query_gate.at(from).get() * host!(Scores::scale(d));
-                        (exists(g) & has_values).select::<f32>(value, 0.0)
+                        (exists(g) & has_value).select::<f32>(value, 0.0)
                     })
                     .collect()
             })
@@ -128,12 +175,18 @@ fn attend_few(
         let references: Vec<Place<f32>> =
             (0..plan.group).map(|_| Flow::variable(f32::NEG_INFINITY.constant())).collect();
         let total: Vec<Place<f32>> = (0..plan.group).map(|_| zero()).collect();
-        // The positions the token attends to: all up to its own, or its listed
-        // blocks and then its own incomplete one.
-        let tail = if plan.selects { (position + 1) / sizes.block * sizes.block } else { 0u32.constant() };
+        // The rows the token attends to: the last of the complete ones, or its
+        // listed blocks and then its own incomplete one.
+        let tail = if !plan.selects {
+            complete - complete.min(sizes.window)
+        } else if plan.tails {
+            complete / sizes.block * sizes.block
+        } else {
+            complete
+        };
         let chosen = if plan.selects { selection[token] * sizes.block } else { 0u32.constant() };
-        let items = chosen + (position + 1 - tail);
-        let per = items.div_ceil(sizes.splits);
+        let items = chosen + (complete - tail);
+        let per = items.div_ceil(sizes.own_splits);
         let (begin, end) = ((split * per).min(items), (split * per + per).min(items));
         for item in (begin + subgroup..end).step_by(subgroups) {
             let place = if plan.selects {
@@ -141,13 +194,13 @@ fn attend_few(
                     selection[sizes.tokens + token * sizes.listed + (item / sizes.block).min(sizes.listed - 1)];
                 if item < chosen { listed * sizes.block + item % sizes.block } else { tail + (item - chosen) }
             } else {
-                item
+                tail + item
             };
-            // SAFETY: the cache holds every position up to the token's.
+            // SAFETY: the cache holds every row up to the token's.
             let (key, value) = unsafe {
                 (
-                    cache.load(place, Half::Keys, kv * d + column, each),
-                    cache.load(place, Half::Values, kv * d + column, each),
+                    cache.load_spread(place, Half::Keys, kv * d, places.as_slice(), plan.share, is_even),
+                    cache.load_spread(place, Half::Values, kv * d, places.as_slice(), plan.share, is_even),
                 )
             };
             #[unroll]
@@ -177,59 +230,81 @@ fn attend_few(
                 }
             }
         }
-        // The subgroups' results one after another, so that the sum is the same
-        // on every run: rescaled to the highest reference of all.
-        let highest = Group::shared::<f32>(subgroups * plan.group);
-        let totals = Group::shared::<f32>(subgroups * plan.group);
-        let merged = Group::shared::<f32>(plan.group * d);
-        for i in (Local::index()..plan.group * d).step_by(256) {
-            merged[i] = 0.0;
-        }
-        if lane == 0 {
+        if subgroups == 1 {
             #[unroll]
-            for (g, (reference, total)) in (0u32..).zip(references.iter().zip(total.iter())) {
-                highest[subgroup * plan.group + g] = reference.get();
-                totals[subgroup * plan.group + g] = total.get();
-            }
-        }
-        Group::barrier();
-        let of_all: Vec<Expr<f32>> = (0..plan.group)
-            .map(|g| {
-                (0..subgroups).fold(f32::NEG_INFINITY.constant(), |m, s| m.max(highest.at(s * plan.group + g).get()))
-            })
-            .collect();
-        #[unroll]
-        for turn in 0..subgroups {
-            if subgroup == turn && has_values {
-                #[unroll]
-                for (g, ((sums, reference), of_all)) in
-                    (0u32..).zip(sums.iter().zip(references.iter()).zip(of_all.iter().copied()))
-                {
-                    let scale = host!(Scores::weight(reference.get(), of_all));
+            for (g, ((sums, reference), total)) in (0u32..).zip(sums.iter().zip(references.iter()).zip(total.iter())) {
+                if exists(g) {
+                    let to = (row(g) * sizes.splits + sizes.first_split + split) * (d + 2);
                     #[unroll]
-                    for (i, sum) in (0u32..).zip(sums.iter()) {
-                        merged[column + (g * d + i)] += sum.get() * scale;
+                    for ((column, has_value), sum) in columns.iter().copied().zip(sums.iter()) {
+                        if has_value {
+                            parts[to + column] = sum.get();
+                        }
                     }
+                    if lane == 0 {
+                        parts[to + d] = reference.get();
+                        parts[to + d + 1] = total.get();
+                    }
+                }
+            }
+        } else {
+            // The subgroups' results one after another, so that the sum is the same
+            // on every run: rescaled to the highest reference of all.
+            let highest = Group::shared::<f32>(subgroups * plan.group);
+            let totals = Group::shared::<f32>(subgroups * plan.group);
+            let merged = Group::shared::<f32>(plan.group * d);
+            for i in (Local::index()..plan.group * d).step_by(plan.threads) {
+                merged[i] = 0.0;
+            }
+            if lane == 0 {
+                #[unroll]
+                for (g, (reference, total)) in (0u32..).zip(references.iter().zip(total.iter())) {
+                    highest[subgroup * plan.group + g] = reference.get();
+                    totals[subgroup * plan.group + g] = total.get();
                 }
             }
             Group::barrier();
-        }
-        #[unroll]
-        for (g, of_all) in (0u32..).zip(of_all.iter().copied()) {
-            if exists(g) {
-                let to = (row(g) * sizes.splits + split) * (d + 2);
-                for i in (Local::index()..d).step_by(256) {
-                    parts[to + i] = merged[g * d + i];
-                }
-                if Local::index() == 0 {
-                    let mut sum = 0.0f32;
+            let of_all: Vec<Expr<f32>> = (0..plan.group)
+                .map(|g| {
+                    (0..subgroups)
+                        .fold(f32::NEG_INFINITY.constant(), |m, s| m.max(highest.at(s * plan.group + g).get()))
+                })
+                .collect();
+            #[unroll]
+            for turn in 0..subgroups {
+                if subgroup == turn {
                     #[unroll]
-                    for s in 0..subgroups {
-                        sum += totals[s * plan.group + g]
-                            * host!(Scores::weight(highest.at(s * plan.group + g).get(), of_all));
+                    for (g, ((sums, reference), of_all)) in
+                        (0u32..).zip(sums.iter().zip(references.iter()).zip(of_all.iter().copied()))
+                    {
+                        let scale = host!(Scores::weight(reference.get(), of_all));
+                        #[unroll]
+                        for ((column, has_value), sum) in columns.iter().copied().zip(sums.iter()) {
+                            if has_value {
+                                merged[g * d + column] += sum.get() * scale;
+                            }
+                        }
                     }
-                    parts[to + d] = of_all;
-                    parts[to + d + 1] = sum;
+                }
+                Group::barrier();
+            }
+            #[unroll]
+            for (g, of_all) in (0u32..).zip(of_all.iter().copied()) {
+                if exists(g) {
+                    let to = (row(g) * sizes.splits + sizes.first_split + split) * (d + 2);
+                    for i in (Local::index()..d).step_by(plan.threads) {
+                        parts[to + i] = merged[g * d + i];
+                    }
+                    if Local::index() == 0 {
+                        let mut sum = 0.0f32;
+                        #[unroll]
+                        for s in 0..subgroups {
+                            sum += totals[s * plan.group + g]
+                                * host!(Scores::weight(highest.at(s * plan.group + g).get(), of_all));
+                        }
+                        parts[to + d] = of_all;
+                        parts[to + d + 1] = sum;
+                    }
                 }
             }
         }
@@ -239,29 +314,41 @@ fn attend_few(
     unsafe { Language::unchecked(body) };
 }
 
-/// Joins the splits of each query head's positions and applies its gate.
+/// Joins the splits of each query head's positions and applies its gate, if
+/// there is one. With `sunk`, a score that belongs to no position, one for
+/// each head, takes a part of every softmax.
 #[kernel(workgroup = 64)]
-fn join_splits(parts: &[f32], query_gate: &[f32], out: &mut [f32], splits: u32, #[constant] head_dim: u32) {
+fn join_splits(
+    parts: &[f32],
+    query_gate: &[f32],
+    sinks: &[f32],
+    out: &mut [f32],
+    splits: u32,
+    heads: u32,
+    #[constant] head_dim: u32,
+    #[constant] gated: bool,
+    #[constant] sunk: bool,
+) {
     let body = || {
         let (i, row) = (Global::id().x, Global::id().y);
         let start = row * splits * (head_dim + 2);
-        let mut most = f32::NEG_INFINITY.constant();
+        let sink =
+            if sunk { sinks[row % heads] * host!(std::f32::consts::LOG2_E) } else { f32::NEG_INFINITY.constant() };
+        let mut most = sink;
         for s in 0..splits {
             most = most.max(parts[start + s * (head_dim + 2) + head_dim]);
         }
         let mut numerator = 0.0f32;
-        let mut denominator = 0.0f32;
+        let mut denominator = host!(Scores::weight(sink, most.get()));
         for s in 0..splits {
             let part = start + s * (head_dim + 2);
             let weight = host!(Scores::weight(parts.at(part + head_dim).get(), most.get()));
             numerator += weight * parts[part + i];
             denominator += weight * parts[part + head_dim + 1];
         }
-        out[row * head_dim + i] = host!(Scores::gated(
-            numerator.get(),
-            denominator.get(),
-            query_gate.at(row * (2 * head_dim) + head_dim + i).get()
-        ));
+        let mean = host!(Scores::mean(numerator.get(), denominator.get()));
+        out[row * head_dim + i] =
+            if gated { mean * Activations::sigmoid(query_gate[row * (2 * head_dim) + head_dim + i]) } else { mean };
     };
     // SAFETY: the host checked the sizes of all buffers against the shape, and
     // what does not exist is not read.
@@ -457,7 +544,7 @@ fn attend_many<S: Float>(
         let position = sizes.start + token;
         let last = sizes.start + ((first_row + plan.rows - 1) / group).min(sizes.tokens - 1);
         let first_query = kv * sizes.tokens * group + first_row;
-        let cache = host!(CacheView { pages, width: sizes.kv_heads * d, kv_type: plan.kv_type });
+        let cache = host!(CacheView { pages, width: sizes.kv_heads * d, kv_type: plan.kv_type, tied: false });
 
         let (key_line, line) = host!((plan.key_line(), plan.position_line()));
         let staged = Group::shared::<S>(plan.staged());
@@ -534,7 +621,7 @@ fn attend_many<S: Float>(
         let split = Group::id().z;
         let output = |row: Expr<u32>| {
             let (token, g) = ((first_row + row) / group, (first_row + row) % group);
-            ((token * sizes.heads + kv * group + g) * sizes.splits + split) * (d + 2)
+            ((token * sizes.heads + kv * group + g) * sizes.splits + sizes.first_split + split) * (d + 2)
         };
         let factors = Group::shared::<Float2>(plan.rows);
         let put_away = || {
@@ -577,7 +664,7 @@ fn attend_many<S: Float>(
             total = 0.0;
         };
 
-        let per = steps.div_ceil(sizes.splits);
+        let per = steps.div_ceil(sizes.own_splits);
         for step in split * per..(split * per + per).min(steps) {
             stage(step, Half::Keys);
             if me == 0 {
@@ -689,6 +776,68 @@ fn attend_many<S: Float>(
     unsafe { Language::unchecked(body) };
 }
 
+/// Rows of a cache that tokens attend to. A row holds the keys and values of a
+/// position, or of several together.
+pub struct AttentionSource<'a> {
+    pub cache: &'a mut PagedKV,
+    /// Positions of tokens for each row: a token at position `p` sees the
+    /// first `(p + 1) / per_row`.
+    pub per_row: usize,
+    /// The most rows a token attends to, its last ones.
+    pub window: usize,
+    /// The rows that each token attends to instead, in blocks.
+    pub selection: Option<&'a BlockSelection>,
+    /// Whether tokens also attend to the rows after their last complete block.
+    pub tails: bool,
+}
+
+impl<'a> AttentionSource<'a> {
+    /// Every position up to the token's own, or those of its selected blocks and
+    /// of its own incomplete one.
+    pub fn positions(cache: &'a mut PagedKV, selection: Option<&'a BlockSelection>) -> AttentionSource<'a> {
+        AttentionSource { cache, per_row: 1, window: usize::MAX, selection, tails: true }
+    }
+
+    fn is_whole(&self) -> bool {
+        self.per_row == 1 && self.window == usize::MAX && self.tails && !self.cache.is_tied()
+    }
+
+    fn block(&self) -> usize {
+        self.selection.map_or(1, BlockSelection::block)
+    }
+
+    /// Entries of the list of blocks that some neighbouring tokens attend to:
+    /// every block, or all that are listed for each token and the tokens' own.
+    fn list_stride(&self, tokens: usize, end: usize) -> usize {
+        let (block, listed) = (self.block(), self.selection.map_or(1, BlockSelection::width));
+        end.div_ceil(block).min(tokens * listed + tokens.div_ceil(block) + 1)
+    }
+
+    fn check(&self, device: &Device, s: AttentionShape, end: usize) -> Result<(), DeviceError> {
+        let cache = &self.cache;
+        if !std::ptr::eq(Arc::as_ptr(cache.pages.pool().device()), device)
+            || s.kv_heads.checked_mul(s.head_dim) != Some(cache.width())
+            || self.per_row == 0
+            || self.window == 0
+            || cache.len() < end / self.per_row
+            || cache.kept_from() > ((s.start + 1) / self.per_row).saturating_sub(self.window)
+        {
+            return Err(DeviceError::argument("attention: shape does not match the cache"));
+        }
+        if let Some(chosen) = self.selection {
+            chosen.check(device, s.n, s.start, self.per_row)?;
+        }
+        Ok(())
+    }
+}
+
+/// How the rows of a source are read.
+struct SourcePlan {
+    splits: usize,
+    /// On matrix units.
+    many: Option<ManyPlan>,
+}
+
 /// The parts of an attention's positions, for a device to have enough to do.
 struct Splits;
 
@@ -706,68 +855,133 @@ impl Device {
     /// The least tokens for the matrix units.
     const MANY_QUERIES: usize = 16;
 
-    /// See [`PagedKV::attention`], which checks the shape against the cache.
-    pub(crate) fn attention(
+    /// Causal softmax attention of `shape.n` tokens over the rows of all
+    /// `sources` together, whose scores are `q · K / sqrt(head_dim)`:
+    ///
+    /// ```text
+    /// out[t, h] = softmax([scores, sink_h]) [V, 0] * sigmoid(gate[t, h])
+    /// ```
+    ///
+    /// `queries` holds the query of each token and head, and after each one
+    /// its gate if they are `gated`. `sinks`, one for each head, are scores that
+    /// belong to no position.
+    pub fn attention(
         self: &Arc<Device>,
-        query_gate: &DeviceBuffer,
-        cache: &mut PagedKV,
+        queries: &DeviceBuffer,
+        gated: bool,
+        sinks: Option<&DeviceBuffer>,
         shape: AttentionShape,
-        selection: Option<&BlockSelection>,
+        sources: &mut [AttentionSource<'_>],
         out: &mut DeviceBuffer,
     ) -> Result<(), DeviceError> {
+        const WHAT: &str = "attention";
         let s = shape;
         if s.n == 0 || s.kv_heads == 0 || s.heads == 0 || !s.heads.is_multiple_of(s.kv_heads) || s.head_dim == 0 {
             return Err(DeviceError::argument("attention: sizes"));
         }
-        // A head's values are spread evenly over some lanes of a subgroup.
+        // The lanes of a graphics card that hold a head's values have as many each.
         let each = s.head_dim.div_ceil(self.info().subgroup_size as usize).next_power_of_two();
-        if !s.head_dim.is_multiple_of(each) {
+        if self.plan.share == Share::Runs && !s.head_dim.is_multiple_of(each) {
             return Err(DeviceError::argument(format!("attention: heads of {} values", s.head_dim)));
         }
-        let results = Size::product(&[s.n, s.heads, s.head_dim], "attention")?;
-        self.check_f32(query_gate, Size::product(&[results, 2], "attention")?, "query_gate")?;
+        let results = Size::product(&[s.n, s.heads, s.head_dim], WHAT)?;
+        let given = Size::product(&[results, if gated { 2 } else { 1 }], WHAT)?;
+        self.check_f32(queries, given, "queries")?;
         self.check_f32(out, results, "attention output")?;
-        Size::index(2 * results, "attention")?;
-        if let Some(chosen) = selection {
-            chosen.check(self, s.n, s.start)?;
+        Size::index(2 * results, WHAT)?;
+        if let Some(sinks) = sinks {
+            self.check_f32(sinks, s.heads, "attention sinks")?;
         }
-        let index = |value: usize| Size::index(value, "attention");
-        let (listed, block) = selection.map_or((1, 1), |chosen| (chosen.width(), chosen.block()));
-        let positions = s.start + s.n;
-        let mut sizes = Sizes {
-            tokens: index(s.n)?,
-            start: index(s.start)?,
-            heads: index(s.heads)?,
-            kv_heads: index(s.kv_heads)?,
-            listed: index(listed)?,
-            block: index(block)?,
-            splits: 1,
-            words: index(positions.div_ceil(block).div_ceil(32))?,
-            stride: 1,
-        };
-        // A selection of small blocks touches nearly every step of the
-        // positions in order, which then costs as much as reading all: such
-        // a sparse one goes through lists of the blocks its tokens chose.
-        let sparse = selection.is_some() && 4 * (listed * block + block) < positions;
-        let plan = self.many_queries(s, cache.kv_type(), selection.is_some(), sparse);
-        let (parts, d) = match plan {
-            Some(plan) => (self.attend_many(query_gate, cache, s, selection, &mut sizes, plan)?, plan.head_dim),
-            None => (self.attend_few(query_gate, cache, s, selection, &mut sizes)?, index(s.head_dim)?),
-        };
-        let kernel =
-            join_splits(&parts.floats()?, &query_gate.typed(2 * results)?, &out.typed(results)?, sizes.splits, d);
-        self.run(kernel, [d, index(s.n * s.heads)?].into())
+        let end = Size::sum(&[s.start, s.n], WHAT)?;
+        for source in sources.iter() {
+            source.check(self, s, end)?;
+        }
+        let index = |value: usize| Size::index(value, WHAT);
+        // Every source in parts, which are joined together.
+        let plans: Vec<SourcePlan> = sources
+            .iter()
+            .map(|source| {
+                let whole = gated && source.is_whole();
+                let plan = if whole { self.many_queries(s, source) } else { None };
+                self.source_plan(s, source, plan)
+            })
+            .collect();
+        let splits: usize = plans.iter().map(|plan| plan.splits).sum();
+        let parts = self.attention_parts(s, splits)?;
+        let mut first_split = 0;
+        for (source, plan) in sources.iter_mut().zip(plans) {
+            let (listed, block) = source.selection.map_or((1, 1), |chosen| (chosen.width(), chosen.block()));
+            let mut sizes = Sizes {
+                tokens: index(s.n)?,
+                start: index(s.start)?,
+                heads: index(s.heads)?,
+                kv_heads: index(s.kv_heads)?,
+                listed: index(listed)?,
+                block: index(block)?,
+                splits: index(splits)?,
+                first_split: index(first_split)?,
+                own_splits: index(plan.splits)?,
+                per_row: index(source.per_row)?,
+                window: index(source.window.min(i32::MAX as usize))?,
+                words: index(end.div_ceil(block).div_ceil(32))?,
+                stride: 1,
+            };
+            match plan.many {
+                Some(many) => self.attend_many(queries, source, s, &mut sizes, many, &parts)?,
+                None => self.attend_few(queries, gated, source, s, &sizes, &parts)?,
+            }
+            first_split += plan.splits;
+        }
+        let unused = self.unused()?;
+        let sinks = sinks.map(|sinks| sinks.typed::<f32>(s.heads)).transpose()?;
+        let kernel = join_splits(
+            &parts.floats()?,
+            &queries.typed(given)?,
+            sinks.as_ref().unwrap_or(&unused),
+            &out.typed(results)?,
+            index(splits)?,
+            index(s.heads)?,
+            index(s.head_dim)?,
+            gated,
+            sinks.is_some(),
+        );
+        self.run(kernel, [index(s.head_dim)?, index(s.n * s.heads)?].into())
+    }
+
+    /// How many parts the rows of a source are divided into.
+    fn source_plan(&self, s: AttentionShape, source: &AttentionSource<'_>, many: Option<ManyPlan>) -> SourcePlan {
+        let end = s.start + s.n;
+        if let Some(plan) = many {
+            let queries = plan.rows as usize / (s.heads / s.kv_heads);
+            let covered = if plan.lists { source.list_stride(queries, end) * source.block() } else { end };
+            let groups = s.n.div_ceil(queries) * s.kv_heads;
+            let splits = Splits::count(groups, covered.div_ceil(16 * ManyPlan::POSITIONS as usize)).min(64);
+            return SourcePlan { splits, many };
+        }
+        let rows = end / source.per_row;
+        let items = source.selection.map_or(rows.min(source.window), |chosen| {
+            (chosen.width() * chosen.block() + chosen.block()).min(rows + chosen.block())
+        });
+        let groups = (s.heads / s.kv_heads).div_ceil(FewPlan::group(s.head_dim)) * s.kv_heads * s.n;
+        SourcePlan { splits: Splits::count(groups, items.div_ceil(256)), many }
     }
 
     /// Whether, and how, the matrix units take an attention.
-    fn many_queries(&self, s: AttentionShape, kv_type: KVType, selects: bool, sparse: bool) -> Option<ManyPlan> {
+    fn many_queries(&self, s: AttentionShape, source: &AttentionSource<'_>) -> Option<ManyPlan> {
+        let (kv_type, selects) = (source.cache.kv_type(), source.selection.is_some());
+        // A selection of small blocks touches nearly every step of the
+        // positions in order, which then costs as much as reading all: such
+        // a sparse one goes through lists of the blocks its tokens chose.
+        let sparse = source.selection.is_some_and(|chosen| 4 * chosen.block() * (chosen.width() + 1) < s.start + s.n);
         let (tile, lanes) = (self.plan.tile?, self.info().subgroup_size);
         let group = s.heads / s.kv_heads;
         // With lists, few tokens in a workgroup keep the blocks that any of
         // them chose few.
         let whole = (1..=group).find(|slices| (slices * ManyPlan::SLICE as usize).is_multiple_of(group))?;
-        let takes =
-            s.n >= Device::MANY_QUERIES && [64, 128, 256, 512].contains(&s.head_dim) && [16, 32, 64].contains(&lanes);
+        let takes = self.plan.share == Share::Runs
+            && s.n >= Device::MANY_QUERIES
+            && [64, 128, 256, 512].contains(&s.head_dim)
+            && [16, 32, 64].contains(&lanes);
         if !takes {
             return None;
         }
@@ -795,64 +1009,55 @@ impl Device {
 
     fn attend_few(
         self: &Arc<Device>,
-        query_gate: &DeviceBuffer,
-        cache: &mut PagedKV,
+        queries: &DeviceBuffer,
+        gated: bool,
+        source: &mut AttentionSource<'_>,
         s: AttentionShape,
-        selection: Option<&BlockSelection>,
-        sizes: &mut Sizes,
-    ) -> Result<DeviceBuffer, DeviceError> {
-        let group = if s.head_dim <= 256 { 8 } else { 4 };
+        sizes: &Sizes,
+        parts: &DeviceBuffer,
+    ) -> Result<(), DeviceError> {
+        let group = FewPlan::group(s.head_dim);
         let chunks = (s.heads / s.kv_heads).div_ceil(group);
-        let positions = s.start + s.n;
-        let items = selection.map_or(positions, |chosen| {
-            (chosen.width() * chosen.block() + chosen.block()).min(positions + chosen.block())
-        });
-        let across = Size::product(&[s.kv_heads, chunks, s.n], "attention")?;
-        let splits = Splits::count(across, items.div_ceil(256));
-        sizes.splits = Size::index(splits, "splits")?;
-        let parts = self.attention_parts(s, splits)?;
         let plan = FewPlan {
             head_dim: Size::index(s.head_dim, "head_dim")?,
             group: group as u32,
-            kv_type: cache.kv_type(),
-            selects: selection.is_some(),
+            kv_type: source.cache.kv_type(),
+            tied: source.cache.is_tied(),
+            selects: source.selection.is_some(),
+            tails: source.tails,
+            gated,
+            threads: if self.plan.share == Share::Runs { 256 } else { self.info().subgroup_size },
+            share: self.plan.share,
         };
-        let table = cache.pages.table()?;
+        let pages = &mut source.cache.pages;
+        let table = pages.table()?;
         let unused = self.unused()?.cast()?;
-        let chosen: Option<Buffer<u32>> = selection.map(BlockSelection::words).transpose()?;
+        let chosen: Option<Buffer<u32>> = source.selection.map(BlockSelection::words).transpose()?;
         let chosen = chosen.as_ref().unwrap_or(&unused);
-        let mut kernel = attend_few(&query_gate.floats()?, &table, chosen, *sizes, &parts.floats()?, plan);
-        cache.pages.name_to(&mut kernel, 0, Access::Read);
-        let groups = [sizes.splits, Size::index(s.kv_heads * chunks, "heads")?, sizes.tokens];
-        self.run(kernel, Dispatch::Groups(groups))?;
-        Ok(parts)
+        let mut kernel = attend_few(&queries.floats()?, &table, chosen, *sizes, &parts.floats()?, plan);
+        pages.name_to(&mut kernel, 0, Access::Read);
+        let groups = [sizes.own_splits, Size::index(s.kv_heads * chunks, "heads")?, sizes.tokens];
+        self.run(kernel, Dispatch::Groups(groups))
     }
 
+    /// The parts of a gated attention over every position.
     fn attend_many(
         self: &Arc<Device>,
         query_gate: &DeviceBuffer,
-        cache: &mut PagedKV,
+        source: &mut AttentionSource<'_>,
         s: AttentionShape,
-        selection: Option<&BlockSelection>,
         sizes: &mut Sizes,
         plan: ManyPlan,
-    ) -> Result<DeviceBuffer, DeviceError> {
-        let group = s.heads / s.kv_heads;
-        let queries = plan.rows as usize / group;
-        let (positions, block) = (s.start + s.n, sizes.block as usize);
+        parts: &DeviceBuffer,
+    ) -> Result<(), DeviceError> {
+        let queries = plan.rows as usize / (s.heads / s.kv_heads);
         let tokens = s.n.div_ceil(queries);
         let unused: Buffer<u32> = self.unused()?.cast()?;
         let index = |value: usize| Size::index(value, "attention");
         if plan.lists {
-            // Every block, or all that are listed for each token and the
-            // tokens' own.
-            let most = queries * sizes.listed as usize + queries.div_ceil(block) + 1;
-            sizes.stride = index(positions.div_ceil(block).min(most))?;
+            sizes.stride = index(source.list_stride(queries, s.start + s.n))?;
         }
-        let covered = if plan.lists { sizes.stride as usize * block } else { positions };
-        let splits = Splits::count(tokens * s.kv_heads, covered.div_ceil(16 * ManyPlan::POSITIONS as usize)).min(64);
-        sizes.splits = index(splits)?;
-        let mask = match selection {
+        let mask = match source.selection {
             Some(chosen) => {
                 let words = Size::product(&[s.n, sizes.words as usize], "attention mask")?;
                 let mask = self.alloc(Size::product(&[words, 4], "attention mask")?)?;
@@ -873,14 +1078,14 @@ impl Device {
             None
         };
         let entries = lists.as_ref().map(|lists| lists.words(lists.bytes() / 4)).transpose()?.unwrap_or(unused);
-        let parts = self.attention_parts(s, splits)?;
         // (Rows for the whole workgroups of the last key/value head too.)
         let rows = Size::sum(&[Size::product(&[s.n, s.heads], "queries")?, plan.rows as usize], "queries")?;
         let values = Size::product(&[rows, s.head_dim], "queries")?;
         let halves = self.plan.takes_halves();
         let packed = self.alloc(Size::product(&[values, if halves { 2 } else { 4 }], "queries")?)?;
         let from = query_gate.floats()?;
-        let table = cache.pages.table()?;
+        let pages = &mut source.cache.pages;
+        let table = pages.table()?;
         let (pack, mut kernel) = if halves {
             let packed = packed.typed::<half::f16>(values)?;
             let kernel = attend_many(&packed, &table, &marks, &entries, *sizes, &parts.floats()?, plan);
@@ -891,9 +1096,8 @@ impl Device {
             (pack_queries(&from, *sizes, &packed, plan.head_dim), kernel)
         };
         self.run(pack, [plan.head_dim, index(rows)?].into())?;
-        cache.pages.name_to(&mut kernel, 0, Access::Read);
-        self.run(kernel, Dispatch::Groups([index(tokens)?, sizes.kv_heads, sizes.splits]))?;
-        Ok(parts)
+        pages.name_to(&mut kernel, 0, Access::Read);
+        self.run(kernel, Dispatch::Groups([index(tokens)?, sizes.kv_heads, sizes.own_splits]))
     }
 }
 
@@ -907,7 +1111,21 @@ mod tests {
     }
 
     fn sizes(tokens: u32, heads: u32) -> Sizes {
-        Sizes { tokens, start: 0, heads, kv_heads: heads, listed: 1, block: 1, splits: 1, words: 1, stride: 1 }
+        Sizes {
+            tokens,
+            start: 0,
+            heads,
+            kv_heads: heads,
+            listed: 1,
+            block: 1,
+            splits: 1,
+            first_split: 0,
+            own_splits: 1,
+            per_row: 1,
+            window: u32::MAX,
+            words: 1,
+            stride: 1,
+        }
     }
 
     /// The rows beyond the queries are zeros, not what follows in memory.

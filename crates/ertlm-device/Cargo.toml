@@ -1,6 +1,6 @@
 [package]
 name = "ertlm-device"
-description = "ErtLM's GPU kernels, written once with Mibri for Vulkan, CUDA, HIP and Metal"
+description = "ErtLM's kernels, written once with Mibri for GPUs and processors"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -12,19 +12,17 @@ categories = ["hardware-support","science"]
 
 [features]
 default = ["vulkan", "cuda", "hip", "metal"]
-# Each looks for its driver when the program runs. None needs an SDK to build.
+# What GPUs are reached through, beside the processor. Each looks for its driver
+# when the program runs. None needs an SDK to build.
 vulkan = ["mibri/vulkan"]
 cuda = ["mibri/cuda"]
 hip = ["mibri/hip"]
 metal = ["mibri/metal"]
-# Kernels on the processor: slower than ErtLM's own CPU backend. For running
-# the kernels' tests on machines without a GPU.
-cpu = ["mibri/cpu"]
 
 [dependencies]
+ertlm-quant.workspace = true
 mibri.workspace = true
 
 [dev-dependencies]
-ertlm-quant.workspace = true
 half.workspace = true
 memmap2.workspace = true

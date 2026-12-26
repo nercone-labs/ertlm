@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
 
-use ertlm_compute::{AnyBackend, HostValues};
+use ertlm_compute::HostValues;
 use ertlm_tokenizer::StreamDecoder;
 
 use super::draft::Draft;
@@ -123,9 +123,7 @@ impl Engine {
         }
         let started = Instant::now();
         let mut usage = Usage { prompt_tokens: request.prompt.len(), ..Usage::default() };
-        let greedy = !matches!(self.backend, AnyBackend::Host(_))
-            && request.sampler.temperature == 0.0
-            && !request.sampler.uses_penalties();
+        let greedy = request.sampler.temperature == 0.0 && !request.sampler.uses_penalties();
         let ready = if request.cancelled() { None } else { self.prefill(request, greedy, &mut usage)? };
         let Some(Ready { sequence, logits }) = ready else {
             usage.prompt_seconds = started.elapsed().as_secs_f64();
@@ -185,18 +183,15 @@ impl Runner<'_> {
         if self.request.cancelled() {
             return Ok(None);
         }
-        engine
-            .run(|| {
-                if let Some(kept) = self.unwound.take() {
-                    self.sequence.rewind(kept)?;
-                }
-                let from_lookup = lookup.is_some();
-                match lookup.or_else(|| self.guess(token, engine.draft_tokens.min(room))) {
-                    Some(window) => self.check(token, window, from_lookup),
-                    None => self.plain(token),
-                }
-            })
-            .map(Some)
+        if let Some(kept) = self.unwound.take() {
+            self.sequence.rewind(kept)?;
+        }
+        let from_lookup = lookup.is_some();
+        let step = match lookup.or_else(|| self.guess(token, engine.draft_tokens.min(room))) {
+            Some(window) => self.check(token, window, from_lookup),
+            None => self.plain(token),
+        };
+        step.map(Some)
     }
 
     fn plain(&mut self, token: u32) -> Result<Step, EngineError> {
@@ -247,8 +242,7 @@ impl Runner<'_> {
             return false;
         }
         let _turn = self.engine.steps.lock();
-        let sequence = &mut self.sequence;
-        self.engine.run(|| sequence.rewind(kept)).is_ok()
+        self.sequence.rewind(kept).is_ok()
     }
 }
 
@@ -370,7 +364,7 @@ impl Generation<'_> {
                 let turn = self.engine.steps.lock();
                 self.runner.sequence = checkpoint;
                 let (sequence, greedy) = (self.runner.sequence.as_mut(), self.runner.greedy);
-                let replayed = self.engine.run(|| Prediction::forward(sequence, &window[..fed], greedy));
+                let replayed = Prediction::forward(sequence, &window[..fed], greedy);
                 drop(turn);
                 match replayed {
                     Ok(logits) => logits,

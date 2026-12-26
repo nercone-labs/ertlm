@@ -6,36 +6,56 @@ mod common;
 use std::sync::Arc;
 
 use common::Fixture;
-use ertlm_device::{BackendKind, Device, DeviceBuffer, Product};
+use ertlm_device::{BackendKind, Device, DeviceBuffer, DeviceSettings, Product};
 use ertlm_quant::GGMLType;
 
 #[test]
-fn decoding_equals_the_cpu() {
+fn decoding_equals_the_host() {
     Fixture::each(|device| {
-        let mut covered: Vec<GGMLType> = Vec::new();
-        for f in Fixture::all() {
-            if !Device::supports_type(f.element_type.id()) {
-                continue;
-            }
-            covered.push(f.element_type);
+        for f in Fixture::of_every_type() {
             let elements: usize = f.element_type.layout().elements;
             let mut expected: Vec<f32> = vec![0.0; f.count * elements];
             f.element_type.dequantize(&f.blocks, &mut expected).unwrap();
             let weights: DeviceBuffer = device.upload(&f.blocks).unwrap();
             let mut out: DeviceBuffer = device.alloc(expected.len() * 4).unwrap();
-            device.dequantize(f.element_type.id(), &weights, f.count, &mut out).unwrap();
+            device.dequantize(f.element_type, &weights, f.count, &mut out).unwrap();
             let got: Vec<f32> = out.download_f32(expected.len()).unwrap();
             for (i, (g, e)) in got.iter().zip(&expected).enumerate() {
                 let same: bool = g.to_bits() == e.to_bits() || (g.is_nan() && e.is_nan()) || (g - e).abs() <= 1e-6 * e.abs()
                     // Devices may take subnormal numbers for zero.
                     || (e.is_subnormal() && g.abs() <= f32::MIN_POSITIVE);
-                assert!(same, "{} element {i}: gpu {g}, cpu {e}", f.element_type);
+                assert!(same, "{} element {i}: kernel {g}, host {e}", f.element_type);
             }
         }
-        use GGMLType::*;
-        for t in [F16, BF16, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, IQ4_NL, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, IQ4_XS, MXFP4] {
-            assert!(covered.contains(&t), "{t} not covered by the fixture");
+    });
+}
+
+#[test]
+fn wide_floats_become_the_nearest() {
+    Fixture::each(|device| {
+        let mut values: Vec<f64> = Fixture::random(200, 5).iter().map(|v| f64::from(*v) / 3.0).collect();
+        // Ties to even, a carry into the exponent, overflow, and what is no number.
+        values.extend([
+            0.0,
+            -0.0,
+            1.0 + 2f64.powi(-24),
+            1.0 + 3.0 * 2f64.powi(-24),
+            2.0 - 2f64.powi(-30),
+            1e39,
+            -1e300,
+        ]);
+        values.extend([f64::INFINITY, f64::NEG_INFINITY, f64::NAN, 1e-300, f64::from(f32::MIN_POSITIVE)]);
+        let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let mut out = device.alloc(values.len() * 4).unwrap();
+        device.dequantize(GGMLType::F64, &device.upload(&bytes).unwrap(), values.len(), &mut out).unwrap();
+        for (got, value) in out.download_f32(values.len()).unwrap().iter().zip(&values) {
+            let expected = *value as f32;
+            assert!(got.to_bits() == expected.to_bits() || (got.is_nan() && expected.is_nan()), "{value}: {got}");
         }
+        let floats = Fixture::random(100, 6);
+        let mut out = device.alloc(400).unwrap();
+        device.dequantize(GGMLType::F32, &device.upload_f32(&floats).unwrap(), 100, &mut out).unwrap();
+        assert_eq!(out.download_f32(100).unwrap(), floats);
     });
 }
 
@@ -49,7 +69,7 @@ fn decoding_reads_nothing_beyond_the_last_block() {
             return;
         }
         let page = Device::page_size();
-        for f in Fixture::all().into_iter().filter(|f| Device::supports_type(f.element_type.id())) {
+        for f in Fixture::all().into_iter().filter(|f| !f.element_type.is_integer()) {
             let layout = f.element_type.layout();
             for count in [1, f.count.min(page / layout.bytes)] {
                 let blocks = &f.blocks[..count * layout.bytes];
@@ -69,7 +89,7 @@ fn decoding_reads_nothing_beyond_the_last_block() {
                 let mut expected = vec![0.0f32; count * layout.elements];
                 f.element_type.dequantize(blocks, &mut expected).unwrap();
                 let mut out = device.alloc(expected.len() * 4).unwrap();
-                device.dequantize(f.element_type.id(), &weights, count, &mut out).unwrap();
+                device.dequantize(f.element_type, &weights, count, &mut out).unwrap();
                 assert_eq!(out.download_f32(expected.len()).unwrap().len(), expected.len());
             }
         }
@@ -78,9 +98,10 @@ fn decoding_reads_nothing_beyond_the_last_block() {
 
 #[test]
 fn products_equal_the_exact_sum() {
-    Fixture::each(|device| {
+    let settings = |exact| DeviceSettings { exact, ..DeviceSettings::default() };
+    Fixture::each_with(&[settings(false), settings(true)], |device| {
         for f in Fixture::all() {
-            if !Device::supports_type(f.element_type.id()) {
+            if f.element_type.is_integer() {
                 continue;
             }
             let layout = f.element_type.layout();
@@ -108,7 +129,7 @@ fn products_equal_the_exact_sum() {
                 let x: Vec<f32> = Fixture::random(n * columns, 7 + n as u64);
                 let xb: DeviceBuffer = device.upload_f32(&x).unwrap();
                 let mut out: DeviceBuffer = device.zeros(n * rows.len() * 4).unwrap();
-                device.matmul(f.element_type.id(), &w, rows.len(), columns, row_bytes, &xb, n, &mut out).unwrap();
+                device.matmul(f.element_type, &w, rows.len(), columns, row_bytes, &xb, n, &mut out).unwrap();
                 let got: Vec<f32> = out.download_f32(n * rows.len()).unwrap();
                 for t in 0..n {
                     for (r, (_, values)) in rows.iter().enumerate() {
@@ -116,14 +137,14 @@ fn products_equal_the_exact_sum() {
                         let exact: f64 = terms.clone().map(|(a, b)| *a as f64 * *b as f64).sum();
                         let magnitude: f64 = terms.map(|(a, b)| (*a as f64 * *b as f64).abs()).sum();
                         let g: f64 = got[t * rows.len() + r] as f64;
-                        // Products over many tokens may run on matrix cores, which
-                        // round both inputs to f16 (2^-11 each), or for Q8_0
-                        // quantize the activations to 8 bits per 32 values (scale
-                        // max|x| / 127, rounded to nearest): each value moves by at
-                        // most half a step, max|x| / 254 of its block.
+                        // Products over many tokens may run on matrix units, which
+                        // round both inputs to f16 (2^-11 each). Those over few may
+                        // round the activations to 8 bits unless told not to: in
+                        // units of max|x| / 127 of each 32 values, to the nearest,
+                        // so that each moves by at most max|x| / 254.
                         let many: bool = n > 8;
                         let relative: f64 = if many { 1e-3 } else { 1e-4 };
-                        let quantized: f64 = if many && f.element_type == GGMLType::Q8_0 {
+                        let quantized: f64 = if !many && !device.is_exact() {
                             let xs: &[f32] = &x[t * columns..(t + 1) * columns];
                             values
                                 .chunks(32)
@@ -182,7 +203,7 @@ fn products_of_very_large_or_small_activations_equal_the_exact_sum() {
             let xb: DeviceBuffer = device.upload_f32(&x).unwrap();
             let mut out: DeviceBuffer = device.zeros(n * rows * 4).unwrap();
             let row_bytes: usize = stored.len() / rows;
-            device.matmul(element_type.id(), &w, rows, columns, row_bytes, &xb, n, &mut out).unwrap();
+            device.matmul(element_type, &w, rows, columns, row_bytes, &xb, n, &mut out).unwrap();
             let got: Vec<f32> = out.download_f32(n * rows).unwrap();
             for t in 0..n {
                 for r in 0..rows {
@@ -216,7 +237,7 @@ fn dense_f32_projections_preserve_small_score_differences() {
             let values = (0..n * columns).map(|i| if i % 2 == 0 { 1.0 } else { -1.0 }).collect::<Vec<_>>();
             let x = device.upload_f32(&values).unwrap();
             let mut y = device.zeros(rows * n * 4).unwrap();
-            device.matmul(GGMLType::F32.id(), &weights, rows, columns, columns * 4, &x, n, &mut y).unwrap();
+            device.matmul(GGMLType::F32, &weights, rows, columns, columns * 4, &x, n, &mut y).unwrap();
             for (i, score) in y.download_f32(rows * n).unwrap().iter().enumerate() {
                 let expected = if (i % rows) % 2 == 0 { step * (columns / 2) as f32 } else { 0.0 };
                 assert_eq!(*score, expected, "{n} tokens, result {i}");
@@ -225,11 +246,35 @@ fn dense_f32_projections_preserve_small_score_differences() {
     });
 }
 
+/// Rounding inputs to eight bits must not hide what is broken.
+#[test]
+fn products_of_broken_inputs_are_not_finite() {
+    Fixture::each(|device| {
+        let (ty, rows, columns) = (GGMLType::Q8_0, 3, 256);
+        let row_bytes = columns / 32 * 34;
+        let mut weights = vec![1u8; rows * row_bytes];
+        weights.as_chunks_mut::<34>().0.iter_mut().for_each(|block| block[..2].copy_from_slice(&[0x00, 0x3c]));
+        let w = device.upload(&weights).unwrap();
+        for (n, broken) in [1usize, 4, 20].into_iter().flat_map(|n| [(n, f32::NAN), (n, f32::INFINITY)]) {
+            let mut x = vec![1.0f32; n * columns];
+            x[(n - 1) * columns + 77] = broken;
+            let xb = device.upload_f32(&x).unwrap();
+            let mut out = device.zeros(n * rows * 4).unwrap();
+            device.matmul(ty, &w, rows, columns, row_bytes, &xb, n, &mut out).unwrap();
+            let got = out.download_f32(n * rows).unwrap();
+            let (whole, wrong) = got.split_at((n - 1) * rows);
+            assert!(whole.iter().all(|v| (v - columns as f32).abs() < 1e-2 * columns as f32), "{n}: {whole:?}");
+            assert!(wrong.iter().all(|v| !v.is_finite()), "{n} {broken}: {wrong:?}");
+        }
+    });
+}
+
 /// Odd byte offsets and odd numbers of padding bytes are valid matrix
 /// views. All values here are exact integers so a misplaced byte is visible.
 #[test]
 fn q8_odd_addresses_match_the_cpu_including_grouped_and_short_rows() {
-    Fixture::each(|device| {
+    let exact = DeviceSettings { exact: true, ..DeviceSettings::default() };
+    Fixture::each_with(&[exact], |device| {
         let ty = GGMLType::Q8_0;
         let rows = 17;
         for cols in [224, 1024] {
@@ -253,7 +298,7 @@ fn q8_odd_addresses_match_the_cpu_including_grouped_and_short_rows() {
                     let x: Vec<f32> = (0..n * cols).map(|i| (i % 5) as f32 - 2.0).collect();
                     let xb = device.upload_f32(&x).unwrap();
                     let mut y = device.zeros(n * rows * 4).unwrap();
-                    device.matmul_at(ty.id(), &wb, offset, rows, cols, stride, &xb, n, &mut y).unwrap();
+                    device.matmul_at(ty, &wb, offset, rows, cols, stride, &xb, n, &mut y).unwrap();
                     let got = y.download_f32(n * rows).unwrap();
                     for (t, input) in x.chunks_exact(cols).enumerate() {
                         for (r, row) in w.chunks_exact(cols).enumerate() {
@@ -268,7 +313,7 @@ fn q8_odd_addresses_match_the_cpu_including_grouped_and_short_rows() {
                     if offset == 0 {
                         let mut y2 = device.zeros(n * rows * 4).unwrap();
                         let mut both = [Product::new(&wb, rows, &mut y), Product::new(&wb, rows, &mut y2)];
-                        device.products(ty.id(), &mut both, cols, stride, &xb, n).unwrap();
+                        device.products(ty, &mut both, cols, stride, &xb, n).unwrap();
                         assert_eq!(y.download_f32(n * rows).unwrap(), got);
                         assert_eq!(y2.download_f32(n * rows).unwrap(), got);
                     }
@@ -312,7 +357,7 @@ fn packed_products_cover_partial_groups_and_padded_rows() {
                 }
                 let xb = device.upload_f32(&x).unwrap();
                 let mut y = device.zeros(n * rows * 4).unwrap();
-                device.matmul_at(ty.id(), &w, offset, rows, columns, stride, &xb, n, &mut y).unwrap();
+                device.matmul_at(ty, &w, offset, rows, columns, stride, &xb, n, &mut y).unwrap();
                 let y = y.download_f32(n * rows).unwrap();
                 assert!(y.iter().all(|v| v.is_finite()));
                 // The rows in two allocations, divided inside of a tile and on
@@ -323,7 +368,7 @@ fn packed_products_cover_partial_groups_and_padded_rows() {
                 let mut split = device.zeros(n * rows * 4).unwrap();
                 for (weights, out_at, count) in [(&front, 0, first), (&back, first, rows - first)] {
                     let product = Product { weights, offset: 0, rows: count, out: &mut split, out_at, out_row: rows };
-                    device.products(ty.id(), &mut [product], columns, stride, &xb, n).unwrap();
+                    device.products(ty, &mut [product], columns, stride, &xb, n).unwrap();
                 }
                 // (Where a row lies in a tile may change the order in which its
                 // products are added, and so the last digits.)

@@ -62,6 +62,9 @@ pub enum Activation {
     Identity,
     SiLU,
     Sigmoid,
+    /// `(16 max(tanh(x / 16), 0))^2`: a squared ReLU that stops growing
+    /// (NemoChonk).
+    ClampedSquare,
 }
 
 /// How router logits become expert weights.
@@ -73,6 +76,34 @@ pub enum Gating {
     Sigmoid,
     /// `sqrt(softplus(logit))` (DeepSeek V4).
     SqrtSoftplus,
+}
+
+/// What an expert does between its matrices that widen and the one that
+/// narrows.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ExpertGate {
+    /// `down(silu(gate x) * up x)`, with the limit of [`Device::swiglu`](crate::Device::swiglu).
+    SwiGLU { limit: Option<f32> },
+    /// `down(f(up x))` with [`Activation::ClampedSquare`]. There is no gate
+    /// matrix.
+    ClampedSquare,
+}
+
+impl ExpertGate {
+    /// The limit as the kernels take it, 0 for none; checked.
+    pub(crate) fn limit(self) -> Result<f32, DeviceError> {
+        match self {
+            ExpertGate::SwiGLU { limit: Some(limit) } if limit.is_nan() || limit <= 0.0 => {
+                Err(DeviceError::argument("swiglu: a limit must be positive"))
+            }
+            ExpertGate::SwiGLU { limit } => Ok(limit.unwrap_or(0.0)),
+            ExpertGate::ClampedSquare => Ok(0.0),
+        }
+    }
+
+    pub(crate) fn is_gated(self) -> bool {
+        self != ExpertGate::ClampedSquare
+    }
 }
 
 /// The sizes of an n-gram embedding's mix into a hyper-connected residual.
@@ -97,13 +128,16 @@ impl NgramShape {
     }
 }
 
-/// How the gated RMSNorm of a Gated DeltaNet output gates.
+/// How the output of a Gated DeltaNet is normalized and gated.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GateActivation {
-    /// `silu(z)` (Qwen3.5).
+    /// `norm(o) * silu(z)` (Qwen3.5).
     SiLU,
-    /// `sigmoid(z)` (Qwen4).
+    /// `norm(o) * sigmoid(z)` (Qwen4).
     Sigmoid,
+    /// `norm(o * silu(z))`, with weights of the norm for each head
+    /// (NemoChonk).
+    SiLUFirst,
 }
 
 /// The shape of one Gated DeltaNet layer.
@@ -115,6 +149,11 @@ pub struct DeltaNetShape {
     pub value_dim: usize,
     /// Taps of the causal convolution.
     pub conv_kernel: usize,
+    /// Updates of the state for each token (Gated DeltaProduct), each with
+    /// keys, values and a weight of its own.
+    pub updates: usize,
+    /// The least logarithm of a token's decay, which then is 0 at most.
+    pub decay_min: Option<f32>,
     pub eps: f32,
     pub gate: GateActivation,
 }
@@ -126,9 +165,15 @@ impl DeltaNetShape {
     /// file must not be able to ask for more than a model needs.
     pub const MAX_STATE_VALUES: usize = 1 << 24;
 
-    /// Channels of the convolution: queries, keys, values.
+    /// Channels of the convolution: queries, the keys of every update, their
+    /// values.
     pub fn channels(&self) -> usize {
-        2 * self.key_heads * self.key_dim + self.value_heads * self.value_dim
+        (1 + self.updates) * self.key_heads * self.key_dim + self.updates * self.value_heads * self.value_dim
+    }
+
+    /// Values of the output norm's weight.
+    pub fn norm_values(&self) -> usize {
+        if self.gate == GateActivation::SiLUFirst { self.value_heads * self.value_dim } else { self.value_dim }
     }
 
     /// Values of the recurrent state (`key_dim x value_dim` per value head),
@@ -141,8 +186,12 @@ impl DeltaNetShape {
     /// spread evenly over key heads, and the recurrent state and convolution
     /// weights each fit in [`DeltaNetShape::MAX_STATE_VALUES`] values.
     pub fn check(&self) -> Result<(), DeviceError> {
-        let sizes: [usize; 5] = [self.key_heads, self.value_heads, self.key_dim, self.value_dim, self.conv_kernel];
+        let sizes = [self.key_heads, self.value_heads, self.key_dim, self.value_dim, self.conv_kernel, self.updates];
+        // (Each below 2^20 and few updates: their products below fit.)
         if sizes.contains(&0)
+            || sizes.iter().any(|size| *size > 1 << 20)
+            || self.updates > 16
+            || self.decay_min.is_some_and(|least| least.is_nan() || least > 0.0)
             || !self.value_heads.is_multiple_of(self.key_heads)
             || self.state_values().is_none_or(|values| values > DeltaNetShape::MAX_STATE_VALUES)
             || self

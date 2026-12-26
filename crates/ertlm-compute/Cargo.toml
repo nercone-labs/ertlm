@@ -17,16 +17,8 @@ vulkan = ["ertlm-device/vulkan"]
 cuda = ["ertlm-device/cuda"]
 hip = ["ertlm-device/hip"]
 metal = ["ertlm-device/metal"]
-# The processor as a device: for testing the device backend without a GPU.
-cpu = ["ertlm-device/cpu"]
 
 [dependencies]
 ertlm-device.workspace = true
 ertlm-gguf.workspace = true
 ertlm-quant.workspace = true
-half.workspace = true
-rayon.workspace = true
-
-[[bench]]
-name = "kernels"
-harness = false

@@ -67,11 +67,11 @@ Changed:
 ```
 crates/
   ertlm-gguf/        GGUF files: read (mmap) and write
-  ertlm-quant/       tensor element types: block codecs, integer and f32 dot products
+  ertlm-quant/       tensor element types: block layouts and codecs
   ertlm-tokenizer/   byte-level BPE tokenizers
   ertlm-chat/        chat messages: prompt formats and output parsers
   ertlm-device/      kernels written with Mibri, and the memory and queues of a device
-  ertlm-compute/     the arithmetic of models: the `Backend` interface, on the host and on a device
+  ertlm-compute/     the arithmetic of models on a device: `Backend`, and where every weight lies
   ertlm/             the engine: model files, architectures, sampling, generation
   ertlm-server/      HTTP API: ErtLM REST, OpenAI-compatible, Anthropic-compatible
   ertlm-cli/         the `ertlm` command
@@ -88,42 +88,37 @@ The layers from the bottom, each of which knows only those before it:
    nothing of model files. The shapes that describe an operation
    (`AttentionShape`, `DeltaNetShape`, `HeadLayout`, `Gating`, ...) are defined
    here once, and every implementation takes the same ones.
-3. `ertlm-compute` defines `Backend`, the operations that models are made of,
-   and implements it twice: `HostBackend` with kernels written for the
-   processor, and `DeviceBackend` with `ertlm-device`. Everything that decides
-   where a weight lies and who computes what is here.
+3. `ertlm-compute` has `Backend`, the operations that models are made of, on one
+   device of `ertlm-device`. Everything that decides where a weight lies and
+   who computes what is here.
 4. `ertlm` holds what is about models: reading their metadata, the
-   architectures (generic over `Backend`), the sampler and the engine. No
-   module of it asks what device it runs on, except for the defaults of
-   `Engine::load`.
+   architectures, the sampler and the engine. No module of it asks what device
+   it runs on, except for the defaults of `Engine::load`.
 
 A GGUF writer exists next to the reader because tests build small model
 files with it, and because a reader without a writer is half a codec.
 
-Before, the kernels' crate was called `ertlm-gpu`, although Mibri runs them on
-processors too, and the engine's crate held both backends: one file of 3200
-lines for the device, with the shapes defined again in both crates and
-conversions between them. A feature `gpu` left the device backend out of a
-build. It is always built now: Mibri without interfaces is small, needs
-nothing from the system and lists no devices, and the feature's conditions
-were in every architecture and test.
+#### One implementation for every device
 
-#### Mibri on the processor
+The processor is a device like the others: Mibri compiles the same kernels for it, and
+`--device cpu` opens it. What a card has no room for is computed by the processor,
+too, with the same kernels on a second `Device` (`Backend::processor`), which is
+opened when it is first needed.
 
-Mibri compiles kernels for the processor too, so one implementation could
-serve everything. Measured on an Apple M5 with Qwen3.5 0.8B Q8_0 (512-token
-prompt, tokens per second, prompt / generation): 813 / 103 with `HostBackend`, 49 / 12
-with `DeviceBackend` on Mibri's CPU backend. The kernels for the processor use
-its integer dot products on packed blocks, Accelerate, and tiles of its caches, none of
-which a kernel made for subgroups says. A device backend also needs them: what
-does not fit on a card is computed by the host beside it. So `HostBackend`
-stays, and `--device cpu` means it.
+Before, there was a second backend for the processor: about 5000 lines of
+kernels with intrinsics for AVX2 and NEON, calls of Accelerate, a trait that every
+architecture was generic over, and architectures of which half ran on the host
+only, because their operations existed there first. Everything had to be written,
+tested and explained twice, and the two gave different results.
 
-The processor as a device (feature `cpu`, `Device::processor`) is for tests. The
-engine's tests run the whole `DeviceBackend` on it, so machines without a GPU, CI's
-among them, check that code too. `DeviceOptions::in_place` set to false
-makes a device that shares the host's memory copy and move weights as a card
-does: the expert caches, copies ahead and moves run in every test run that way.
+It was kept once more when Mibri 0.3 came, as its processor backend was 16 times slower at prompts.
+What made the difference was not that the code was written for the processor, but four things
+that kernels can say, and some that Mibri had to learn (see "Kernels on the processor").
+Speeds before and after are in [testing.md](testing.md#without-a-backend-for-the-processor-2026-12-26).
+
+`DeviceOptions::in_place` set to false makes a device that shares the host's
+memory copy and move weights as a card does: the expert caches, copies ahead
+and moves run in every test run that way, also on machines without a card.
 
 ## The engine
 
@@ -138,7 +133,7 @@ implementation of a *similar* architecture.
 
 Each architecture module reads its metadata keys into a config struct (a
 missing key is an error, never a guessed default) and checks every tensor's
-shape when it maps it. The arithmetic lives in shared pieces (`HostKernels`,
+shape when it maps it. The arithmetic lives in shared pieces (`ertlm-device`,
 `Ops`, `Rope`), so an architecture module is a description plus the order in
 which shared operations run.
 
@@ -168,7 +163,7 @@ new mapping, not a new engine.
 
 ### Placement
 
-`DeviceBackend` decides where each weight lives. Every weight has a *read rate*:
+`Backend` decides where each weight lives. Every weight has a *read rate*:
 the expected bytes read per generated token.
 
 - Dense weights are read once per token: rate = size.
@@ -184,14 +179,13 @@ while the model runs.
 
 #### Threads and copies: what is easy to get wrong
 
-- A step of the engine runs on the host's workers, and may wait there for a copy
-  of experts that a thread is still making. So the workers' part of a copy must
-  consist of tasks that wait for nothing (`HostKernels::apart`). With a parallel
-  iterator, a worker that waited for the others of its loop took the next step
-  meanwhile and ran it on top of its own wait: the step waited for the copy, the
-  copy for the step, and the server stood still for good. It took a pass
-  that failed with the copy for its next layer under way. A test makes
-  such steps (`a_step_on_the_workers_can_wait_for_a_copy_they_make`).
+- A step of the engine may wait for a copy of experts that a thread is still
+  making. So whoever makes a copy must wait for nothing that a step holds. The
+  threads of `Workers` start with a piece of work and end with it: nobody can
+  come to wait for others in the middle of it. In a pool of threads with parallel
+  iterators, one that waited for the others of its loop took the next
+  step meanwhile and ran it on top of its own wait: the step waited for the
+  copy, the copy for the step, and the server stood still for good.
 - A layer whose missing experts were copied ahead gives none of the others up
   until its call (`ExpertCache::ahead`): they would be neither in a slot nor in
   the copy, and the call would route on the host after all.
@@ -242,7 +236,7 @@ answered every prompt of 2048 tokens with an error; now it runs (449 / 12.6).
 `ComputeError::OutOfMemory` is an error of its own for this: no other failure is worth a
 second try. The server answers what remains of them with 503, not 500.
 
-What exists today (`DeviceBackend`):
+What exists today:
 
 - `Backend::weight` puts a matrix in VRAM if it fits beyond the reserve
   (`DeviceOptions::reserve`, `--gpu-reserve`; see "The reserve" below) and the
@@ -326,8 +320,7 @@ What exists today (`DeviceBackend`):
     `EAGER_INPUT_VALUES`, which keeps decoding at one wait per layer, and
     otherwise only when the CPU computes some expert.
   - Routing on one core took another 10%. `Routing::routes` now works in
-    parallel from 64 tokens, on the CPU kernels' thread pool, with the same
-    result.
+    parallel from 128 tokens, with the same result.
 
   Together these took the prompt from 760 to 1060 tok/s (8192-token passes).
   With 2048-token passes it went from 830 to 970 tok/s: those copy the
@@ -335,45 +328,41 @@ What exists today (`DeviceBackend`):
 
 ### Backends
 
-`Backend` (in `ertlm-compute`) is the interface every device implements. Its
-associated types are the device's tensor (f32 activations), weight (a matrix in
-its file's element type), KV cache and recurrent state; its operations are the
-ones the architectures need, each over `n` tokens at once: matrix products
-(several sharing one input), RMSNorm, residual add, SwiGLU, per-head norm and
-RoPE, gated attention (optionally over a selection of positions), a whole
-Gated DeltaNet step, the two halves of a hyper-connection (`hyper_mix`,
-`hyper_combine`), a mixture of experts, block selection for sparse attention
-and an n-gram embedding. An architecture is
-written once, generic over the backend (`Qwen35Model<B: Backend>`), and
-`Architectures::load` picks the backend from a `Device` chosen at run time.
+`Backend` (in `ertlm-compute`) has the operations that the architectures need,
+each over `n` tokens at once: matrix products (several sharing one input),
+norms, residual add, SwiGLU, per-head norm and RoPE, attention over one or
+several caches (with a gate, with sinks, over a window or a selection of
+rows), a whole Gated DeltaNet step, hyper-connections, a mixture of experts, the
+choice of rows by an indexer, compression of blocks of positions, and n-gram
+embeddings. Its tensors hold f32 activations; weights stay in their file's element
+type.
 
 The operations are deliberately coarse (a Gated DeltaNet step is one
 operation, not ten): a GPU then runs a few kernels per layer instead of
-dozens, and each backend can fuse inside an operation as it likes. They are
-also general enough to be shared: the Gated DeltaNet's gate activation is a
-parameter (Qwen3.5 uses SiLU, Qwen4 a sigmoid).
+dozens. They are also general enough to be shared: the Gated DeltaNet's gate
+activation and its number of updates for each token are parameters (Qwen3.5
+uses SiLU, Qwen4 a sigmoid, NemoChonk three updates and a norm after the gate), and
+one attention serves the gated one of Qwen, the windows and compressed rows of DeepSeek, and
+the chosen positions of NemoChonk (`AttentionSource`).
 
-The engine provides these execution paths:
+Every interface of Mibri is a feature (`vulkan`, `cuda`, `hip` and `metal`, all on
+by default); the processor is always there.
 
-- the host (`cpu`): `HostBackend`, weights stay memory-mapped; see "CPU kernels" below.
-- a GPU (features `vulkan`, `cuda`, `hip` and `metal`, all on by default):
-  `DeviceBackend`, see "Device kernels" below. One backend serves every
-  interface. `qwen35` and `qwen4exp` run on it as a whole. The attention of
-  DeepSeek, and all of NemoChonk but its dense projections, run on the host.
-
-`DeviceBackend` (`crates/ertlm-compute/src/device/`) is made of these parts:
+`crates/ertlm-compute/src/` is made of these parts:
 
 | Module | What it holds |
 |---|---|
-| `device.rs` | opening a device, and the operations that are one kernel |
+| `backend.rs` | opening a device, and the operations that are one kernel |
+| `operands.rs` | what operations take besides tensors |
 | `options.rs` | `DeviceOptions`: every value a user can set, and the defaults with their measurements |
-| `weights.rs`, `dense.rs` | where a matrix lies, how it is stored, products of those left to the host, splitting by rows |
-| `caches.rs` | the plan for key/value caches and their page pools |
-| `recurrent.rs` | states of Gated DeltaNets |
+| `weights.rs`, `dense.rs` | where a matrix lies, how it is stored, products of those left to the processor, splitting by rows |
+| `caches.rs` | the plan for the caches of keys and values and their page pools |
+| `recurrent.rs`, `compress.rs` | states of Gated DeltaNets and of block compression |
 | `experts.rs` | placing the experts of every layer, counting and moving them |
 | `experts/cache.rs`, `ranking.rs` | a layer's slots, giving their memory up, which experts to move |
 | `experts/copies.rs` | the one way experts get to the device (`ExpertCopy`), the threads that do it, the copy ring, copies ahead |
 | `experts/mixture.rs` | a mixture-of-experts call, routed on the device or on the host |
+| `routing.rs`, `ops.rs`, `workers.rs` | what the host does without kernels: routes, scalar functions, threads |
 
 A matrix in a buffer of the device is described by one type (`Placement`:
 offset, element type, rows, columns, row size), wherever the buffer comes
@@ -398,285 +387,66 @@ uncorrected sigmoid probabilities. The feed-forward path uses
 soft-clamped squared ReLU (`relu(16 × tanh(x / 16))²`), including the shared
 expert and optional dense FFN.
 
-Gated DeltaProduct and sparse attention state share buffers across
-checkpoints and copy on write. The indexer and routed experts use the CPU
-worker pool. A failed forward invalidates the sequence to prevent reuse of
-a partially updated cache. The loader accepts trailing size-one axes in
-GGUF tensor descriptors. It checks all significant dimensions, including
-the actual layer schedule and each expert's geometry.
+Everything runs on the device: Gated DeltaProduct is the kernel of Gated DeltaNets
+with three updates for each token, the sparse attention takes the positions that `PagedKeys` chose, and
+the routed experts are experts without a gate (`ExpertGate::ClampedSquare`). A failed
+forward invalidates the sequence to prevent reuse of a partially updated cache. The
+loader accepts trailing size-one axes in GGUF tensor descriptors. It checks all
+significant dimensions, including the actual layer schedule and each expert's geometry.
 
 The conversion contract is defined by
 [llama.cpp's NemoChonk implementation](https://github.com/ggml-org/llama.cpp/blob/de66854b32405bd7a174e32a4b7f6782cc960ed9/src/models/nemochonk.cpp)
 and the [Mistral reference runtime](https://github.com/mistral/Mistral5-NemoChonk-Preview).
 The text implementation skips a trailing embedded MTP layer.
 
-### CPU kernels
+### Kernels on the processor
 
-Matrix products with a weight type that has an integer form (Q4_0 to Q8_0,
-Q2_K to Q6_K, IQ4_NL, IQ4_XS) quantize the activations to 8 bits once per
-input (blocks of 32 with an f32 scale, and the sum of every 16) and *unpack*
-each weight row to 8-bit integers with a scale and an offset per 16 values.
-The product is then AVX2 `maddubs`/`madd` per 32 values plus one fused
-multiply-add, and the offsets contribute `Σ min · Σ a` per group. Types
-without an integer form use exact f32 dot products. `EngineConfig::exact`
-(`--exact`) uses f32 activations for every CPU product.
+The kernels of `ertlm-device` ask in a few places how lanes should divide their
+work (`ProductPlan`). On the processor:
 
-`EngineConfig::cpu_q16` (`--cpu-q16`) keeps CPU inputs of 16 or more
-tokens in f32. For 1 to 15 tokens the integer product processes up to
-four vectors per weight block. It rounds each group of 32 values to signed words
-with a scale of max(abs(x)) / 32639. The symmetric endpoints allow an
-exact representation as 256 times a signed high byte plus a signed low
-byte. AArch64 combines two SDOT results before scaling. AVX2 uses signed
-16-bit multiply-adds. Q4_K, Q5_K, Q6_K and Q8_0 share their unpacking
-with the byte kernels. The largest absolute integer sum over 32 terms is
-at most 32 × 128 × 32639, within i32. A portable row kernel covers the
-other integer formats. This affects the CPU part of hybrid inference too.
-Accelerator kernels keep their own precision settings.
+- **Lanes read neighbours.** `Share::Runs`, what a graphics card likes, gives each
+  lane 32 neighbouring values, so that a vector of lanes collects values from
+  eight places. With `Share::Values` the lanes hold neighbouring values, and a vector
+  is one load. This alone was a factor of five to ten.
+- **No barriers.** A workgroup is one subgroup. Barriers cut a kernel into pieces that
+  Mibri runs one after the other for all subgroups, with everything in between in memory.
+- **Few tokens multiply integers** (`Share::Words`). Inputs are rounded to signed bytes
+  (`CodedInputs`, a unit for each 32 values) and multiplied with the codes of the
+  weights by `dot4_signed`. `DeviceOptions::exact` (`--exact`) turns that off. A
+  NaN or an infinity among the inputs becomes the unit of its run, and so reaches every result.
+- **Many tokens use tiles** (`Mul<Tile>`), Mibri's kernels for AVX2, AVX-512, NEON and
+  Accelerate. The weights are unpacked to f32 once for up to 16 tiles of tokens.
+- **What belongs to whole runs is computed for eight at a time** (`CodedRuns`). A K-quant
+  block has eight or sixteen scales, packed in six bits. Computed for each run by itself they
+  took more than half of all instructions. Now each of eight lanes has the scale of one
+  run, and a run takes its own from there with `Subgroup::shuffle`.
+- **Experts are divided by their number of tokens** (`Device::halves`). A card computes
+  tiles of up to four tokens as if all had four, which costs it nothing. A
+  processor would multiply by tokens that are not there.
+- The plan never asks for a processor's name. All of this follows from the kind of
+  device and from the tiles Mibri says it has.
 
-Short CPU verification also follows the reduction order of the scalar
-token path for float matrices. A small change in a decay factor can
-otherwise change an activation code downstream. Grouped attention uses
-the visible prefix of each token for both dispatch and partitioning,
-even if the cache already holds the rest of the speculative window.
-Other kernels and larger windows can still round differently.
+What Mibri learnt for it, for everyone who uses it: threads that stay awake for a moment and are asked for by how
+long the kernel took last time; whoever waits for a result runs the work itself; one thread for each core;
+products of bytes with `pmaddubsw` where the numbers allow it; tiles for the shapes that
+kernels ask for, and Accelerate's; `MemoryLocation::DeviceWrite`. Its documentation says why.
 
-Decisions, with what was measured (Ryzen 9 5900XT, 16 threads):
+Set aside:
 
-- Activation scales are per 32 values, finer than llama.cpp's per 256 for
-  K-quants, so the 8-bit rounding is the only approximation and is smaller.
-- Weights unpacked to unsigned integers where the type allows (every type but
-  Q8_0 and the IQ4 types): `maddubs` multiplies unsigned by signed directly,
-  saving two `sign` instructions per 32 values.
-- Unpacking functions of the 256-value types are not inlined into the type
-  dispatch. Inlined into one large function, the compiler stopped vectorizing
-  their loops: Q4_K unpacked at 1.1 GB/s instead of 9 GB/s.
-- Over many tokens, rows are unpacked once and multiplied four at a time with
-  each token's activations (`IntegerDot::dot4`), which reads the activations a
-  quarter as often. Tiling 32 rows to keep them in L2 was slower: an unpacked
-  row with its scales takes about 12 KB at 5120 columns, so a useful tile does
-  not fit.
-
-Measured against llama.cpp (CPU build, 16 threads), tokens per second:
-
-| Model | ErtLM prompt | llama.cpp prompt | ErtLM generation | llama.cpp generation |
-|---|---|---|---|---|
-| Qwen3.5 0.8B Q8_0 | 156 (512 tokens) | 706 | 24 | 46 |
-| Qwen3.6 27B Q4_K_M | 8.9 (64 tokens) | 37 | 2.0 | 2.5 |
-
-The prompt gap in that measurement was the matrix–matrix product: llama.cpp
-repacks weights into interleaved layouts for a register-blocked GEMM.
-Generation of large models is already close to memory-bound on that machine.
-
-#### Cache- and register-aware CPU kernels
-
-On AArch64 with the dot-product extension, the integer kernels use SDOT
-over groups of 16 values. Four rows and two input vectors can share loads
-and accumulate in vector registers. The Q8_0, Q4_0, Q4_1, IQ4_NL, IQ4_XS,
-Q4_K, Q5_K and Q6_K single-vector products read packed GGUF blocks.
-For two to four vectors Q8_0, Q4_K, Q5_K and Q6_K reuse each block and
-preserve the single-vector reduction order. Other types use the same
-unpackers and the SIMD dot product. Older CPUs continue to
-use the portable implementation. Floating-point products use NEON on
-AArch64 when available.
-
-The one architectural SDOT instruction is register-only inline assembly, from
-when Rust versions before its intrinsic (1.98) were supported. It is dispatched only with the detected CPU feature.
-The AVX2 path likewise intersects requested features with actual CPU support.
-The AVX2/FMA projection kernel packs groups of six tokens in panels of
-256 columns for Q8_0, Q4_K, Q5_K and Q6_K prompts of 16 to 1024 tokens.
-Workers take pairs of adjacent 16-row blocks. Each worker transposes
-eight compressed rows as 32-bit words, expands their codes and scales
-in registers and writes a single 16 KiB panel. The expert path reuses
-this dispatch whenever a projection in a batch qualifies.
-The inner loop accumulates in the original column order in f32. The last
-token group is padded only on input. Only the real output rows are written.
-An input shared between projections can keep its packed panels for the
-duration of that batch. Exact mode keeps its own arithmetic.
-
-Two to four Q4_K, Q5_K or Q6_K inputs share packed weight blocks
-on AVX2. The single-token and short kernels use the same order for the
-integer reductions, scales and minima. Other short integer batches can
-process four unpacked rows and two token vectors at a time. The Q8_0
-path on AVX2 uses f32 activations and decodes the signed weights in
-registers.
-
-For single-token K-quants the AArch64 dot-product and AVX2 kernels
-reduce integer products before multiplying by the activation and weight
-scales. For Q4_K and Q5_K the minimum correction uses two scaled sums per
-32 activations. Q6_K has a separate signed scale for each 16-code half.
-AArch64 with FP16 and dot-product instructions also processes four Q8_0
-blocks together when the row width is a multiple of 128.
-
-The single-vector AVX2 products of Q4_0, Q4_1, Q5_0, Q5_1, IQ4_NL,
-IQ4_XS, Q4_K, Q5_K and Q6_K read packed blocks directly. The AVX2 and
-NEON activation packers reduce magnitude bits, round ties to even and
-accumulate both signed sums per block for 8- and 16-bit activations.
-A nonfinite input or a nonzero peak whose scale underflows causes the
-scalar path to overwrite the entire result. This retains the same
-treatment of NaNs, infinities and tiny blocks.
-
-Full floating-point decodes of K-quants operate on groups of fixed
-size. Q4_K and Q5_K share the loop over pairs of 32 codes. For finite
-scales the product of an 11-bit half significand, a 6-bit scale and a
-5-bit code is exact in f32. AArch64 can fuse the minimum subtraction
-without changing the result. Q6_K applies its two sets of scales to
-groups of 16 codes. On x86-64, row dispatch checks for AVX2, FMA and
-F16C before using the wider decoder.
-
-On Apple Silicon short integer products split into up to 16 tiles per
-worker through 2,048 columns and 24 above that. Each tile targets at
-least 65,536 or 32,768 weight-token products respectively. This lets
-a faster core steal the remaining rows from a slower one while leaving
-small products on the caller.
-
-Rows of several tokens are unpacked first, and the unpacking was most of a
-product of few tokens: block by block through the type dispatch, a row of
-1024 values of a type with blocks of 32 took 200 to 400 ns, against 40 ns
-for a row of Q4_K (four blocks of 256, each unpacked by its own function)
-and 25 ns for the product that follows. Rows of Q8_0, Q4_0 and Q4_1 now
-have loops of their own over the whole row, with the row's scales widened
-together (Apple M5, one thread, ns per row of 1024 values):
-
-| Type | Unpack before | Unpack now | Product of an unpacked row |
-|---|---|---|---|
-| Q8_0 | 202 | 54 | 25 |
-| Q4_0 | 405 | 153 | 48 |
-| Q4_1 | 338 | 158 | 53 |
-
-A product of a 3584 x 1024 Q8_0 matrix by 2 tokens went from 0.83 to 0.32
-ms on one thread, by 16 tokens from 1.45 to 1.07 ms. Not done: IQ4_NL and
-IQ4_XS, whose values come from a table of 16 (about 195 ns per row, which a
-table instruction as in their packed kernels would shorten), and Q5_0/Q5_1.
-
-Small products do not enter the worker pool: below
-`HostKernels::SERIAL_WORK` (2^17 multiply-adds; equal from 2^16 to 2^19 on
-the M5, 15% slower at 2^21) the calling thread computes alone, since waking
-the pool costs more than such a product (a 16 x 1024 product: 0.8 us alone,
-15 to 18 us through the pool). The activations are quantized to 8 bits only
-when a product reads them. Generation on the CPU went from 74-76 to 83-86
-tok/s with Qwen3.5 0.8B on the M5.
-
-A block of activations that holds a NaN keeps it: its scale becomes NaN, so
-every product that reads the block is NaN. Before, the block's maximum
-skipped the NaN and its 8-bit value was 0: a residual stream that had
-become NaN gave logits of exactly zero, and the failure could not be seen.
-The sampler refuses logits without a finite value
-(`Sampler::try_sample`), and the engine reports them as an error.
-
-Element-wise activations go through `Ops::exp`, a polynomial `e^x` within
-2e-7 of the value that the compiler turns into vector instructions inside a
-loop (the C library's is called once per value): SwiGLU over a prompt pass
-and the attention weights of a tile use it (prompt +2.5% for the former).
-
-[T-MAC (EuroSys 2025)](https://arxiv.org/abs/2407.00088) emphasizes direct
-low-bit products, and [RegLUT (December 2026)](https://arxiv.org/abs/2612.08817)
-explores register-resident accumulation and reuse when batching ternary
-products. ErtLM uses these principles with its existing 8-bit activation
-arithmetic, not the papers' lookup-table algorithms or their weight formats.
-The direct path avoids the extra memory and conversion cost of repacking
-weights at load time. The matrix product transposes each completed row tile
-to its disjoint columns in the output, rather than allocating and then
-transposing an entire second output matrix. A worker needs only one row
-tile of scratch, reused for its tasks.
-
-The CPU expert scheduler partitions rows according to the token counts of
-the experts. Otherwise equally sized matrices with very different numbers
-of routed tokens leave workers idle at the pass boundaries. Activation
-quantization across experts runs on the worker pool for larger batches.
-The pass barrier is abortable if a worker panics. The
-[CPU–GPU adaptive expert assignment study (October 2026)](https://arxiv.org/abs/2610.23006)
-also highlights the importance of expert token load. ErtLM uses it here to
-balance CPU work; changing GPU cache admission and transfer policies needs
-measurements on discrete GPUs.
-
-#### Apple Silicon prompt processing
-
-On multithreaded Apple Silicon CPUs, Accelerate SGEMM writes each
-panel into columns of the final tensor using the full row stride.
-The CPU backend accepts 128 to 32768 inputs and 128 to 1048576
-outputs.
-
-- For Q8_0, Q4_K, Q5_K and Q6_K, each worker decodes and consumes
-  a panel of up to 4096 input columns using at most 2 MiB of reusable
-  storage. The first product overwrites its output columns and subsequent
-  K panels accumulate in order. This path handles 16 to 512 tokens up to
-  4096 input columns, and 32 to 256 tokens for wider layers.
-- Other eligible products of 128 to 8192 tokens split decoding across
-  workers for a panel of at most 4194304 decoded f32 weights at a time.
-
-Exact and single-threaded products keep their existing paths. If a
-panel cannot be allocated, the backend recomputes the entire product
-using the regular CPU kernels.
-
-On Apple Silicon with 128-wide keys and values, each worker processes
-one value head at a time in chunks of up to 64 rows. Let `g` be the decay,
-`b` the update gate and `S` the incoming state. With
-`r(t,j) = product(g[j+1..=t])`, the row updates solve
-
-```text
-U[t] + b[t] sum(j<t) r(t,j) dot(K[t], K[j]) U[j]
-  = b[t] (V[t] - r(t,-1) K[t] S).
-```
-
-Form suffix products directly to allow zero decay. The unit lower
-triangular solve shares the same coefficients across all value channels.
-Query scores include the diagonal. The final state adds the updates to
-the decayed incoming state with each key weighted by its remaining decay.
-The worker commits the state only if both the state and the output are
-finite. Otherwise the original recurrence overwrites the candidate output.
-Short passes and exact mode use the sequential recurrence.
-
-#### CPU attention
-
-Gated, latent and NemoChonk attention use the same tiled f16-cache attention
-operation. Each tile reads at most 64 key/value rows and tracks the running
-softmax maximum, denominator and weighted value sum; when the maximum
-changes, the earlier sum is rescaled. This computes the same attention
-without a score or position array proportional to the visible context
-for each head. The learned latent-attention sink contributes only to the
-denominator. Cache conversion uses half's vectorized slice operations;
-queries and accumulators remain f32. RoPE sine and cosine coefficients
-are evaluated once per token and reused across all its heads.
-
-The keys and values are widened as they are multiplied (`Dot::f32_f16`,
-`Dot::axpy_f16`: `fcvtl` on AArch64 with half-precision conversion, F16C
-with AVX2), not converted into a buffer first: `half`'s slice conversion
-calls a function for every four values (its conversion is chosen at run
-time), which with the buffer's zeroing was two thirds of the kernel. Per
-cache row, heads of 64, 128 and 256 values: 46, 55 and 66 ns before, 13,
-16 and 27 ns now (Apple M5, one thread). With Qwen3.5 0.8B the CPU's
-prompt went from 395 to 440 tok/s at 2048 tokens and from 316 to 403 at
-4096. A CPU without
-either instruction converts through the buffer as before.
-
-During dense gated attention, groups of four or six query heads can
-share each widened half-precision key and value. This applies on AVX2
-with FMA and F16C or Apple Silicon, for head widths 128 and 256, up to
-128 heads and visible prefixes of at least 384 positions. The reduction
-splits on half pages through 1024 positions and full pages above that,
-with at most 32 parts. Each head needs at most 32 × (256 + 2) temporary
-floats across those parts. A short verification window derives every
-split from the visible length of that individual token. Worker scheduling
-and later keys in the window therefore leave the reduction order unchanged.
-Sparse selections and exact runs retain the per-head implementation.
-
-[FlashAttention](https://arxiv.org/abs/2205.14135) introduced IO-aware tiled
-attention; [CACPU (October 2026)](https://arxiv.org/abs/2610.38809) studies
-cache-aware blocking and scheduling specifically for CPU prefill. The
-implementation here uses bounded tiles and an online softmax, not CACPU's
-full multi-query scheduling scheme. Sparse indexers decode a cached
-half-precision key once for all scoring heads and use the CPU dot kernels.
-DeepSeek V4.1's restricted index sources score the candidate rows directly,
-without a full-context score vector filled mostly with negative infinities.
-The CPU backend rejects selection entries beyond their own query position
-before changing the cache.
+- A type of its own for halves, as inputs of the tiles: the processor would only convert them.
+- Packing the inputs of many tokens in the order of the tiles: 10% faster at 16 tokens, nothing
+  from 64 on, for a second layout that everything that reads them must know.
+- Unpacked weights kept for the next call: they are eight times as large as the
+  weights, and RAM is what models lack.
+- A second backend beside this one, for processors. It would be 15 to 40% faster on Apple's
+  processors, whose GPU is faster than both, and hardly on x86-64.
 
 ### Device kernels
 
-`crates/ertlm-device` holds every kernel for GPUs, written once in Rust with
+`crates/ertlm-device` holds every kernel, written once in Rust with
 [Mibri](https://github.com/nercone-dev/mibri), and a safe interface to them.
 Mibri compiles a kernel for the device when the program first runs it:
-SPIR-V for Vulkan, PTX for CUDA, a code object for HIP, MSL for Metal. No SDK
+SPIR-V for Vulkan, PTX for CUDA, a code object for HIP, MSL for Metal, machine code for the processor. No SDK
 is needed to build, one binary serves every GPU, and Vulkan brings Android,
 FreeBSD and Intel GPUs.
 
@@ -684,7 +454,7 @@ Before, the kernels were three sources: one for HIP and CUDA, one for Metal,
 and for Metal a second path through Metal 4's tensors, about 14000 lines with
 their bridges. Every architecture had fused Metal paths of its own in the
 engine, since Metal ran only matrix products beside the CPU. Now one backend
-runs every operation it has on every device.
+runs every operation on every device.
 
 | Module | What it holds |
 |---|---|
@@ -694,9 +464,10 @@ runs every operation it has on every device.
 | `blocks.rs` | decoding of ggml's block formats |
 | `products.rs` | matrix products |
 | `experts.rs` | routing and routed experts |
-| `kv.rs`, `attention.rs` | paged caches and attention |
-| `index.rs` | block selection of sparse attention |
-| `delta.rs` | Gated DeltaNet, n-gram embedding |
+| `kv.rs`, `attention.rs` | paged caches and attention over one or several of them |
+| `index.rs` | pages of indexer keys, and the choice of the best |
+| `compress.rs` | compression of blocks of positions to a row (DeepSeek) |
+| `delta.rs` | Gated DeltaNet and DeltaProduct, n-gram embedding |
 | `tensors.rs`, `rows.rs` | elementwise operations, norms, streams, heads |
 
 The interface is safe: every operation checks the sizes, offsets and owners
@@ -718,8 +489,8 @@ right cost more than that.
 
 #### Which device
 
-`Device::list` lists what Mibri finds, without software renderers (llvmpipe),
-which are slower than ErtLM's own CPU backend. The same card appears once
+`Device::list` lists what Mibri finds, the processor last, without software renderers
+(llvmpipe), which are slower than the processor as a device of its own. The same card appears once
 for each interface that reaches it, Vulkan before HIP and CUDA: on the
 RX 9060 XT prompts run faster through Vulkan, and its driver compiles a
 kernel in 1 to 10 ms where HIP takes 0.2 to 1.5 s. `--device hip` and so on
@@ -858,7 +629,11 @@ have 8 tokens, on Apple's GPUs 2: longer ones need more registers than an M5 has
   a few buffers of host memory (`Device::stream_behind`), while the GPU works
   on the layer before: as fast as from pinned pages (2048-token prompts on
   Qwen4 35B: 1330 tok/s; 709 with staging memory meant for reading back,
-  which the host writes at a third of the speed).
+  which the host writes at a third of the speed). These buffers are
+  `MemoryLocation::DeviceWrite`, the card's own memory that the host writes to
+  directly. Out of the host's memory the card would have to fetch them
+  while it computes, which slowed every kernel beside the copies down two times
+  (512-token prompts: 241 instead of 414 tok/s).
 - Memory from the pool may still be used by queued work of the buffer that had
   it before. The main queue orders that by itself; a copy on the second queue
   waits for it (`DeviceBuffer::since`), whatever event the caller gives.
@@ -872,7 +647,7 @@ have 8 tokens, on Apple's GPUs 2: longer ones need more registers than an M5 has
 #### Where the CPU's and the GPU's results differ
 
 An expert may run on the CPU in one call and on the GPU in the next. Both
-round differently (8-bit activations on the CPU by default), so close
+round differently (8-bit activations on the CPU by default for a few tokens), so close
 decisions can depend on where experts were. The former kernels repeated the
 CPU's AVX2 order of additions for short Q8_0 products to avoid this. One
 source for every device cannot, and the guarantee held only for some sizes
@@ -931,7 +706,7 @@ them: 8192 tokens and 4 GiB, 16384 and 6.5 GiB: 8K 2272 and 2270 tok/s,
 of 4096), as each expert copied to the GPU serves more tokens, but a
 reserve that large stays reserved while the answer is generated (fewer
 experts on the GPU: 60 to 55 tok/s at 8K with 6.5 GiB, 36 with 11). So
-placement leaves room for passes of 4096 (DeviceBackend::PLACED_PASS_TOKENS)
+placement leaves room for passes of 4096 (Backend::PLACED_PASS_TOKENS)
 and longer passes take the rest from the experts while they run:
 - A layer's expert slots are cut from a few blocks of their own
   (ExpertCache; four a layer), not from the weights' arena, so that a
@@ -1082,7 +857,7 @@ test builds a small random one and stores llama.cpp's logits for it).
   `stream_post`). The order of the Sinkhorn steps and the `[dst, src]`
   layout are easy to get wrong: the softmax runs over `dst` for each `src`,
   then the columns are normalized first.
-- Attention (`ertlm_compute::host::latent`) keeps the keys of the last `sliding_window`
+- Attention (`architectures/latent.rs`) keeps the keys of the last `sliding_window`
   positions, and for layers with a compression ratio one compressed key per
   complete block. Block `b` is positions `b*r .. (b+1)*r`, visible from its
   last position on, rotated to position `b*r`; at `r = 4` it reads the first
@@ -1091,9 +866,11 @@ test builds a small random one and stores llama.cpp's logits for it).
   place in the block (`ape`), also in the saved rows. At `r = 4` the indexer
   keeps `indexer.top_k` blocks by `sum_h w_h * relu(q_h · k)` (the weights can
   be negative). Keys are kept in f16, as llama.cpp's caches keep them.
-  The state and the attention run on the host on both backends for now; the
-  GPU reads the queries and projections back. This is simple and correct;
-  GPU kernels for it are the next step for speed.
+- All of that runs on the device: `Device::compress` makes the rows of the blocks
+  that new tokens complete and keeps the projections of the others, the rows go to
+  caches whose keys are their values (`PagedKV::is_tied`), and one
+  `Device::attention` reads the window, the compressed rows and the sinks together: a softmax
+  over all of them. The window's cache forgets pages that nobody sees any more.
 - Rope rotates the last `rope.dimension_count` values in adjacent pairs
   (`Rope::interleaved`). Compressed layers use `compress_rope_freq_base` and
   YaRN; YaRN's magnitude factor is cancelled by llama.cpp's attention factor
@@ -1117,8 +894,8 @@ larger than the reference machine's RAM, so it is read from the SSD): over
 about 1e-2 (at most 0.16); at every 300th of a 3000-token text, past the
 2048 positions where the indexer starts choosing, on the GPU, the top token
 agrees at all ten and the KL is at most 0.12 (at most 0.017 past 2048).
-Speed there: 1.6 tokens/s of prompt and 0.5 of generation, the attention on
-the host and most experts read from the SSD.
+(These runs were made while the attention still ran on the host.) Speed there was
+1.6 tokens/s of prompt and 0.5 of generation, most experts read from the SSD.
 
 ### `deepseek41` (DeepSeek V4.1)
 
@@ -1130,7 +907,7 @@ differs where the module documentation says. Easy to get wrong:
   sublayer's `pre` (the first attention reads stream 0; the head, which has
   no projection of its own, the last feed-forward's `pre`), while `post` and
   `comb` are the sublayer's own.
-- A compressed row is `[key | index key]`: the index key is projected from the
+- A compressed row has a key and an index key: the index key is projected from the
   normalized, not yet rotated key. Rows are made only by key/value source
   layers and chosen only by index source layers; the others reuse the latest
   source at or before them. The candidate source keeps blocks by their best
@@ -1143,8 +920,8 @@ differs where the module documentation says. Easy to get wrong:
   Computing every token, as ErtLM does, gives the same last logits; llama.cpp
   notes its own results can depend on batch sizes there.
 
-The compressed rows, choices, Engram and attention run on the host on both
-backends (the GPU reads its inputs back), like DeepSeek V4's.
+The compressed rows, choices, Engram and attention run on the device, with the
+operations of DeepSeek V4's (`KeyGroups` for the candidate blocks).
 
 Checked against llama.cpp on DeepSeek V4.1 Flash 1214 (unsloth UD-IQ1_S,
 233 GB, the smallest published). At this quantization the model is very
@@ -1432,14 +1209,13 @@ that do not say why. Errors from reading a file name the file.
 
 ### Caches
 
-A `Sequence` holds, per attention layer, keys and values (f16, or q8 on a GPU); per Gated
+A `Sequence` holds, per attention layer, keys and values (f16 or q8); per Gated
 DeltaNet layer, the convolution history and recurrent state in f32; and
 whatever else its architecture keeps (indexer keys, compressed rows, a
 window, recent tokens for n-gram hashes).
 
 `Sequence::snapshot` copies a sequence: a checkpoint to continue from later.
-Key/value caches are in pages of 256 positions behind `Arc`s, on the CPU and
-on a GPU alike. A copy shares the pages, and a shared page is copied only
+Key/value caches are in pages of 256 positions behind `Arc`s. A copy shares the pages, and a shared page is copied only
 when it is written (the last, partly filled one). The recurrent states,
 which have a fixed size, are copied whole.
 Recurrent states cannot be rolled back, which is why checkpoints are copies
@@ -1514,7 +1290,7 @@ Qwen4's block selection runs on the GPU too (`PagedIndexer`):
   - The scores are a tiled f32 product: up to 64 query rows (64 / heads
     tokens) by 64 block keys per workgroup.
   - Matrix units in f16 were set aside: the selection compares scores, and
-    near ties would flip. Ties go to the earlier block, as on the host, and
+    near ties would flip. Ties go to the earlier block, and
     the selection is listed in ascending order.
 - Doing this on the host cost 21% of an 8K prefill (copying keys and scores
   across the bus). On the GPU, Qwen4 35B prompts at 8K went from 750 to
@@ -1794,3 +1570,5 @@ The HTTP layer decides a few things the APIs leave open:
   CPU in shared memory, waits for the GPU at every layer. With the whole graph
   on the GPU an M5 generates about twice as fast as before (Qwen3.6 27B 5.9
   against 2.4 tok/s, Qwen3.5 0.8B 100 to 118 against 50 to 104).
+- **Kernels for processors beside those for GPUs.** See "One implementation for
+  every device".

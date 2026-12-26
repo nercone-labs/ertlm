@@ -7,7 +7,7 @@
 
 use std::sync::Arc;
 
-use ertlm_device::{BackendKind, Device, DeviceKind};
+use ertlm_device::{BackendKind, Device, DeviceKind, DeviceSettings};
 use ertlm_quant::GGMLType;
 
 pub struct Fixture {
@@ -34,8 +34,31 @@ impl Fixture {
         out
     }
 
+    /// [`Fixture::all`], and random bytes for the block types that it lacks (the
+    /// wide floats have tests of their own).
+    pub fn of_every_type() -> Vec<Fixture> {
+        let mut out = Fixture::all();
+        out.retain(|f| !f.element_type.is_integer());
+        for element_type in GGMLType::ALL {
+            let covered = out.iter().any(|f| f.element_type == element_type);
+            if covered || element_type.is_integer() || element_type.layout().elements == 1 {
+                continue;
+            }
+            let count = 8;
+            let bytes = Fixture::random(count * element_type.layout().bytes, element_type as u64);
+            let blocks = bytes.iter().map(|value| (value * 128.0) as i8 as u8).collect();
+            out.push(Fixture { element_type, blocks, count });
+        }
+        out
+    }
+
     /// Run `test` on every device.
     pub fn each(test: impl Fn(&Arc<Device>)) {
+        Fixture::each_with(&[DeviceSettings::default()], test);
+    }
+
+    /// Run `test` on every device, opened with each of `settings`.
+    pub fn each_with(settings: &[DeviceSettings], test: impl Fn(&Arc<Device>)) {
         let wanted = std::env::var("MIBRI_BACKEND").ok().and_then(|name| BackendKind::from_name(&name));
         let mut devices = mibri::Device::list();
         // (Drivers that draw on the processor are slow, and ErtLM never
@@ -51,7 +74,7 @@ impl Fixture {
         }
         for info in devices {
             eprintln!("on {}: {}", info.backend, info.name);
-            test(&Device::open(&info, Default::default()).unwrap());
+            settings.iter().for_each(|settings| test(&Device::open(&info, settings.clone()).unwrap()));
         }
     }
 

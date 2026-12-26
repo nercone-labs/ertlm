@@ -26,20 +26,19 @@
 //!
 //! llama.cpp also skips prompt tokens that cannot reach the outputs; that is
 //! an optimisation (with, as llama.cpp notes, batch-dependent results), and
-//! not done here. Compressed rows and indexer choices run on the host on both
-//! backends.
+//! not done here.
 
 use std::sync::Arc;
 
-use ertlm_compute::host::latent::{LatentCache, LatentParams};
-use ertlm_compute::operands::{Activation, HeadLayout, HeadNorm, HeadRope};
-use ertlm_compute::{Backend, ExpertMatrices, Gating, HostKernels, Matrix, Ops, Rope, Routing, SharedExpert};
+use ertlm_compute::operands::{HeadLayout, HeadNorm, HeadRope, KeyChoice};
+use ertlm_compute::{
+    AttentionShape, AttentionSource, Backend, BlockSelection, Compression, Compressor, ExpertGate, ExpertMatrices,
+    Experts, Gating, KeyGroups, Matrix, PagedKV, PagedKeys, Rope, Routing, SharedExpert, Tensor, Weight,
+};
 use ertlm_gguf::GGUFValue;
-use half::f16;
-use half::slice::HalfFloatSliceExt;
-use rayon::prelude::*;
 
 use super::deepseek4::DeepSeek4Config;
+use super::latent::{Window, project_groups, single_heads};
 use crate::errors::EngineError;
 use crate::manifold::Manifold;
 use crate::model::{LogitRows, Model, ModelInfo, Sequence};
@@ -61,87 +60,88 @@ pub struct DeepSeek41Config {
     pub engram: Option<(Vec<usize>, EngramHash, usize)>,
 }
 
-struct HyperWeights<B: Backend> {
-    projection: B::Weight,
+struct HyperWeights {
+    projection: Weight,
     manifold: Manifold,
 }
 
 /// An Engram layer's weights: its module of the hash, the projection to a
 /// key per stream and a value, and the gate (`hidden` per stream).
-struct EngramWeights<B: Backend> {
+struct EngramWeights {
     module: usize,
-    kv: B::Weight,
-    gate: Vec<f32>,
+    kv: Weight,
+    gate: Tensor,
 }
 
-/// A key/value source's weights; its compression runs on the host.
-struct SourceWeights<B: Backend> {
-    kv: B::Weight,
-    gate: Option<B::Weight>,
-    norm: Vec<f32>,
-    index_key: Matrix,
-    index_norm: Vec<f32>,
+/// A key/value source's weights.
+struct SourceWeights {
+    kv: Weight,
+    gate: Option<Weight>,
+    norm: Tensor,
+    index_key: Weight,
+    index_norm: Tensor,
 }
 
-struct IndexWeights<B: Backend> {
-    query: B::Weight,
-    weights: B::Weight,
+struct IndexWeights {
+    query: Weight,
+    weights: Weight,
 }
 
-struct Layer<B: Backend> {
-    attention_hyper: HyperWeights<B>,
-    ffn_hyper: HyperWeights<B>,
-    engram: Option<EngramWeights<B>>,
-    norm: B::Tensor,
-    q_a: B::Weight,
-    q_a_norm: B::Tensor,
-    q_b: B::Weight,
-    kv: B::Weight,
-    kv_norm: B::Tensor,
-    output_a: Vec<B::Weight>,
-    output_b: B::Weight,
-    source: Option<SourceWeights<B>>,
-    index: Option<IndexWeights<B>>,
-    window: LatentParams,
+struct Layer {
+    attention_hyper: HyperWeights,
+    ffn_hyper: HyperWeights,
+    engram: Option<EngramWeights>,
+    norm: Tensor,
+    q_a: Weight,
+    q_a_norm: Tensor,
+    q_b: Weight,
+    kv: Weight,
+    kv_norm: Tensor,
+    output_a: Vec<Weight>,
+    output_b: Weight,
+    source: Option<SourceWeights>,
+    index: Option<IndexWeights>,
+    /// One score for each head that belongs to no position.
+    sinks: Tensor,
     rope: Rope,
     index_rope: Rope,
-    ffn_norm: B::Tensor,
-    router: B::Weight,
+    ffn_norm: Tensor,
+    router: Weight,
     routing: Routing,
-    experts: Option<B::Experts>,
-    shared_gate: B::Weight,
-    shared_up: B::Weight,
-    shared_down: B::Weight,
+    experts: Option<Experts>,
+    shared_gate: Weight,
+    shared_up: Weight,
+    shared_down: Weight,
     shared_limit: Option<f32>,
     shared_width: usize,
 }
 
 /// A loaded `deepseek41` model.
-pub struct DeepSeek41Model<B: Backend> {
+pub struct DeepSeek41Model {
     config: DeepSeek41Config,
     info: ModelInfo,
-    backend: Arc<B>,
+    backend: Arc<Backend>,
     embedding: Matrix,
     engram_table: Option<Matrix>,
-    layers: Vec<Layer<B>>,
-    output_norm: B::Tensor,
-    output: B::Weight,
-    ones: B::Tensor,
+    layers: Vec<Layer>,
+    output_norm: Tensor,
+    output: Weight,
+    ones: Tensor,
 }
 
-/// One key/value source's compressed rows (`dim + index_dim` each, f16).
-#[derive(Clone, Debug, Default)]
+/// One key/value source's compressed rows, and the keys they are chosen by.
 struct SourceRows {
-    pending_kv: Vec<f32>,
-    pending_score: Vec<f32>,
-    rows: Vec<f16>,
+    state: Compressor,
+    rows: PagedKV,
+    keys: PagedKeys,
 }
 
 /// One token sequence run through a [`DeepSeek41Model`].
-pub struct DeepSeek41Sequence<B: Backend> {
-    model: Arc<DeepSeek41Model<B>>,
-    windows: Vec<LatentCache>,
-    sources: Vec<SourceRows>,
+pub struct DeepSeek41Sequence {
+    model: Arc<DeepSeek41Model>,
+    windows: Vec<Window>,
+    /// For each layer that is a source.
+    sources: Vec<Option<SourceRows>>,
     recent: Vec<u32>,
     length: usize,
     capacity: usize,
@@ -244,20 +244,29 @@ impl DeepSeek41Config {
     }
 }
 
-impl<B: Backend> DeepSeek41Model<B> {
-    pub fn load(weights: &Weights, backend: Arc<B>) -> Result<DeepSeek41Model<B>, EngineError> {
+impl DeepSeek41Model {
+    pub fn load(weights: &Weights, backend: Arc<Backend>) -> Result<DeepSeek41Model, EngineError> {
         let c: DeepSeek41Config = DeepSeek41Config::from_weights(weights)?;
         let base: &DeepSeek4Config = &c.base;
-        let b: &B = &backend;
-        let matrix = |name: &str, columns: usize, rows: usize| -> Result<B::Weight, EngineError> {
+        let b: &Backend = &backend;
+        // Rows and keys of the layers that are sources.
+        // (The windows of recent positions fit in what caches leave free.)
+        let sources = || (0..base.layers).filter(|i| c.kv_source[*i] == Some(*i)).map(|i| base.compress_ratios[i]);
+        b.plan_kv_cache(&[], base.context_length)?;
+        b.plan_row_cache(&sources().map(|ratio| (base.head_dim, ratio)).collect::<Vec<_>>(), base.context_length)?;
+        b.plan_indexer_cache(
+            &sources().map(|ratio| (base.indexer_dim, ratio)).collect::<Vec<_>>(),
+            base.context_length,
+        )?;
+        let matrix = |name: &str, columns: usize, rows: usize| -> Result<Weight, EngineError> {
             Ok(b.weight(&weights.matrix(name, columns, rows)?)?)
         };
         let host = |name: &str, shape: &[usize]| weights.vector(name, shape);
         let vector =
-            |name: &str, shape: &[usize]| -> Result<B::Tensor, EngineError> { Ok(b.tensor(&host(name, shape)?)?) };
+            |name: &str, shape: &[usize]| -> Result<Tensor, EngineError> { Ok(b.tensor(&host(name, shape)?)?) };
         let (h, d, s) = (base.hidden, base.head_dim, base.streams);
         let (ih, id) = (base.indexer_heads, base.indexer_dim);
-        let hyper = |prefix: &str| -> Result<HyperWeights<B>, EngineError> {
+        let hyper = |prefix: &str| -> Result<HyperWeights, EngineError> {
             let mixes: usize = (2 + s) * s;
             let manifold: Manifold = Manifold {
                 streams: s,
@@ -283,13 +292,13 @@ impl<B: Backend> DeepSeek41Model<B> {
                 (Some(weights.matrix(name, *dim, rows as usize)?), hash.heads() * dim)
             }
         };
-        let mut layers: Vec<Layer<B>> = Vec::with_capacity(base.layers);
+        let mut layers: Vec<Layer> = Vec::with_capacity(base.layers);
         let mut experts: Vec<Vec<ExpertMatrices>> = Vec::with_capacity(base.layers);
         for i in 0..base.layers {
             let name = |t: &str| format!("blk.{i}.{t}");
             let ratio: usize = base.compress_ratios[i];
             let group: usize = base.heads * d / base.output_groups;
-            let output_a: Vec<B::Weight> = {
+            let output_a: Vec<Weight> = {
                 let n: String = name("attn_output_a.weight");
                 let parts: Vec<Matrix> = if weights.split().tensor(&n).is_some_and(|t| t.info.dimensions.len() == 3) {
                     weights.matrices(&n, group, base.output_rank, base.output_groups)?
@@ -301,18 +310,18 @@ impl<B: Backend> DeepSeek41Model<B> {
                 };
                 parts.iter().map(|m| b.weight(m)).collect::<Result<_, _>>()?
             };
-            let source: Option<SourceWeights<B>> = if c.kv_source[i] == Some(i) {
+            let source: Option<SourceWeights> = if c.kv_source[i] == Some(i) {
                 Some(SourceWeights {
                     kv: matrix(&name("attn_compressor_kv.weight"), h, d)?,
                     gate: if ratio > 1 { Some(matrix(&name("attn_compressor_gate.weight"), h, d)?) } else { None },
-                    norm: host(&name("attn_compressor_norm.weight"), &[d])?,
-                    index_key: weights.matrix(&name("indexer.attn_k.weight"), d, id)?,
-                    index_norm: host(&name("indexer.k_norm.weight"), &[id])?,
+                    norm: vector(&name("attn_compressor_norm.weight"), &[d])?,
+                    index_key: matrix(&name("indexer.attn_k.weight"), d, id)?,
+                    index_norm: vector(&name("indexer.k_norm.weight"), &[id])?,
                 })
             } else {
                 None
             };
-            let index: Option<IndexWeights<B>> = if c.index_source[i] == Some(i) {
+            let index: Option<IndexWeights> = if c.index_source[i] == Some(i) {
                 Some(IndexWeights {
                     query: matrix(&name("indexer.attn_q_b.weight"), base.q_rank, ih * id)?,
                     weights: matrix(&name("indexer.proj.weight"), h, ih)?,
@@ -320,26 +329,17 @@ impl<B: Backend> DeepSeek41Model<B> {
             } else {
                 None
             };
-            let engram: Option<EngramWeights<B>> = match &c.engram {
+            let engram: Option<EngramWeights> = match &c.engram {
                 Some((engram_layers, _, _)) => match engram_layers.iter().position(|l| *l == i) {
                     Some(module) => Some(EngramWeights {
                         module,
                         kv: matrix(&name("engram_kv.weight"), engram_rows, h * (s + 1))?,
-                        gate: weights.vector_of(&name("engram_gate.weight"), &[&[h, s], &[h * s]])?,
+                        gate: b.tensor(&weights.vector_of(&name("engram_gate.weight"), &[&[h, s], &[h * s]])?)?,
                     }),
                     None => None,
                 },
                 None => None,
             };
-            let window: LatentParams = LatentParams {
-                heads: base.heads,
-                dim: d,
-                window: base.window,
-                sinks: host(&name("attn_sinks.weight"), &[base.heads])?,
-                compressor: None,
-                indexer: None,
-            };
-            window.validate()?;
             let limit = |l: f32| (l > 1e-6).then_some(l);
             let routing: Routing = Routing {
                 experts: base.experts,
@@ -349,7 +349,8 @@ impl<B: Backend> DeepSeek41Model<B> {
                 normalize_epsilon: Some(1e-20),
                 scale: base.expert_weights_scale,
                 bias: Some(host(&name("exp_probs_b.bias"), &[base.experts])?),
-                swiglu_limit: limit(base.swiglu_limit[i]),
+                bias_on_logits: false,
+                gate: ExpertGate::SwiGLU { limit: limit(base.swiglu_limit[i]) },
             };
             routing.validate()?;
             let ff: usize = base.expert_feed_forward[i];
@@ -369,7 +370,7 @@ impl<B: Backend> DeepSeek41Model<B> {
                 output_b: matrix(&name("attn_output_b.weight"), base.output_groups * base.output_rank, h)?,
                 source,
                 index,
-                window,
+                sinks: vector(&name("attn_sinks.weight"), &[base.heads])?,
                 rope: base.rope(i, d),
                 index_rope: base.rope(i, id.max(base.rope_dimensions)),
                 ffn_norm: vector(&name("ffn_norm.weight"), &[h])?,
@@ -384,8 +385,8 @@ impl<B: Backend> DeepSeek41Model<B> {
             });
         }
         let embedding: Matrix = weights.matrix("token_embd.weight", h, base.vocabulary)?;
-        let output: B::Weight = matrix("output.weight", h, base.vocabulary)?;
-        let output_norm: B::Tensor = vector("output_norm.weight", &[h])?;
+        let output: Weight = matrix("output.weight", h, base.vocabulary)?;
+        let output_norm: Tensor = vector("output_norm.weight", &[h])?;
         for (layer, placed) in layers.iter_mut().zip(b.experts(experts)?) {
             layer.experts = Some(placed);
         }
@@ -415,23 +416,23 @@ impl<B: Backend> DeepSeek41Model<B> {
 
     /// A hyper-connection's `pre`, `post` and `comb` for `n` tokens (host
     /// values, see [`Manifold::all_weights`]).
-    fn mixes(&self, w: &HyperWeights<B>, residual: &B::Tensor, n: usize) -> Result<HyperWeightsHost, EngineError> {
+    fn mixes(&self, w: &HyperWeights, residual: &Tensor, n: usize) -> Result<HyperWeightsHost, EngineError> {
         let base: &DeepSeek4Config = &self.config.base;
-        let b: &B = &self.backend;
+        let b: &Backend = &self.backend;
         let wide: usize = base.streams * base.hidden;
-        let mut normed: B::Tensor = b.zeros(n * wide)?;
+        let mut normed: Tensor = b.zeros(n * wide)?;
         b.group_rms_norm(residual, &self.ones, wide, base.eps, &mut normed)?;
-        let mut mixes: B::Tensor = b.zeros(n * w.manifold.mixes())?;
+        let mut mixes: Tensor = b.zeros(n * w.manifold.mixes())?;
         b.matmuls(&normed, n, &mut [(&w.projection, &mut mixes)])?;
         Ok(w.manifold.all_weights(&b.read(&mixes)?, n))
     }
 
     /// The streams read with `pre` (or stream 0 without it).
-    fn read_streams(&self, residual: &B::Tensor, pre: Option<&[f32]>, n: usize) -> Result<B::Tensor, EngineError> {
+    fn read_streams(&self, residual: &Tensor, pre: Option<&[f32]>, n: usize) -> Result<Tensor, EngineError> {
         let base: &DeepSeek4Config = &self.config.base;
-        let b: &B = &self.backend;
+        let b: &Backend = &self.backend;
         let (h, s) = (base.hidden, base.streams);
-        let mut x: B::Tensor = b.zeros(n * h)?;
+        let mut x: Tensor = b.zeros(n * h)?;
         match pre {
             Some(pre) => b.stream_mix(residual, &b.tensor(pre)?, n, s, &mut x)?,
             None => b.copy_columns(residual, s * h, 0, &mut x, h, 0, n, h)?,
@@ -442,8 +443,8 @@ impl<B: Backend> DeepSeek41Model<B> {
     /// Add layer `layer`'s Engram embedding of `tokens` to the residual.
     fn engram(
         &self,
-        w: &EngramWeights<B>,
-        residual: &mut B::Tensor,
+        w: &EngramWeights,
+        residual: &mut Tensor,
         tokens: &[u32],
         recent: &[u32],
     ) -> Result<(), EngineError> {
@@ -451,53 +452,36 @@ impl<B: Backend> DeepSeek41Model<B> {
             unreachable!("only layers of a model with Engram have Engram weights");
         };
         let base: &DeepSeek4Config = &self.config.base;
-        let b: &B = &self.backend;
+        let b: &Backend = &self.backend;
         let (n, h, s) = (tokens.len(), base.hidden, base.streams);
-        let (module, kv_weight, gate) = (&w.module, &w.kv, &w.gate);
-        let width: usize = hash.heads() * dim;
-        let mut rows: Vec<f32> = vec![0.0; n * width];
         let mut history: Vec<u32> = recent.to_vec();
-        for (t, token) in tokens.iter().enumerate() {
-            for (k, row) in hash.rows(*module, *token, &history).into_iter().enumerate() {
-                table.decode_row(row as usize, &mut rows[t * width + k * dim..t * width + (k + 1) * dim]);
+        let mut rows: Vec<u32> = Vec::with_capacity(n * hash.heads());
+        for token in tokens {
+            for row in hash.rows(w.module, *token, &history) {
+                rows.push(u32::try_from(row).map_err(|_| EngineError::Invalid("Engram table row".into()))?);
             }
             history.push(*token);
         }
-        let mut kv: B::Tensor = b.zeros(n * (s + 1) * h)?;
-        b.matmuls(&b.tensor(&rows)?, n, &mut [(kv_weight, &mut kv)])?;
-        let kv: Vec<f32> = b.read(&kv)?;
-        let mut streams: Vec<f32> = b.read(residual)?;
-        for t in 0..n {
-            let value: &[f32] = &kv[(t * (s + 1) + s) * h..(t * (s + 1) + s + 1) * h];
-            for st in 0..s {
-                let key: &[f32] = &kv[(t * (s + 1) + st) * h..][..h];
-                let x: &mut [f32] = &mut streams[(t * s + st) * h..][..h];
-                let (kx, kk) = (Ops::rms_scale(x, base.eps), Ops::rms_scale(key, base.eps));
-                let dot: f32 = x
-                    .iter()
-                    .zip(key)
-                    .zip(&gate[st * h..(st + 1) * h])
-                    .map(|((a, k), g)| a * kx * k * kk * g)
-                    .sum::<f32>()
-                    / (h as f32).sqrt();
-                // copysign: sign(0) = +1 here (llama.cpp's step of -dot).
-                let signed: f32 = if dot < 0.0 { -1.0 } else { 1.0 } * dot.abs().max(1e-6).sqrt();
-                let g: f32 = Ops::sigmoid(signed);
-                Ops::axpy(x, g, value);
-            }
-        }
-        *residual = b.tensor(&streams)?;
-        Ok(())
+        // (The rows of a token's heads together are what is projected.)
+        debug_assert_eq!(*dim, table.columns);
+        let rows = b.embeddings(table, &rows, 1)?;
+        // For each token a key for every stream, then the value.
+        let mut kv: Tensor = b.output(n * (s + 1) * h)?;
+        b.matmuls(&rows, n, &mut [(&w.kv, &mut kv)])?;
+        let (mut key, mut value) = (b.output(n * s * h)?, b.output(n * h)?);
+        b.copy_columns(&kv, (s + 1) * h, 0, &mut key, s * h, 0, n, s * h)?;
+        b.copy_columns(&kv, (s + 1) * h, s * h, &mut value, h, 0, n, h)?;
+        Ok(b.add_gated(residual, [&key, &value, &w.gate], [n, s, h], base.eps)?)
     }
 
-    fn feed_forward(&self, layer: &Layer<B>, x: &B::Tensor, n: usize) -> Result<B::Tensor, EngineError> {
+    fn feed_forward(&self, layer: &Layer, x: &Tensor, n: usize) -> Result<Tensor, EngineError> {
         let base: &DeepSeek4Config = &self.config.base;
-        let b: &B = &self.backend;
-        let mut logits: B::Tensor = b.zeros(n * base.experts)?;
+        let b: &Backend = &self.backend;
+        let mut logits: Tensor = b.zeros(n * base.experts)?;
         b.matmuls(x, n, &mut [(&layer.router, &mut logits)])?;
-        let mut y: B::Tensor = b.zeros(n * base.hidden)?;
-        let experts: &B::Experts = layer.experts.as_ref().expect("experts are placed at load");
-        let shared: SharedExpert<'_, B> = SharedExpert {
+        let mut y: Tensor = b.zeros(n * base.hidden)?;
+        let experts: &Experts = layer.experts.as_ref().expect("experts are placed at load");
+        let shared: SharedExpert<'_> = SharedExpert {
             gate: &layer.shared_gate,
             up: &layer.shared_up,
             down: &layer.shared_down,
@@ -511,67 +495,57 @@ impl<B: Backend> DeepSeek41Model<B> {
 }
 
 impl SourceRows {
-    /// Add one token's compressor projections (at `position`); compress a
-    /// complete block into a row `[key | index key]`.
-    #[allow(clippy::too_many_arguments)]
-    fn push(
+    /// Add the compressor projections of `n` tokens from `start` on, and make the
+    /// rows and keys of the blocks they complete.
+    fn append(
         &mut self,
-        kv: &[f32],
-        score: Option<&[f32]>,
-        position: usize,
-        ratio: usize,
-        w: &SourceWeightsHost<'_>,
-        kernels: &HostKernels,
-    ) {
-        let d: usize = kv.len();
-        self.pending_kv.extend_from_slice(kv);
-        match score {
-            Some(s) => self.pending_score.extend_from_slice(s),
-            None => self.pending_score.extend(std::iter::repeat_n(0.0, d)),
-        }
-        if !(position + 1).is_multiple_of(ratio) {
-            return;
-        }
-        let mut key: Vec<f32> = (0..d)
-            .map(|c| {
-                let max: f32 = (0..ratio).map(|j| self.pending_score[j * d + c]).fold(f32::NEG_INFINITY, f32::max);
-                let weights: Vec<f32> = (0..ratio).map(|j| (self.pending_score[j * d + c] - max).exp()).collect();
-                let total: f32 = weights.iter().sum();
-                (0..ratio).map(|j| self.pending_kv[j * d + c] * weights[j]).sum::<f32>() / total
-            })
-            .collect();
-        self.pending_kv.clear();
-        self.pending_score.clear();
-        Ops::rms_norm_in_place(&mut key, w.norm, w.eps);
-        let mut index: Vec<f32> = vec![0.0; w.index_key.rows];
-        kernels.matmul(w.index_key, &key, 1, &mut index);
-        Ops::rms_norm_in_place(&mut index, w.index_norm, w.eps);
-        let first: usize = position + 1 - ratio;
-        w.index_rope.apply(&mut index, first);
-        w.rope.apply(&mut key, first);
-        self.rows.extend(key.iter().chain(&index).map(|v| f16::from_f32(*v)));
+        m: &DeepSeek41Model,
+        layer: &Layer,
+        w: &SourceWeights,
+        x: &Tensor,
+        [n, start, ratio]: [usize; 3],
+    ) -> Result<(), EngineError> {
+        let (b, base) = (&m.backend, &m.config.base);
+        let (d, id) = (base.head_dim, base.indexer_dim);
+        let mut kv: Tensor = b.output(n * d)?;
+        let mut scores: Option<Tensor> = w.gate.as_ref().map(|_| b.output(n * d)).transpose()?;
+        let mut products = vec![(&w.kv, &mut kv)];
+        products.extend(w.gate.as_ref().zip(scores.as_mut()));
+        b.matmuls(x, n, &mut products)?;
+        let Some((mut rows, count)) = b.compress(&mut self.state, &kv, scores.as_ref(), None, n)? else {
+            return Ok(());
+        };
+        // Both rotate to the first position of the block, the key for the index
+        // before it is rotated itself.
+        let turn = |rope| Some(HeadRope { step: ratio, ..HeadRope::from(rope, start / ratio * ratio) });
+        b.heads(&mut rows, single_heads(count, d), HeadNorm::Weighted(&w.norm, base.eps), None)?;
+        let mut keys: Tensor = b.output(count * id)?;
+        b.matmuls(&rows, count, &mut [(&w.index_key, &mut keys)])?;
+        let norm = HeadNorm::Weighted(&w.index_norm, base.eps);
+        b.heads(&mut keys, single_heads(count, id), norm, turn(&layer.index_rope))?;
+        b.heads(&mut rows, single_heads(count, d), HeadNorm::None, turn(&layer.rope))?;
+        b.append_rows(&mut self.rows, &rows, count)?;
+        Ok(b.append_keys(&mut self.keys, &keys, count)?)
     }
 }
 
-/// What [`SourceRows::push`] needs of a source's weights.
-struct SourceWeightsHost<'a> {
-    norm: &'a [f32],
-    index_key: &'a Matrix,
-    index_norm: &'a [f32],
-    eps: f32,
-    rope: &'a Rope,
-    index_rope: &'a Rope,
-}
-
-impl<B: Backend> Model for DeepSeek41Model<B> {
+impl Model for DeepSeek41Model {
     fn info(&self) -> &ModelInfo {
         &self.info
     }
 
     fn new_sequence(self: Arc<Self>, capacity: usize) -> Result<Box<dyn Sequence>, EngineError> {
-        let windows: Vec<LatentCache> =
-            self.layers.iter().map(|l| LatentCache::new(&l.window, capacity)).collect::<Result<_, _>>()?;
-        let sources: Vec<SourceRows> = vec![SourceRows::default(); self.layers.len()];
+        let (b, base) = (&self.backend, &self.config.base);
+        let (d, id) = (base.head_dim, base.indexer_dim);
+        let windows: Vec<Window> = self.layers.iter().map(|_| Window::new(b, d)).collect::<Result<_, _>>()?;
+        let source = |(layer, ratio): (&Layer, &usize)| -> Result<Option<SourceRows>, EngineError> {
+            if layer.source.is_none() {
+                return Ok(None);
+            }
+            let state = Compressor::new(Compression { ratio: *ratio, dim: d, overlaps: false });
+            Ok(Some(SourceRows { state, rows: b.row_cache(d)?, keys: b.key_cache(id)? }))
+        };
+        let sources = self.layers.iter().zip(&base.compress_ratios).map(source).collect::<Result<_, _>>()?;
         Ok(Box::new(DeepSeek41Sequence {
             model: self,
             windows,
@@ -585,7 +559,7 @@ impl<B: Backend> Model for DeepSeek41Model<B> {
     }
 }
 
-impl<B: Backend> Sequence for DeepSeek41Sequence<B> {
+impl Sequence for DeepSeek41Sequence {
     fn len(&self) -> usize {
         self.length
     }
@@ -600,8 +574,16 @@ impl<B: Backend> Sequence for DeepSeek41Sequence<B> {
         }
         Ok(Box::new(DeepSeek41Sequence {
             model: Arc::clone(&self.model),
-            windows: self.windows.clone(),
-            sources: self.sources.clone(),
+            windows: self.windows.iter().map(Window::fork).collect(),
+            sources: self
+                .sources
+                .iter()
+                .map(|source| -> Result<Option<SourceRows>, EngineError> {
+                    let Some(SourceRows { state, rows, keys }) = source else { return Ok(None) };
+                    let state = self.model.backend.copy_compressor(state)?;
+                    Ok(Some(SourceRows { state, rows: rows.fork(), keys: keys.fork() }))
+                })
+                .collect::<Result<_, _>>()?,
             recent: self.recent.clone(),
             length: self.length,
             capacity: self.capacity,
@@ -629,7 +611,7 @@ impl<B: Backend> Sequence for DeepSeek41Sequence<B> {
     }
 }
 
-impl<B: Backend> DeepSeek41Sequence<B> {
+impl DeepSeek41Sequence {
     fn consume(&mut self, tokens: &[u32], output: LogitRows<'_>) -> Result<Vec<Vec<f32>>, EngineError> {
         if self.broken {
             return Err(EngineError::Invalid("the sequence failed earlier and cannot continue".into()));
@@ -646,42 +628,40 @@ impl<B: Backend> DeepSeek41Sequence<B> {
 /// `pre`, `post` and `comb` of `n` tokens (host values).
 type HyperWeightsHost = (Vec<f32>, Vec<f32>, Vec<f32>);
 
-/// Per token, the compressed rows a layer chose (indices into its source's rows).
-type Choices = Vec<Vec<usize>>;
-
-impl<B: Backend> DeepSeek41Sequence<B> {
+impl DeepSeek41Sequence {
     /// Consume the tokens and project just the requested rows.
     fn run(&mut self, tokens: &[u32], output: LogitRows<'_>) -> Result<Vec<Vec<f32>>, EngineError> {
-        let m: Arc<DeepSeek41Model<B>> = Arc::clone(&self.model);
+        let m: Arc<DeepSeek41Model> = Arc::clone(&self.model);
         let c: &DeepSeek41Config = &m.config;
         let base: &DeepSeek4Config = &c.base;
-        let b: &B = &m.backend;
+        let b: &Backend = &m.backend;
         let n = crate::model::check_batch(tokens, self.length, self.capacity, base.vocabulary)?;
         let (h, s) = (base.hidden, base.streams);
-        let wide = crate::model::embeddings(b.host_kernels(), &m.embedding, tokens, s)?;
-        let mut residual = b.tensor_owned(wide)?;
+        let mut residual = b.embeddings(&m.embedding, tokens, s)?;
         self.states_touched = true;
         let start: usize = self.length;
         let mut pre_previous: Option<Vec<f32>> = None;
-        let mut choices: Vec<Option<Choices>> = vec![None; m.layers.len()];
-        let mut candidates: Option<Vec<Vec<usize>>> = None;
+        // The rows that each index source chose, and the blocks of rows that later
+        // ones choose from.
+        let mut choices: Vec<Option<BlockSelection>> = m.layers.iter().map(|_| None).collect();
+        let mut candidates: Option<BlockSelection> = None;
         for (i, layer) in m.layers.iter().enumerate() {
             if let Some(e) = &layer.engram {
                 m.engram(e, &mut residual, tokens, &self.recent)?;
             }
             let (attention_pre, post, comb) = m.mixes(&layer.attention_hyper, &residual, n)?;
-            let x: B::Tensor = m.read_streams(&residual, pre_previous.as_deref(), n)?;
-            let mut normed: B::Tensor = b.zeros(n * h)?;
+            let x: Tensor = m.read_streams(&residual, pre_previous.as_deref(), n)?;
+            let mut normed: Tensor = b.zeros(n * h)?;
             b.rms_norm(&x, &layer.norm, base.eps, &mut normed)?;
-            let a: B::Tensor = self.attention(&m, i, &normed, n, start, &mut choices, &mut candidates)?;
-            let mut next: B::Tensor = b.zeros(n * s * h)?;
+            let a: Tensor = self.attention(&m, i, &normed, n, start, &mut choices, &mut candidates)?;
+            let mut next: Tensor = b.zeros(n * s * h)?;
             b.stream_post(&a, &residual, &b.tensor(&post)?, &b.tensor(&comb)?, n, s, &mut next)?;
             residual = next;
             let (ffn_pre, post, comb) = m.mixes(&layer.ffn_hyper, &residual, n)?;
-            let x: B::Tensor = m.read_streams(&residual, Some(&attention_pre), n)?;
+            let x: Tensor = m.read_streams(&residual, Some(&attention_pre), n)?;
             b.rms_norm(&x, &layer.ffn_norm, base.eps, &mut normed)?;
-            let f: B::Tensor = m.feed_forward(layer, &normed, n)?;
-            let mut next: B::Tensor = b.zeros(n * s * h)?;
+            let f: Tensor = m.feed_forward(layer, &normed, n)?;
+            let mut next: Tensor = b.zeros(n * s * h)?;
             b.stream_post(&f, &residual, &b.tensor(&post)?, &b.tensor(&comb)?, n, s, &mut next)?;
             residual = next;
             pre_previous = Some(ffn_pre);
@@ -699,10 +679,10 @@ impl<B: Backend> DeepSeek41Sequence<B> {
         let first = n - rows;
         let last = if first == 0 { residual } else { b.slice(&residual, first * s * h, rows * s * h)? };
         let pre: Vec<f32> = pre_previous.expect("a model has layers")[first * s..n * s].to_vec();
-        let x: B::Tensor = m.read_streams(&last, Some(&pre), rows)?;
-        let mut normed: B::Tensor = b.zeros(rows * h)?;
+        let x: Tensor = m.read_streams(&last, Some(&pre), rows)?;
+        let mut normed: Tensor = b.zeros(rows * h)?;
         b.rms_norm(&x, &m.output_norm, base.eps, &mut normed)?;
-        let mut logits: B::Tensor = b.zeros(rows * base.vocabulary)?;
+        let mut logits: Tensor = b.zeros(rows * base.vocabulary)?;
         b.matmuls(&normed, rows, &mut [(&m.output, &mut logits)])?;
         output.finish(b, logits, base.vocabulary)
     }
@@ -710,204 +690,76 @@ impl<B: Backend> DeepSeek41Sequence<B> {
     #[allow(clippy::too_many_arguments)]
     fn attention(
         &mut self,
-        m: &DeepSeek41Model<B>,
+        m: &DeepSeek41Model,
         i: usize,
-        x: &B::Tensor,
+        x: &Tensor,
         n: usize,
         start: usize,
-        choices: &mut [Option<Choices>],
-        candidates: &mut Option<Vec<Vec<usize>>>,
-    ) -> Result<B::Tensor, EngineError> {
+        choices: &mut [Option<BlockSelection>],
+        candidates: &mut Option<BlockSelection>,
+    ) -> Result<Tensor, EngineError> {
         let c: &DeepSeek41Config = &m.config;
         let base: &DeepSeek4Config = &c.base;
-        let b: &B = &m.backend;
-        let layer: &Layer<B> = &m.layers[i];
-        let kernels: &HostKernels = b.host_kernels();
-        let (h, d, heads) = (base.hidden, base.head_dim, base.heads);
+        let b: &Backend = &m.backend;
+        let layer: &Layer = &m.layers[i];
+        let (d, heads) = (base.head_dim, base.heads);
         let ratio: usize = base.compress_ratios[i];
-        let mut q_low: B::Tensor = b.zeros(n * base.q_rank)?;
-        let mut keys: B::Tensor = b.zeros(n * d)?;
+        let mut q_low: Tensor = b.zeros(n * base.q_rank)?;
+        let mut keys: Tensor = b.zeros(n * d)?;
         b.matmuls(x, n, &mut [(&layer.q_a, &mut q_low), (&layer.kv, &mut keys)])?;
-        let mut q_normed: B::Tensor = b.zeros(n * base.q_rank)?;
+        let mut q_normed: Tensor = b.zeros(n * base.q_rank)?;
         b.rms_norm(&q_low, &layer.q_a_norm, base.eps, &mut q_normed)?;
-        let mut queries: B::Tensor = b.zeros(n * heads * d)?;
+        let mut queries: Tensor = b.zeros(n * heads * d)?;
         b.matmuls(&q_normed, n, &mut [(&layer.q_b, &mut queries)])?;
-        let rope = |inverse: bool| Some(HeadRope { rope: &layer.rope, start, inverse });
+        let rope = HeadRope::from(&layer.rope, start);
         let q_layout: HeadLayout = HeadLayout { n, heads, row: heads * d, stride: d, offset: 0, width: d };
-        b.heads(&mut queries, q_layout, HeadNorm::None, rope(false))?;
-        let k_layout: HeadLayout = HeadLayout { n, heads: 1, row: d, stride: d, offset: 0, width: d };
-        b.heads(&mut keys, k_layout, HeadNorm::Weighted(&layer.kv_norm, base.eps), rope(false))?;
+        b.heads(&mut queries, q_layout, HeadNorm::None, Some(rope))?;
+        b.heads(&mut keys, single_heads(n, d), HeadNorm::Weighted(&layer.kv_norm, base.eps), Some(rope))?;
+        self.windows[i].append(b, &keys, n, base.window)?;
         // A source compresses this call's tokens first.
-        if let Some(sw) = &layer.source {
-            let mut kv: B::Tensor = b.zeros(n * d)?;
-            let mut gate: B::Tensor = b.zeros(n * d)?;
-            match &sw.gate {
-                Some(g) => b.matmuls(x, n, &mut [(&sw.kv, &mut kv), (g, &mut gate)])?,
-                None => b.matmuls(x, n, &mut [(&sw.kv, &mut kv)])?,
-            }
-            let kv: Vec<f32> = b.read(&kv)?;
-            let gate: Option<Vec<f32>> = if sw.gate.is_some() { Some(b.read(&gate)?) } else { None };
-            let host: SourceWeightsHost<'_> = SourceWeightsHost {
-                norm: &sw.norm,
-                index_key: &sw.index_key,
-                index_norm: &sw.index_norm,
-                eps: base.eps,
-                rope: &layer.rope,
-                index_rope: &layer.index_rope,
-            };
-            for t in 0..n {
-                let score: Option<&[f32]> = gate.as_ref().map(|g| &g[t * d..(t + 1) * d]);
-                self.sources[i].push(&kv[t * d..(t + 1) * d], score, start + t, ratio, &host, kernels);
-            }
+        if let (Some(weights), Some(source)) = (&layer.source, &mut self.sources[i]) {
+            source.append(m, layer, weights, x, [n, start, ratio])?;
         }
         // An index source chooses rows for itself and the layers after it.
-        if let Some(iw) = &layer.index {
-            let (ih, id) = (base.indexer_heads, base.indexer_dim);
-            let mut iq: B::Tensor = b.zeros(n * ih * id)?;
-            b.matmuls(&q_normed, n, &mut [(&iw.query, &mut iq)])?;
-            let layout: HeadLayout = HeadLayout { n, heads: ih, row: ih * id, stride: id, offset: 0, width: id };
-            b.heads(
-                &mut iq,
-                layout,
-                HeadNorm::None,
-                Some(HeadRope { rope: &layer.index_rope, start, inverse: false }),
-            )?;
-            let mut weights: B::Tensor = b.zeros(n * ih)?;
-            b.matmuls(x, n, &mut [(&iw.weights, &mut weights)])?;
-            b.activate(&mut weights, 1.0 / ((id * ih) as f32).sqrt(), Activation::Identity)?;
-            let (iq, weights) = (b.read(&iq)?, b.read(&weights)?);
-            let source: usize = c.kv_source[i].expect("an index source compresses");
-            let rows: &[f16] = &self.sources[source].rows;
-            let stride: usize = d + id;
-            let restrict: Option<(&[Vec<usize>], usize)> = match c.candidates {
-                Some((cs, _, size)) if cs < i => {
-                    Some((candidates.as_deref().expect("the candidate source ran before"), size))
+        if let Some(weights) = &layer.index {
+            let (heads, dim) = (base.indexer_heads, base.indexer_dim);
+            let mut queries: Tensor = b.output(n * heads * dim)?;
+            b.matmuls(&q_normed, n, &mut [(&weights.query, &mut queries)])?;
+            let layout = HeadLayout { n, heads, row: heads * dim, stride: dim, offset: 0, width: dim };
+            b.heads(&mut queries, layout, HeadNorm::None, Some(HeadRope::from(&layer.index_rope, start)))?;
+            let mut of_heads: Tensor = b.output(n * heads)?;
+            b.matmuls(x, n, &mut [(&weights.weights, &mut of_heads)])?;
+            let source = c.kv_source[i].and_then(|source| self.sources[source].as_mut());
+            let keys = &mut source.expect("an index source compresses").keys;
+            // Later index sources choose among the candidate blocks only.
+            let groups = match c.candidates {
+                Some((source, top, size)) if source == i => KeyGroups::Choose { size, top },
+                Some((source, _, size)) if source < i => {
+                    KeyGroups::Among { size, groups: candidates.as_ref().expect("the candidate source ran before") }
                 }
-                _ => None,
+                _ => KeyGroups::None,
             };
-            let pick: Option<(usize, usize)> = match c.candidates {
-                Some((cs, top_blocks, size)) if cs == i => Some((top_blocks, size)),
-                _ => None,
-            };
-            // Each token's choice on its own: in parallel.
-            let chosen: Vec<(Vec<usize>, Vec<usize>)> = kernels.install(|| {
-                (0..n)
-                    .into_par_iter()
-                    .map_init(
-                        || vec![0.0; id],
-                        |decoded, t| {
-                            let visible: usize = (start + t + 1) / ratio;
-                            let q: &[f32] = &iq[t * ih * id..(t + 1) * ih * id];
-                            let w: &[f32] = &weights[t * ih..(t + 1) * ih];
-                            let mut score = |r: usize| {
-                                let key: &[f16] = &rows[r * stride + d..(r + 1) * stride];
-                                key.convert_to_f32_slice(decoded);
-                                q.chunks_exact(id)
-                                    .zip(w)
-                                    .map(|(qh, wh)| kernels.dot().f32(qh, decoded).max(0.0) * wh)
-                                    .sum::<f32>()
-                            };
-                            if let Some((blocks, size)) = restrict {
-                                // Later index sources score only the candidate
-                                // blocks, not every row of the entire context.
-                                let scores = blocks[t]
-                                    .iter()
-                                    .flat_map(|b| b * size..((b + 1) * size).min(visible))
-                                    .map(|r| (r, score(r)));
-                                return (Top::best_indexed(scores, base.indexer_top_k), Vec::new());
-                            }
-                            let scores: Vec<f32> = (0..visible).map(score).collect();
-                            let blocks: Vec<usize> = match pick {
-                                Some((top_blocks, size)) => {
-                                    let count: usize = visible.div_ceil(size);
-                                    let mut best: Vec<f32> = (0..count)
-                                        .map(|k| {
-                                            scores[k * size..((k + 1) * size).min(visible)]
-                                                .iter()
-                                                .copied()
-                                                .fold(f32::NEG_INFINITY, f32::max)
-                                        })
-                                        .collect();
-                                    if visible > 0 {
-                                        best[(visible - 1) / size] += 1e30;
-                                    }
-                                    Top::best(&best, top_blocks)
-                                }
-                                None => Vec::new(),
-                            };
-                            (Top::best(&scores, base.indexer_top_k), blocks)
-                        },
-                    )
-                    .collect()
-            });
-            let (lists, kept_blocks): (Choices, Vec<Vec<usize>>) = chosen.into_iter().unzip();
-            if pick.is_some() {
-                *candidates = Some(kept_blocks);
+            let (queries, weights, top) = (&queries, Some(&of_heads), base.indexer_top_k);
+            let choice = KeyChoice { queries, weights, n, start, heads, per_key: ratio, top };
+            let (chosen, blocks) = b.select(keys, &choice, groups)?;
+            choices[i] = Some(chosen);
+            if blocks.is_some() {
+                *candidates = blocks;
             }
-            choices[i] = Some(lists);
         }
-        let queries: Vec<f32> = b.read(&queries)?;
-        let keys: Vec<f32> = b.read(&keys)?;
-        let source_rows: Option<&[f16]> = c.kv_source[i].map(|s| self.sources[s].rows.as_slice());
-        let lists: Option<&Choices> = c.index_source[i].and_then(|s| choices[s].as_ref());
-        let stride: usize = d + base.indexer_dim;
-        let extra = |t: usize| -> Vec<&[f16]> {
-            match (source_rows, lists) {
-                (Some(rows), Some(lists)) => lists[t].iter().map(|r| &rows[r * stride..r * stride + d]).collect(),
-                _ => Vec::new(),
-            }
-        };
-        let out: Vec<f32> = self.windows[i].forward_with(&layer.window, start, &queries, &keys, &extra, kernels)?;
-        let mut out: B::Tensor = b.tensor(&out)?;
-        b.heads(&mut out, q_layout, HeadNorm::None, rope(true))?;
-        let group: usize = heads * d / base.output_groups;
-        let rank: usize = base.output_rank;
-        let mut low: B::Tensor = b.zeros(n * base.output_groups * rank)?;
-        let mut part: B::Tensor = b.zeros(n * group)?;
-        let mut projected: B::Tensor = b.zeros(n * rank)?;
-        for (g, weight) in layer.output_a.iter().enumerate() {
-            b.copy_columns(&out, heads * d, g * group, &mut part, group, 0, n, group)?;
-            b.matmuls(&part, n, &mut [(weight, &mut projected)])?;
-            b.copy_columns(&projected, rank, 0, &mut low, base.output_groups * rank, g * rank, n, rank)?;
+        let window = base.window;
+        let recent = &mut self.windows[i].rows;
+        let mut sources = vec![AttentionSource { cache: recent, per_row: 1, window, selection: None, tails: false }];
+        let source = c.kv_source[i].and_then(|source| self.sources[source].as_mut());
+        let selection = c.index_source[i].and_then(|source| choices[source].as_ref());
+        if let (Some(source), Some(_)) = (source, selection) {
+            let (cache, window) = (&mut source.rows, usize::MAX);
+            sources.push(AttentionSource { cache, per_row: ratio, window, selection, tails: false });
         }
-        let mut y: B::Tensor = b.zeros(n * h)?;
-        b.matmuls(&low, n, &mut [(&layer.output_b, &mut y)])?;
-        Ok(y)
-    }
-}
-
-/// Choosing the best entries.
-struct Top;
-
-impl Top {
-    /// Like best, when the score space contains only an explicit subset of
-    /// indices. The result is independent of the enumeration order.
-    fn best_indexed(scores: impl Iterator<Item = (usize, f32)>, k: usize) -> Vec<usize> {
-        if k == 0 {
-            return Vec::new();
-        }
-        let mut order: Vec<(usize, f32)> = scores.filter(|(_, score)| *score > f32::NEG_INFINITY).collect();
-        if order.len() > k {
-            order.select_nth_unstable_by(k - 1, |(a, x), (b, y)| y.total_cmp(x).then(a.cmp(b)));
-            order.truncate(k);
-        }
-        let mut indices: Vec<usize> = order.into_iter().map(|(i, _)| i).collect();
-        indices.sort_unstable();
-        indices
-    }
-
-    /// The indices of at most `k` finite scores, best first broken by lower
-    /// index, returned in increasing order.
-    fn best(scores: &[f32], k: usize) -> Vec<usize> {
-        let mut order: Vec<usize> = (0..scores.len()).filter(|i| scores[*i] > f32::NEG_INFINITY).collect();
-        if k == 0 {
-            return Vec::new();
-        }
-        if order.len() > k {
-            order.select_nth_unstable_by(k - 1, |a, b| scores[*b].total_cmp(&scores[*a]).then(a.cmp(b)));
-            order.truncate(k);
-        }
-        order.sort_unstable();
-        order
+        let shape = AttentionShape { n, start, heads, kv_heads: 1, head_dim: d };
+        let mut out: Tensor = b.output(n * heads * d)?;
+        b.attention(&queries, Some(&layer.sinks), shape, &mut sources, &mut out)?;
+        b.heads(&mut out, q_layout, HeadNorm::None, Some(rope.undone()))?;
+        project_groups(b, &out, n, &layer.output_a, base.output_rank, (&layer.output_b, base.hidden))
     }
 }

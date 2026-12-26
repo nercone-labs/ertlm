@@ -6,7 +6,7 @@ use crate::lock::Locked;
 
 /// The calls of every operation and their time. Printed when dropped.
 #[derive(Default)]
-pub(super) struct Profile {
+pub(crate) struct Profile {
     table: Mutex<HashMap<&'static str, (u64, Duration)>>,
 }
 

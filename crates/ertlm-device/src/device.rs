@@ -32,6 +32,8 @@ pub struct Device {
     pub(crate) stream: Mutex<Stream>,
     /// Host memory that downloads go through.
     pub(crate) results: Mutex<Option<HostMemory>>,
+    /// The codebooks of some element types, once one is used.
+    pub(crate) grids: Mutex<Option<Buffer<u32>>>,
     /// See [`Device::unused`].
     pub(crate) unused: Mutex<Option<Buffer<f32>>>,
     pub(crate) imported: Mutex<Vec<Weak<ImportedRange>>>,
@@ -54,6 +56,12 @@ pub struct DeviceSettings {
     /// to compile and do not keep them themselves (HIP). `None` writes
     /// nothing.
     pub cache: Option<PathBuf>,
+    /// Never round the inputs of products to eight bits, which processors do
+    /// for a few tokens.
+    pub exact: bool,
+    /// Threads of the processor, if it is the device (`None`: as many as it runs
+    /// at once).
+    pub threads: Option<usize>,
 }
 
 /// Operations not handed to the device yet, and the last that were.
@@ -72,13 +80,12 @@ impl Device {
     /// As many go at once when the device has nothing to do.
     const EAGER: usize = 6;
 
-    /// The GPUs of this machine, the best for general use first. A card can
-    /// appear once for each backend that reaches it. Software renderers are
-    /// left out, and so is the processor (see [`Device::processor`]): the
-    /// kernels written for the host are several times faster there.
+    /// The devices of this machine, the best for general use first and the
+    /// processor last. A card can appear once for each backend that reaches it.
+    /// Software renderers are left out: the processor is faster by itself.
     pub fn list() -> Vec<DeviceInfo> {
         let mut devices = mibri::Device::list();
-        devices.retain(|info| matches!(info.kind, DeviceKind::Discrete | DeviceKind::Integrated));
+        devices.retain(|info| info.kind != DeviceKind::Software);
         devices
     }
 
@@ -89,10 +96,15 @@ impl Device {
         devices
     }
 
-    /// The processor as a device, on which every kernel runs too (feature
-    /// `cpu`): what a machine without a GPU tests them with.
+    /// The processor, unless it lacks the vector instructions that Mibri needs.
     pub fn processor() -> Option<DeviceInfo> {
         mibri::Device::list().into_iter().find(|info| info.backend == BackendKind::CPU)
+    }
+
+    /// The threads that the processor computes with if nobody says: one for each
+    /// core.
+    pub fn usual_threads() -> usize {
+        DeviceOptions::usual_threads()
     }
 
     /// Open a device. It never takes more of the memory than is free (see
@@ -100,12 +112,17 @@ impl Device {
     /// host.
     pub fn open(info: &DeviceInfo, settings: DeviceSettings) -> Result<Arc<Device>, DeviceError> {
         let program_cache = settings.cache.map(FileCache::open).transpose()?;
-        let options = DeviceOptions { memory_block: Device::BLOCK as u64, program_cache, ..DeviceOptions::default() };
+        let options = DeviceOptions {
+            threads: settings.threads,
+            memory_block: Device::BLOCK as u64,
+            program_cache,
+            ..DeviceOptions::default()
+        };
         let driver = mibri::Device::open(info, options)?;
         let copies = driver.queue(QueueKind::Copy)?;
         let memory = usize::try_from(info.memory).unwrap_or(usize::MAX);
         Ok(Arc::new(Device {
-            plan: ProductPlan::new(&driver),
+            plan: ProductPlan::new(&driver, settings.exact),
             driver,
             copies,
             copying: Mutex::default(),
@@ -115,6 +132,7 @@ impl Device {
             staging: Mutex::default(),
             stream: Mutex::default(),
             results: Mutex::default(),
+            grids: Mutex::default(),
             unused: Mutex::default(),
             imported: Mutex::default(),
             reclaim: Mutex::default(),
@@ -132,6 +150,15 @@ impl Device {
     /// use. Without them those run on its general arithmetic, slower.
     pub fn matrix_cores(&self) -> bool {
         self.plan.tile.is_some()
+    }
+
+    pub fn is_processor(&self) -> bool {
+        self.info().backend == BackendKind::CPU
+    }
+
+    /// Whether the inputs of products are never rounded to eight bits.
+    pub fn is_exact(&self) -> bool {
+        !self.plan.codes_inputs()
     }
 
     /// The data of a mutex, also after a panic of another thread: what is

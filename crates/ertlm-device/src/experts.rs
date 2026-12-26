@@ -1,19 +1,21 @@
 //! Mixtures of experts: routing, the routed experts, and their sum.
 
 use std::collections::HashSet;
+use std::ops::Range;
 use std::sync::Arc;
 
+use ertlm_quant::GGMLType;
 use mibri::kernel::{Expr, Float, Vector};
 use mibri::prelude::*;
 use mibri::{Access, Buffer, half};
 
-use crate::blocks::{BlockFormat, Bytes};
+use crate::blocks::{BlockFormat, Bytes, Share};
 use crate::device::Device;
 use crate::error::{DeviceError, Size};
 use crate::memory::DeviceBuffer;
-use crate::products::{FewProducts, ProductPlan, ProductShape, products_of_tile};
+use crate::products::{FewProducts, FewRows, ProductPlan, ProductShape, products_of_tile};
 use crate::rows::Activations;
-use crate::shapes::Gating;
+use crate::shapes::{ExpertGate, Gating};
 
 /// The sizes and element types shared by the experts of
 /// [`Device::moe_experts`]: gate and up are `ff` rows of `hidden` values, down
@@ -22,11 +24,12 @@ use crate::shapes::Gating;
 pub struct ExpertShape {
     pub hidden: usize,
     pub ff: usize,
-    pub gate_type: u32,
-    pub down_type: u32,
+    pub gate_type: GGMLType,
+    pub down_type: GGMLType,
 }
 
-/// An expert's three matrices, which may share a buffer.
+/// An expert's three matrices, which may share a buffer. Without a gate that
+/// is the same as `up`.
 #[derive(Clone, Copy)]
 pub struct ExpertWeights<'a> {
     pub gate: &'a DeviceBuffer,
@@ -59,6 +62,9 @@ pub struct ExpertRouting<'a> {
     pub scale: f32,
     /// `experts` values, or none.
     pub bias: Option<&'a DeviceBuffer>,
+    /// Whether the bias is added to the logits, by which the experts are then
+    /// chosen, instead of to the scores.
+    pub bias_on_logits: bool,
 }
 
 /// Routes made on the device: per token `top_k` experts and their weights, best
@@ -139,12 +145,16 @@ struct ExpertLayout {
 
 impl ExpertLayout {
     fn new(shape: ExpertShape) -> Result<ExpertLayout, DeviceError> {
-        let (gate, down) = (BlockFormat::from_id(shape.gate_type)?, BlockFormat::from_id(shape.down_type)?);
+        let (gate, down) = (BlockFormat::try_from(shape.gate_type)?, BlockFormat::try_from(shape.down_type)?);
         if !shape.hidden.is_multiple_of(32) || !shape.ff.is_multiple_of(32) {
             return Err(DeviceError::argument("experts: sizes that are not multiples of 32"));
         }
         let row_bytes = [gate.row_bytes(shape.hidden)?, down.row_bytes(shape.ff)?];
         Ok(ExpertLayout { gate, down, row_bytes, hidden: shape.hidden, ff: shape.ff })
+    }
+
+    fn grids(&self, device: &Device) -> Result<Vec<Buffer<u32>>, DeviceError> {
+        [self.gate, self.down].into_iter().map(|format| device.grids(format).map(|(grids, _)| grids)).collect()
     }
 
     /// The addresses of an expert's matrices, checked.
@@ -160,7 +170,8 @@ impl ExpertLayout {
                 return Err(DeviceError::argument("an expert matrix is too small"));
             }
             *address = buffer.address(offset);
-            if !address.is_multiple_of(format.alignment() as u64) {
+            // (Processors load words from any address.)
+            if !device.is_processor() && !address.is_multiple_of(format.alignment() as u64) {
                 return Err(DeviceError::argument("misaligned expert matrix"));
             }
         }
@@ -177,9 +188,9 @@ impl ExpertLayout {
     }
 
     /// Gate and up, and down, as products.
-    fn products(&self, tokens: usize) -> Result<[ProductShape; 2], DeviceError> {
+    fn products(&self, device: &Device, tokens: usize) -> Result<[ProductShape; 2], DeviceError> {
         let [gate_row, down_row] = self.row_bytes;
-        let shape = |rows: usize, columns: usize, row_bytes: usize| -> Result<ProductShape, DeviceError> {
+        let shape = |format: BlockFormat, rows: usize, columns: usize, row_bytes: usize| -> Result<_, DeviceError> {
             Ok(ProductShape {
                 rows: Size::index(rows, "expert rows")?,
                 columns: Size::index(columns, "expert columns")?,
@@ -187,9 +198,10 @@ impl ExpertLayout {
                 tokens: Size::index(tokens, "expert tokens")?,
                 out_at: 0,
                 out_row: Size::index(rows, "expert rows")?,
+                grids: device.grids(format)?.1,
             })
         };
-        Ok([shape(self.ff, self.hidden, gate_row)?, shape(self.hidden, self.ff, down_row)?])
+        Ok([shape(self.gate, self.ff, self.hidden, gate_row)?, shape(self.down, self.hidden, self.ff, down_row)?])
     }
 }
 
@@ -198,6 +210,8 @@ impl ExpertLayout {
 struct Reached<'a> {
     known: HashSet<(u64, usize)>,
     buffers: Vec<&'a Buffer<u8>>,
+    /// The codebooks the matrices' types need.
+    grids: Vec<Buffer<u32>>,
 }
 
 impl<'a> Reached<'a> {
@@ -213,11 +227,14 @@ impl<'a> Reached<'a> {
         for buffer in &self.buffers {
             kernel.uses(buffer, Access::Read);
         }
+        for grids in &self.grids {
+            kernel.uses(grids, Access::Read);
+        }
     }
 }
 
 /// `scratch[slot] = swiglu(gate x[rows[slot]], up x[rows[slot]])` for the
-/// tiles of at most `N` slots: one tile along y, groups of `share` lanes a
+/// tiles of at most `N` slots: one tile along y, groups of `lanes` lanes a
 /// row of the matrices.
 #[kernel(workgroup = 128)]
 fn few_gate_up<const N: usize>(
@@ -228,35 +245,38 @@ fn few_gate_up<const N: usize>(
     shape: ProductShape,
     limit: f32,
     scratch: &mut [f32],
+    #[constant] gated: bool,
     #[constant] format: BlockFormat,
-    #[constant] share: u32,
+    #[constant] share: Share,
+    #[constant] lanes: u32,
 ) {
-    let position = Group::id().x * 128 + Local::index();
-    let (row, part) = (position / share, position % share);
+    let (row, part) = host!(FewRows::of(lanes));
     let tile = tiles[Group::id().y];
     // SAFETY: the host made the tables of matrices that it checked.
-    let weights: Vec<Bytes> = (0u32..2)
+    let weights: Vec<Bytes> = host!(u32::from(!gated)..2)
         .map(|matrix| {
             let start = experts.at(tile.expert * 3 + matrix).get();
-            unsafe { Bytes::at(start + row.min(shape.rows - 1) as u64 * shape.row_bytes as u64) }
+            unsafe { Bytes::at(start + row.min(shape.rows - 1) as u64 * shape.row_bytes as u64, shape.grids) }
         })
         .collect();
+    let products = FewProducts::<N>::new(format, shape.columns, share, lanes);
     // Tokens the tile does not have read its first again.
     let starts: [Expr<u32>; N] = std::array::from_fn(|t| {
         let slot =
             Language::lt(host!(t as u32).constant(), tile.count).select::<u32>(tile.first + t as u32, tile.first);
-        rows.at(slot).get() * shape.columns
+        rows.at(slot).get() * products.stride()
     });
-    let products = FewProducts::<N>::new(format, shape.columns, share);
     // SAFETY: as above.
     let sums =
         unsafe { Language::unchecked(|| host!(products.compute(&weights, x, starts, Language::lt(row, shape.rows)))) };
-    let (gates, ups) = host!((sums[0], sums[1]));
+    // (Without a gate both are the same, and only one is used.)
+    let (gates, ups) = host!((sums[0], sums[sums.len() - 1]));
     if part == 0 && row < shape.rows {
         #[unroll]
         for (t, (gate, up)) in (0u32..).zip(gates.0.into_iter().zip(ups.0)) {
             if t < tile.count {
-                scratch[(tile.first + t) * shape.rows + row] = Activations::swiglu(gate, up, limit);
+                scratch[(tile.first + t) * shape.rows + row] =
+                    if gated { Activations::swiglu(gate, up, limit) } else { Activations::clamped_square(up) };
             }
         }
     }
@@ -272,24 +292,25 @@ fn few_down<const N: usize>(
     shape: ProductShape,
     out: &mut [f32],
     #[constant] format: BlockFormat,
-    #[constant] share: u32,
+    #[constant] share: Share,
+    #[constant] lanes: u32,
     #[constant] together: u32,
 ) {
-    let position = Group::id().x * 128 + Local::index();
-    let (first_row, part) = (position / share * together, position % share);
+    let (first_row, part) = host!(FewRows::of(lanes));
+    let first_row = first_row * together;
     let tile = tiles[Group::id().y];
     let start = experts[tile.expert * 3 + 2];
     // SAFETY: the host made the tables of matrices that it checked.
     let weights: Vec<Bytes> = (0..together)
         .map(|r| (first_row + r).min(shape.rows - 1))
-        .map(|row| unsafe { Bytes::at(start + row as u64 * shape.row_bytes as u64) })
+        .map(|row| unsafe { Bytes::at(start + row as u64 * shape.row_bytes as u64, shape.grids) })
         .collect();
+    let products = FewProducts::<N>::new(format, shape.columns, share, lanes);
     let starts: [Expr<u32>; N] = std::array::from_fn(|t| {
         let slot =
             Language::lt(host!(t as u32).constant(), tile.count).select::<u32>(tile.first + t as u32, tile.first);
-        slot * shape.columns
+        slot * products.stride()
     });
-    let products = FewProducts::<N>::new(format, shape.columns, share);
     // SAFETY: as above.
     let sums = unsafe {
         Language::unchecked(|| host!(products.compute(&weights, scratch, starts, Language::lt(first_row, shape.rows))))
@@ -330,6 +351,7 @@ fn many_gate_up<S: Float>(
     shape: ProductShape,
     limit: f32,
     scratch: &mut [f32],
+    #[constant] gated: bool,
     #[constant] format: BlockFormat,
     #[constant] plan: ProductPlan,
 ) {
@@ -338,26 +360,45 @@ fn many_gate_up<S: Float>(
         let tile = tiles[index];
         if is_valid(tile, limits) {
             let gate = tile.expert * 3;
-            let weights = Vector([experts.at(gate).get(), experts.at(gate + 1).get()]);
+            let (gate, up) = (experts.at(gate).get(), experts.at(gate + 1).get());
+            let first_row = Group::id().x * plan.rows();
             // SAFETY: the table holds matrices the host checked, and the
             // input has rows for whole tiles after its last slot.
             unsafe {
                 Language::unchecked(|| {
-                    products_of_tile::<S, 2>(
-                        weights,
-                        shape,
-                        Group::id().x * plan.rows(),
-                        input,
-                        scales,
-                        tile.first,
-                        tile.count,
-                        format,
-                        plan,
-                        plan.depth(32, 2),
-                        |t, row, [gate, up]| {
-                            scratch[(tile.first + t) * shape.rows + row] = Activations::swiglu(gate, up, limit)
-                        },
-                    );
+                    if gated {
+                        products_of_tile::<S, 2>(
+                            Vector([gate, up]),
+                            shape,
+                            first_row,
+                            input,
+                            scales,
+                            tile.first,
+                            tile.count,
+                            format,
+                            plan,
+                            plan.depth(32, 2),
+                            |t, row, [gate, up]| {
+                                scratch[(tile.first + t) * shape.rows + row] = Activations::swiglu(gate, up, limit)
+                            },
+                        );
+                    } else {
+                        products_of_tile::<S, 1>(
+                            Vector([up]),
+                            shape,
+                            first_row,
+                            input,
+                            scales,
+                            tile.first,
+                            tile.count,
+                            format,
+                            plan,
+                            plan.depth(32, 1),
+                            |t, row, [up]| {
+                                scratch[(tile.first + t) * shape.rows + row] = Activations::clamped_square(up)
+                            },
+                        );
+                    }
                 });
             }
         }
@@ -430,6 +471,7 @@ struct RoutingKind {
     normalize: bool,
     has_epsilon: bool,
     has_bias: bool,
+    bias_on_logits: bool,
     /// Weights of a shared expert follow: 1, or the sigmoid of its logits.
     shared: bool,
     shared_logits: bool,
@@ -486,7 +528,7 @@ fn choose_experts(
     let orders: Vec<Place<u32>> = host!(
         own.iter()
             .zip(&exists)
-            .zip(&scores)
+            .zip(if kind.bias_on_logits { &found } else { &scores })
             .map(|((e, exists), score)| {
                 let choice = if kind.has_bias { *score + exists.select::<f32>(bias.at(*e).get(), 0.0) } else { *score };
                 Flow::variable(exists.select::<u32>(choice_order(choice), 0u32))
@@ -681,8 +723,8 @@ impl Device {
         ExpertLayout::new(shape).is_ok()
     }
 
-    /// Routed SwiGLU experts: for each job and each of its tokens `i`,
-    /// `out[targets[i]] = down(swiglu(gate x[rows[i]], up x[rows[i]], limit))`.
+    /// Routed experts: for each job and each of its tokens `i`,
+    /// `out[targets[i]] = expert(x[rows[i]])` (see [`ExpertGate`]).
     /// `x` has `n` rows of `shape.hidden`, `out` has `out_rows`; no output
     /// row may be written twice.
     #[allow(clippy::too_many_arguments)]
@@ -692,7 +734,7 @@ impl Device {
         jobs: &[ExpertJob<'_>],
         x: &DeviceBuffer,
         n: usize,
-        limit: Option<f32>,
+        gate: ExpertGate,
         out: &mut DeviceBuffer,
         out_rows: usize,
     ) -> Result<(), DeviceError> {
@@ -700,10 +742,10 @@ impl Device {
         self.check_f32(x, Size::product(&[n, shape.hidden], "moe_experts")?, "moe_experts input")?;
         self.check_f32(out, Size::product(&[out_rows, shape.hidden], "moe_experts")?, "moe_experts output")?;
         layout.index(n, out_rows)?;
-        let limit = Device::swiglu_limit(limit)?;
+        gate.limit()?;
         let mut written: Vec<bool> = vec![false; out_rows];
         let mut addresses: Vec<u64> = Vec::with_capacity(3 * jobs.len());
-        let mut reached = Reached::default();
+        let mut reached = Reached { grids: layout.grids(self)?, ..Reached::default() };
         for job in jobs {
             addresses.extend(layout.addresses(self, &job.weights)?);
             reached.add(&job.weights);
@@ -728,16 +770,28 @@ impl Device {
             let wanted = || jobs.iter().enumerate().filter(|(_, job)| (job.rows.len() > few) == many);
             let plan = self.expert_plan(wanted().map(|(_, job)| job.rows.len()).sum(), wanted().count());
             let tile = if many { plan.tokens() as usize } else { few };
-            for (e, job) in wanted() {
-                for (some_rows, some_targets) in job.rows.chunks(tile).zip(job.targets.chunks(tile)) {
-                    let first = Size::index(rows.len(), "slots")?;
-                    let count = Size::index(some_rows.len(), "count")?;
-                    tiles.push(ExpertTile { expert: Size::index(e, "expert")?, first, count });
-                    for (row, target) in some_rows.iter().zip(some_targets) {
-                        rows.push(Size::index(*row, "row")?);
-                        targets.push(Size::index(*target, "target")?);
+            // A graphics card computes tiles of all sizes at once, as if they were
+            // of the largest. The processor would only waste time on tokens that
+            // are not there: it takes those of each size after the other.
+            let sizes = if many || !self.is_processor() { vec![tile] } else { Device::halves(tile) };
+            let mut starts = vec![0];
+            for size in &sizes {
+                for (e, job) in wanted() {
+                    let count = job.rows.len();
+                    let done = if *size == tile { 0 } else { count - count % (size * 2) };
+                    let end = if sizes.len() == 1 { count } else { count - count % size };
+                    let (some_rows, some_targets) = (&job.rows[done..end], &job.targets[done..end]);
+                    for (some_rows, some_targets) in some_rows.chunks(*size).zip(some_targets.chunks(*size)) {
+                        let first = Size::index(rows.len(), "slots")?;
+                        let count = Size::index(some_rows.len(), "count")?;
+                        tiles.push(ExpertTile { expert: Size::index(e, "expert")?, first, count });
+                        for (row, target) in some_rows.iter().zip(some_targets) {
+                            rows.push(Size::index(*row, "row")?);
+                            targets.push(Size::index(*target, "target")?);
+                        }
                     }
                 }
+                starts.push(tiles.len());
             }
             if tiles.is_empty() {
                 continue;
@@ -761,9 +815,11 @@ impl Device {
                 plan,
             };
             if many {
-                self.many_experts(&layout, &lists, x, limit, out, count)?;
+                self.many_experts(&layout, &lists, x, gate, out, count)?;
             } else {
-                self.few_experts(&layout, &lists, x, limit, out, most)?;
+                let ranges = starts.windows(2).map(|range| range[0]..range[1]);
+                let sizes: Vec<_> = sizes.iter().map(|size| *size.min(&most)).zip(ranges).collect();
+                self.few_experts(&layout, &lists, (x, n), gate, out, &sizes)?;
             }
         }
         Ok(())
@@ -781,45 +837,85 @@ impl Device {
         self.plan.for_tokens(slots / experts.max(1) / 2)
     }
 
-    /// Tiles of at most `most` tokens each (up to [`Device::expert_tokens`]).
+    /// `size` (a power of two) and its halves down to 1.
+    fn halves(size: usize) -> Vec<usize> {
+        (0..=size.ilog2()).rev().map(|power| 1 << power).collect()
+    }
+
+    /// Tiles of a few tokens each (up to [`Device::expert_tokens`]): ranges of the
+    /// tiles, with the most tokens of one.
     fn few_experts(
         self: &Arc<Device>,
         layout: &ExpertLayout,
         lists: &Tiles<'_>,
-        x: &DeviceBuffer,
-        limit: f32,
+        (x, n): (&DeviceBuffer, usize),
+        gate: ExpertGate,
         out: &mut DeviceBuffer,
-        most: usize,
+        sizes: &[(usize, Range<usize>)],
     ) -> Result<(), DeviceError> {
         let slots = lists.limits.slots as usize;
-        let [gate_up, down] = layout.products(slots)?;
+        let [gate_up, down] = layout.products(self, slots)?;
         let scratch = self.alloc(Size::product(&[slots, layout.ff, 4], "moe_experts scratch")?)?;
-        let (tiles, input, output) = (lists.tiles.typed(lists.limits.tiles as usize)?, x.floats()?, out.floats()?);
+        let (tiles, output) = (lists.tiles.typed(lists.limits.tiles as usize)?, out.floats()?);
         let (rows, targets, middle) = (lists.rows.words(slots)?, lists.targets.words(slots)?, scratch.floats()?);
-        let lanes = self.info().subgroup_size;
-        let shares = [FewProducts::<1>::share(layout.hidden, lanes), FewProducts::<1>::share(layout.ff, lanes)];
         const TOGETHER: u32 = 2;
         macro_rules! of {
-            ($($n:literal)*) => {
-                match most {
-                    $(..=$n => (
-                        few_gate_up::<$n>(
-                            lists.experts, &tiles, &rows, &input, gate_up, limit, &middle, layout.gate, shares[0],
-                        ),
-                        few_down::<$n>(
-                            lists.experts, &tiles, &targets, &middle, down, &output, layout.down, shares[1], TOGETHER,
-                        ),
-                    ),)*
+            ($most:ident $kernel:ident $arguments:tt) => {
+                of!(@ $most $kernel $arguments 1 2 4 8)
+            };
+            (@ $most:ident $kernel:ident $arguments:tt $($n:literal)*) => {
+                match $most {
+                    $(..=$n => $kernel::<$n> $arguments,)*
                     _ => return Err(DeviceError::argument("experts: too many tokens in a tile")),
                 }
             };
         }
-        let (mut first, mut second) = of!(1 2 4 8);
-        lists.reached.name_to(&mut first);
-        lists.reached.name_to(&mut second);
-        let groups = |rows: u32, share: u32| Dispatch::Groups([(rows * share).div_ceil(128), lists.limits.tiles, 1]);
-        self.run(first, groups(gate_up.rows, shares[0]))?;
-        self.run(second, groups(down.rows.div_ceil(TOGETHER), shares[1]))
+        let run = |mut kernel: Invocation, rows: u32, lanes: u32, tiles: usize| {
+            lists.reached.name_to(&mut kernel);
+            let groups = [(rows * lanes).div_ceil(128), tiles as u32, 1];
+            self.run(kernel, Dispatch::Groups(groups))
+        };
+        let (share, lanes) = (self.plan.few_share(layout.gate), self.plan.lanes_for_row(layout.hidden));
+        let input = self.few_inputs(x, n, layout.hidden, share)?;
+        let input = input.floats()?;
+        let (limit, gated) = (gate.limit()?, gate.is_gated());
+        for (most, range) in sizes.iter().filter(|(_, range)| !range.is_empty()) {
+            let (most, tiles) = (*most, tiles.slice(range.clone()));
+            let kernel = of!(most few_gate_up(
+                lists.experts,
+                &tiles,
+                &rows,
+                &input,
+                gate_up,
+                limit,
+                &middle,
+                gated,
+                layout.gate,
+                share,
+                lanes
+            ));
+            run(kernel, gate_up.rows, lanes, range.len())?;
+        }
+        let (share, lanes) = (self.plan.few_share(layout.down), self.plan.lanes_for_row(layout.ff));
+        let input = self.few_inputs(&scratch, slots, layout.ff, share)?;
+        let input = input.floats()?;
+        for (most, range) in sizes.iter().filter(|(_, range)| !range.is_empty()) {
+            let (most, tiles) = (*most, tiles.slice(range.clone()));
+            let kernel = of!(most few_down(
+                lists.experts,
+                &tiles,
+                &targets,
+                &input,
+                down,
+                &output,
+                layout.down,
+                share,
+                lanes,
+                TOGETHER
+            ));
+            run(kernel, down.rows.div_ceil(TOGETHER), lanes, range.len())?;
+        }
+        Ok(())
     }
 
     /// Tiles of up to the plan's tokens, taken in turn by `across`
@@ -829,12 +925,12 @@ impl Device {
         layout: &ExpertLayout,
         lists: &Tiles<'_>,
         x: &DeviceBuffer,
-        limit: f32,
+        gate: ExpertGate,
         out: &mut DeviceBuffer,
         across: u32,
     ) -> Result<(), DeviceError> {
         let slots = lists.limits.slots as usize;
-        let [gate_up, down] = layout.products(slots)?;
+        let [gate_up, down] = layout.products(self, slots)?;
         let (experts, limits) = (lists.experts, lists.limits);
         let (tiles, live) = (lists.tiles.typed(limits.tiles as usize)?, lists.live.words(1)?);
         let rows = lists.rows.words(slots)?;
@@ -843,12 +939,39 @@ impl Device {
         let plan = lists.plan;
         let inputs = self.pack_inputs(x, Some(&rows), slots, layout.hidden, plan, plan.tokens() as usize)?;
         let (scales, middle) = (inputs.scales.floats()?, scratch.floats()?);
+        let (limit, gated) = (gate.limit()?, gate.is_gated());
         let mut kernel = if inputs.halves {
             let values = inputs.values.typed::<half::f16>(inputs.values.bytes() / 2)?;
-            many_gate_up(experts, &tiles, &live, limits, &values, &scales, gate_up, limit, &middle, layout.gate, plan)
+            many_gate_up(
+                experts,
+                &tiles,
+                &live,
+                limits,
+                &values,
+                &scales,
+                gate_up,
+                limit,
+                &middle,
+                gated,
+                layout.gate,
+                plan,
+            )
         } else {
             let values = inputs.values.floats()?;
-            many_gate_up(experts, &tiles, &live, limits, &values, &scales, gate_up, limit, &middle, layout.gate, plan)
+            many_gate_up(
+                experts,
+                &tiles,
+                &live,
+                limits,
+                &values,
+                &scales,
+                gate_up,
+                limit,
+                &middle,
+                gated,
+                layout.gate,
+                plan,
+            )
         };
         lists.reached.name_to(&mut kernel);
         self.run(kernel, Dispatch::Groups([gate_up.rows.div_ceil(plan.rows()), across, 1]))?;
@@ -904,6 +1027,7 @@ impl Device {
             normalize: routing.normalize,
             has_epsilon: routing.normalize_epsilon.is_some(),
             has_bias: routing.bias.is_some(),
+            bias_on_logits: routing.bias_on_logits,
             shared: shared.is_some(),
             shared_logits: shared.is_some_and(|logits| logits.is_some()),
         };
@@ -969,7 +1093,7 @@ impl Device {
         experts: &[ExpertWeights<'_>],
         lists: &ExpertLists,
         x: &DeviceBuffer,
-        limit: Option<f32>,
+        gate: ExpertGate,
         out: &mut DeviceBuffer,
         out_rows: usize,
     ) -> Result<(), DeviceError> {
@@ -978,13 +1102,13 @@ impl Device {
             return Err(DeviceError::argument("moe_experts_listed: experts or output rows do not match the lists"));
         }
         self.owns(&lists.rows, "moe_experts_listed lists")?;
-        let limit = Device::swiglu_limit(limit)?;
+        gate.limit()?;
         let hidden = shape.hidden;
         layout.index(lists.tokens, out_rows)?;
         self.check_f32(x, Size::product(&[lists.tokens, hidden], "moe_experts_listed")?, "moe_experts_listed input")?;
         self.check_f32(out, Size::product(&[out_rows, hidden], "moe_experts_listed")?, "moe_experts_listed output")?;
         let mut addresses: Vec<u64> = Vec::with_capacity(3 * experts.len());
-        let mut reached = Reached::default();
+        let mut reached = Reached { grids: layout.grids(self)?, ..Reached::default() };
         for expert in experts {
             addresses.extend(layout.addresses(self, expert)?);
             reached.add(expert);
@@ -1008,7 +1132,7 @@ impl Device {
         };
         // Enough workgroups to fill the device, each taking tiles in turn.
         const ACROSS: usize = 64;
-        self.many_experts(&layout, &tiles, x, limit, out, lists.max_tiles.min(ACROSS) as u32)
+        self.many_experts(&layout, &tiles, x, gate, out, lists.max_tiles.min(ACROSS) as u32)
     }
 
     /// `out[t] = sum_s weights[t, s] * slots[t, s]` for `n` tokens of `k`

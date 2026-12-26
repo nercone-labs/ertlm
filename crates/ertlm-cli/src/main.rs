@@ -107,8 +107,7 @@ struct ModelArgs {
     /// Open only this file, even if it is a shard of a split.
     #[arg(long)]
     single_file: bool,
-    /// CPU threads. Zero uses one per physical core with lower limits for
-    /// small Qwen3.5 models on Apple Silicon and 16-core AMD Linux CPUs.
+    /// CPU threads. Zero uses one per physical core.
     #[arg(long, default_value_t = 0)]
     threads: usize,
     /// Longest sequence to serve, prompt and output together.
@@ -117,21 +116,16 @@ struct ModelArgs {
     /// Replace a metadata value of the model: KEY=TYPE:VALUE with TYPE int, float, bool or str (repeatable; e.g. qwen35.rope.scaling.type=str:yarn).
     #[arg(long, value_name = "KEY=TYPE:VALUE", value_parser = |s: &str| ertlm::MetadataOverride::parse(s).map_err(|e| e.to_string()))]
     override_kv: Vec<ertlm::MetadataOverride>,
-    /// Prompt tokens per pass. The CPU defaults to 256, or 512 for Qwen3.5 up to 2 GiB on
-    /// multithreaded Apple Silicon without --exact. A GPU uses 1024, for models with experts 4096, or up to 16384 for
-    /// Qwen4 as its memory allows; one that shares the processor's memory, 512.
+    /// Prompt tokens per pass (default: 512 on the CPU and on GPUs that share its memory; on others 1024, for models
+    /// with experts 4096, or up to 16384 for Qwen4 as its memory allows).
     #[arg(long)]
     prefill_chunk: Option<usize>,
     /// A Jinja chat template file to use instead of the model's.
     #[arg(long)]
     chat_template: Option<PathBuf>,
-    /// Multiply with f32 activations instead of 8-bit ones (slower, closer to the model's arithmetic; CPU only).
+    /// Multiply few tokens with f32 activations instead of 8-bit ones on the CPU (slower, closer to the model's arithmetic).
     #[arg(long)]
     exact: bool,
-    /// Use 16-bit activations for integer CPU products up to 15 tokens
-    /// and f32 for larger CPU batches. Also applies to host fallback.
-    #[arg(long, conflicts_with = "exact")]
-    cpu_q16: bool,
     /// Maximum guesses per step, adaptive for a separate draft model (0 to 64).
     #[arg(long, default_value_t = ertlm::EngineConfig::DEFAULT_DRAFT_TOKENS)]
     draft: usize,
@@ -173,7 +167,7 @@ struct ModelArgs {
     /// Directory to keep the kernels compiled for HIP in, which takes seconds each time without. Nothing is written if unset.
     #[arg(long, value_name = "DIR")]
     gpu_cache: Option<PathBuf>,
-    /// How key/value caches store keys and values: f16, or q8 (8-bit, half the memory; GPU only).
+    /// How key/value caches store keys and values: f16, or q8 (8-bit, half the memory).
     #[arg(long, default_value = "f16", value_parser = ertlm::KVType::parse)]
     kv_cache: ertlm::KVType,
     /// GiB of GPU memory that key/value caches leave free for work buffers; pages beyond go to pinned RAM.
@@ -274,6 +268,8 @@ impl ModelArgs {
             kv_positions: self.gpu_kv_positions,
             memory,
             cache: self.gpu_cache.clone(),
+            threads: (self.threads > 0).then_some(self.threads),
+            exact: self.exact,
             ..DeviceOptions::default()
         })
     }
@@ -281,12 +277,9 @@ impl ModelArgs {
     fn load(&self) -> Result<Engine, Failure> {
         let mut config: EngineConfig = EngineConfig::new(self.model.clone());
         config.single_file = self.single_file;
-        config.threads = self.threads;
         config.context_length = self.context;
         config.metadata_overrides = self.override_kv.clone();
         config.prefill_chunk = self.prefill_chunk;
-        config.exact = self.exact;
-        config.cpu_q16 = self.cpu_q16;
         config.device = self.device;
         config.prefix_cache = self.prefix_cache.unwrap_or(config.prefix_cache);
         config.draft_tokens = self.draft;
@@ -315,11 +308,11 @@ impl ModelArgs {
             let mut options = EngineConfig::new(path.clone());
             options.context_length = config.context_length;
             options.device = self.draft_device.unwrap_or(DeviceChoice::CPU);
-            options.threads = config.threads;
             options.device_options = DeviceOptions {
                 memory: config.device_options.memory,
                 cache: config.device_options.cache.clone(),
                 reserve: config.device_options.reserve,
+                threads: config.device_options.threads,
                 ..DeviceOptions::default()
             };
             options.prefix_cache = 0;
