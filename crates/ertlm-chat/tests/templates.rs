@@ -678,3 +678,28 @@ fn reasoning_inside_an_answer_is_rendered_as_reasoning_apart() {
     let untouched: Conversation = Conversation::new(vec![Message::text(Role::User, "<think>u</think>v"), given]);
     assert!(qwen.reasoning_apart(&untouched).is_none());
 }
+
+/// "No effort" turns the thinking off, which is what the templates have a switch for;
+/// their efforts are others. Who says both is taken at the word for thinking.
+#[test]
+fn no_effort_is_no_thinking() {
+    let template = "{{ enable_thinking }} {{ reasoning_effort is defined }}";
+    let format = JinjaFormat::new(template, Vec::new(), "", "").unwrap();
+    for (thinking, effort, expected) in [
+        (None, Some(ReasoningEffort::Off), "False False"),
+        (Some(true), Some(ReasoningEffort::Off), "True False"),
+        (None, Some(ReasoningEffort::Low), " True"),
+        (Some(false), None, "False False"),
+    ] {
+        let conversation = Conversation { thinking, reasoning_effort: effort, ..Conversation::default() };
+        let text: String = format
+            .render(&conversation)
+            .unwrap()
+            .iter()
+            .map(|segment| match segment {
+                Segment::Scaffold(text) | Segment::Data(text) => text.as_str(),
+            })
+            .collect();
+        assert_eq!(text.to_lowercase(), expected.to_lowercase());
+    }
+}

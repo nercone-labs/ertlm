@@ -9,6 +9,7 @@ use ertlm_chat::{ChatEvent, ContentPart, Conversation, Message, ReasoningEffort,
 use crate::errors::{APIError, Dialect};
 use crate::params::Params;
 use crate::runner::{GenerationOptions, Outcome, Runner, SSE, StreamFormat};
+use crate::statistics::Timings;
 
 /// A chat completion request, parsed.
 pub struct OpenAIChatRequest {
@@ -58,6 +59,14 @@ impl OpenAI {
         if p.bool("logprobs")? == Some(true) || p.get("top_logprobs").is_some() {
             return Err(APIError::invalid("logprobs are not supported"));
         }
+        if p.u64("best_of")?.is_some_and(|n| n != 1) {
+            return Err(APIError::invalid("only best_of = 1 is supported"));
+        }
+        for old in ["functions", "function_call"] {
+            if p.get(old).is_some() {
+                return Err(APIError::invalid(format!("{old} is not supported: use tools")));
+            }
+        }
         // Output of a given form and biased tokens need decoding ErtLM does
         // not have: refusing is better than free text where JSON was asked.
         if let Some(format) = p.object("response_format")?
@@ -77,8 +86,13 @@ impl OpenAI {
             Some(o) => Params::new(o).bool("include_usage")?.unwrap_or(false),
             None => false,
         };
-        let options: GenerationOptions =
-            GenerationOptions { max_tokens, sampler: p.sampler(sampler)?, stop: p.strings("stop")? };
+        let options: GenerationOptions = GenerationOptions {
+            max_tokens,
+            sampler: p.sampler(sampler)?,
+            stop: p.strings("stop")?,
+            single_call: p.bool("parallel_tool_calls")? == Some(false),
+            cache_scope: 0,
+        };
         Ok((options, stream, include_usage))
     }
 
@@ -341,6 +355,7 @@ impl OpenAI {
                 "finish_reason": OpenAI::finish_reason(result, !outcome.tool_calls.is_empty()),
             }],
             "usage": OpenAI::usage(result),
+            "timings": Timings::json(&result.usage),
         })
     }
 
@@ -352,6 +367,7 @@ impl OpenAI {
             "model": model,
             "choices": [{"index": 0, "text": text, "logprobs": null, "finish_reason": OpenAI::finish_reason(result, false)}],
             "usage": OpenAI::usage(result),
+            "timings": Timings::json(&result.usage),
         })
     }
 
@@ -375,7 +391,7 @@ impl OpenAIChatStream {
         }
     }
 
-    fn chunk(&self, delta: Value, finish: Option<&str>) -> String {
+    fn chunk(&self, delta: Value, finish: Option<&str>, timings: Option<Value>) -> String {
         let mut data: Value = json!({
             "id": self.id,
             "object": "chat.completion.chunk",
@@ -387,29 +403,33 @@ impl OpenAIChatStream {
         if self.include_usage {
             data["usage"] = Value::Null;
         }
+        if let Some(timings) = timings {
+            data["timings"] = timings;
+        }
         SSE::frame(None, &data.to_string())
     }
 }
 
 impl StreamFormat for OpenAIChatStream {
     fn start(&mut self, _prompt_tokens: usize) -> String {
-        self.chunk(json!({"role": "assistant", "content": ""}), None)
+        self.chunk(json!({"role": "assistant", "content": ""}), None, None)
     }
 
-    fn event(&mut self, event: &ChatEvent) -> String {
+    fn event(&mut self, event: &ChatEvent, _tokens: usize) -> String {
         match event {
-            ChatEvent::Content(t) => self.chunk(json!({"content": t}), None),
-            ChatEvent::Reasoning(t) => self.chunk(json!({"reasoning_content": t}), None),
+            ChatEvent::Content(t) => self.chunk(json!({"content": t}), None, None),
+            ChatEvent::Reasoning(t) => self.chunk(json!({"reasoning_content": t}), None, None),
             ChatEvent::ToolCall(c) => {
                 let index: usize = self.tool_calls;
                 self.tool_calls += 1;
-                self.chunk(json!({"tool_calls": [OpenAI::tool_call_json(c, Some(index))]}), None)
+                self.chunk(json!({"tool_calls": [OpenAI::tool_call_json(c, Some(index))]}), None, None)
             }
         }
     }
 
     fn finish(&mut self, result: &GenerationResult) -> String {
-        let mut out: String = self.chunk(json!({}), Some(OpenAI::finish_reason(result, self.tool_calls > 0)));
+        let reason: &str = OpenAI::finish_reason(result, self.tool_calls > 0);
+        let mut out: String = self.chunk(json!({}), Some(reason), Some(Timings::json(&result.usage)));
         if self.include_usage {
             let data: Value = json!({
                 "id": self.id, "object": "chat.completion.chunk", "created": self.created,
@@ -436,13 +456,16 @@ impl OpenAICompletionStream {
         }
     }
 
-    fn chunk(&self, text: &str, finish: Option<&str>) -> String {
+    fn chunk(&self, text: &str, finish: Option<&str>, timings: Option<Value>) -> String {
         let mut data: Value = json!({
             "id": self.id, "object": "text_completion", "created": self.created, "model": self.model,
             "choices": [{"index": 0, "text": text, "logprobs": null, "finish_reason": finish}],
         });
         if self.include_usage {
             data["usage"] = Value::Null;
+        }
+        if let Some(timings) = timings {
+            data["timings"] = timings;
         }
         SSE::frame(None, &data.to_string())
     }
@@ -453,15 +476,16 @@ impl StreamFormat for OpenAICompletionStream {
         String::new()
     }
 
-    fn event(&mut self, event: &ChatEvent) -> String {
+    fn event(&mut self, event: &ChatEvent, _tokens: usize) -> String {
         match event {
-            ChatEvent::Content(t) | ChatEvent::Reasoning(t) => self.chunk(t, None),
+            ChatEvent::Content(t) | ChatEvent::Reasoning(t) => self.chunk(t, None, None),
             ChatEvent::ToolCall(_) => String::new(),
         }
     }
 
     fn finish(&mut self, result: &GenerationResult) -> String {
-        let mut out: String = self.chunk("", Some(OpenAI::finish_reason(result, false)));
+        let reason: &str = OpenAI::finish_reason(result, false);
+        let mut out: String = self.chunk("", Some(reason), Some(Timings::json(&result.usage)));
         if self.include_usage {
             let data: Value = json!({
                 "id": self.id, "object": "text_completion", "created": self.created,

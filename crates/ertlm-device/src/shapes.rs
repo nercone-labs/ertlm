@@ -165,6 +165,10 @@ impl DeltaNetShape {
     /// file must not be able to ask for more than a model needs.
     pub const MAX_STATE_VALUES: usize = 1 << 24;
 
+    /// The most taps of a convolution: each is a part of the kernel, which a
+    /// model file must not be able to make endless. (Those of real models have four.)
+    pub const MAX_TAPS: usize = 64;
+
     /// Channels of the convolution: queries, the keys of every update, their
     /// values.
     pub fn channels(&self) -> usize {
@@ -191,6 +195,7 @@ impl DeltaNetShape {
         if sizes.contains(&0)
             || sizes.iter().any(|size| *size > 1 << 20)
             || self.updates > 16
+            || self.conv_kernel > DeltaNetShape::MAX_TAPS
             || self.decay_min.is_some_and(|least| least.is_nan() || least > 0.0)
             || !self.value_heads.is_multiple_of(self.key_heads)
             || self.state_values().is_none_or(|values| values > DeltaNetShape::MAX_STATE_VALUES)

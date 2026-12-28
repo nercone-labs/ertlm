@@ -2,7 +2,10 @@ use std::collections::HashMap;
 use std::hash::{BuildHasher, RandomState};
 
 use ertlm_compute::Ops;
+use ertlm_gguf::GGUFSplit;
 use serde::{Deserialize, Serialize};
+
+use crate::errors::EngineError;
 
 /// How the next token is chosen from the logits.
 ///
@@ -69,6 +72,43 @@ impl SamplerConfig {
     /// Greedy decoding: always the most likely token.
     pub fn greedy() -> SamplerConfig {
         SamplerConfig { temperature: 0.0, ..SamplerConfig::default() }
+    }
+
+    /// Where a model's makers recommend nothing: the unlikely tokens left out, whose
+    /// probabilities a quantized model gets wrong the most. (It is also faster: only 40
+    /// tokens are sorted and drawn from.)
+    pub fn recommended() -> SamplerConfig {
+        SamplerConfig { top_k: 40, top_p: 0.95, min_p: 0.05, ..SamplerConfig::default() }
+    }
+
+    /// What a model file recommends (`general.sampling.*`, as llama.cpp reads it). A file that
+    /// says something is taken at its word: what it leaves out truncates nothing. One that
+    /// says nothing gets [`SamplerConfig::recommended`].
+    pub fn of_model(split: &GGUFSplit) -> Result<SamplerConfig, EngineError> {
+        const PREFIX: &str = "general.sampling.";
+        let number = |key: &str| -> Result<Option<f64>, EngineError> {
+            let Some(value) = split.get(&format!("{PREFIX}{key}")) else { return Ok(None) };
+            value.as_f64().map(Some).ok_or_else(|| EngineError::Invalid(format!("{PREFIX}{key} is not a number")))
+        };
+        let [temperature, top_k, top_p, min_p] = ["temp", "top_k", "top_p", "min_p"].map(number);
+        let repetition = number("penalty_repeat")?;
+        let (temperature, top_k, top_p, min_p) = (temperature?, top_k?, top_p?, min_p?);
+        if [temperature, top_k, top_p, min_p, repetition].iter().all(Option::is_none) {
+            return Ok(SamplerConfig::recommended());
+        }
+        let usual = SamplerConfig::default();
+        let or = |value: Option<f64>, usual: f32| value.map_or(usual, |value| value as f32);
+        let config = SamplerConfig {
+            temperature: or(temperature, usual.temperature),
+            // (0 and less keep all.)
+            top_k: top_k.map_or(usual.top_k, |k| k as usize),
+            top_p: or(top_p, usual.top_p),
+            min_p: or(min_p, usual.min_p),
+            repetition_penalty: or(repetition, usual.repetition_penalty),
+            ..usual
+        };
+        config.validate().map_err(|e| EngineError::Invalid(format!("{PREFIX}*: {e}")))?;
+        Ok(config)
     }
 
     pub(crate) fn uses_penalties(&self) -> bool {

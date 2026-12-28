@@ -1,0 +1,13 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Preview</title>
+<script>
+// Shows the page it is sent. It runs in a sandbox: see `UIFile::APART`.
+addEventListener("message", (event) => {
+  if (event.source !== parent || typeof event.data !== "string") return;
+  document.open();
+  document.write(event.data);
+  document.close();
+});
+parent.postMessage("ready", "*");
+</script>

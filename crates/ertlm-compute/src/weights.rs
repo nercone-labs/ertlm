@@ -323,7 +323,8 @@ impl Backend {
             HostCopy::Compacted(pinned, _) => PinnedSource::Buffer(pinned, 0, place.bytes()),
         };
         let after: DeviceEvent = self.device.event()?;
-        self.device.copy_pinned_batch(&buffer, &[(source, 0)], Some(&after))?.wait_on_device()?;
+        let copy = self.device.copy_pinned_batch(&buffer, &[(source, 0)], Some(&after))?;
+        buffer.wait_for_copy(&copy)?;
         Ok(Some(DeviceMatrix { buffer: buffer.into(), place }))
     }
 

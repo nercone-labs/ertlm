@@ -15,7 +15,7 @@ program nor the network.
 | `ertlm-tokenizer` | `segments.rs`: special tokens are found in scaffold only; data cannot complete one with the scaffold's text; ordinary text is encoded as one text across segments | the definition of `Segment` |
 | `ertlm-tokenizer` | `tokens.rs`: end-of-generation tokens found by their text; stream decoding of invalid bytes; the `qwen2` pre-tokenizer; a long stretch without a match stays bounded; a run of white space of any length (millions of characters) is split as the pattern says, for every family; the split equals what the patterns give an engine that looks ahead, on random text; the white space of a run is the regex engine's `\s`, for every character; a piece of any length is merged in bounded parts without cutting a character; vocabulary ids are bounded | llama.cpp's `llama-vocab.cpp`, the patterns' own definition (`\s+(?!\S)`), the definitions |
 | `ertlm-chat` | `templates.rs`: rendered prompts equal transformers'; special text in messages stays data, and data cannot complete a special text with the template's (the special tokens of every reference prompt, counted by a tokenizer, are the template's); message text keeps its white space, quotes and length for the template; `tojson` takes transformers' arguments, sorts keys and escapes characters of message text as Python does, and keeps a text of line breaks one stretch of data; floats are written as Python writes them (60 values with their `repr`, among them floats midway between two shortest forms) and read back unchanged; `{% generation %}` tags behave as any block tag; a template written with placeholder characters is refused; reasoning inside an earlier answer renders as reasoning given apart; a `developer` message for templates without the role; errors name message text in its own characters | transformers' `apply_chat_template` (`tools/chat_template_reference.py`), Python's `json.dumps` and `repr` (CPython 3), Jinja's white-space rules for block tags, Qwen's templates |
-| `ertlm-chat` | `parsers.rs`: reasoning, content and tool calls (the XML form and the JSON form), streamed in pieces of every size; random text of tags, parts of tags and white space read whole and in pieces to the same events; white space without end is read in time proportional to it | the Qwen output formats (Qwen 3.5 and later; Qwen 2.5 and 3) |
+| `ertlm-chat` | `parsers.rs`: reasoning, content and tool calls (the XML form and the JSON form), streamed in pieces of every size; random text of tags, parts of tags and white space read whole and in pieces to the same events; white space without end is read in time proportional to it; without tools a call is text | the Qwen output formats (Qwen 3.5 and later; Qwen 2.5 and 3) |
 | `ertlm` | `qwen35.rs`: logits of a random model equal a direct transcription of Hugging Face's `modeling_qwen3_5.py` (f64), converted as llama.cpp converts; a file whose metadata gives no numbers (a negative epsilon, a rope base of 0, sizes of 0 or beyond any model) or that holds a weight of no elements (each tensor, each dimension) is refused; a Gated DeltaNet takes only shapes its state can hold | Hugging Face's model code, the layers' formulas |
 | `ertlm` | `qwen4exp.rs`: logits of a random model (hyper-connections, QSA with more blocks than kept, n-gram embedding with end-of-text tokens, experts) equal a direct f64 transcription of llama.cpp's `qwen4exp.cpp`; merged and separate tensors; Q8_0 against the same rounded weights; bad metadata refused; on the GPU with every weight in VRAM, two experts per layer in VRAM, and none | llama.cpp's model code |
 | `ertlm` | `deepseek4.rs`: logits of a small random model (window, ratio-4 and ratio-128 compression, indexer keeping fewer blocks than visible, hash routing, clamps, YaRN) at all 140 positions and in chunks equal llama.cpp's within 2e-3; on the GPU with experts on it and on the CPU | llama.cpp (`tests/data/deepseek4.logits.bin`, `tools/llama_logits.cpp`) |
@@ -26,18 +26,20 @@ program nor the network.
 | `ertlm` | `sampler.rs`: draws follow the softmax, over a large vocabulary too; each truncation keeps what it defines, of what the one before left; the most likely tokens are found whatever the order of the logits (scattered, ascending, descending, tied, with values that are no numbers) and whatever the top-k, a large top-k keeps what a small one would, and a draw takes time in proportion to the vocabulary; equally likely tokens are kept by id, zeros of either sign being equal; `top_p` of 0 and 1; logits that are not numbers are never chosen, and infinity always | the definitions |
 | `ertlm` | `qwen35.rs`, `qwen4exp.rs`, `deepseek4.rs`, `deepseek41.rs` on devices: the logits equal the same references, with weights read in place and copied | as above |
 | `ertlm` | `limits.rs`: where memory suffices for short passes, a prompt that asks for long ones gets the same answer | the answer without a limit |
-| `ertlm` | `engine.rs` with a model whose passes fail on demand: a shortage of memory shortens passes for a while only, the prefix cache gives way first, and a complete answer does not fail afterwards | the definitions |
+| `ertlm` | `engine.rs` with a model whose passes fail on demand: a shortage of memory shortens passes for a while only, the prefix cache gives way first and only once (a prompt that never finds memory ends with an error), and a complete answer does not fail afterwards | the definitions |
+| `ertlm` | `engine.rs`: requests of different scopes find nothing of each other in the prefix cache; the events of a request and the counts, times and speeds of its usage fit together, with waiting apart | the documentation of `Usage` |
+| `ertlm` | `sampler.rs`: the sampling a model file recommends is the default, and nonsense in it is refused | llama.cpp's `general.sampling.*` keys |
 | `ertlm-compute` | unit tests: a failed or panicking copy of experts is reported once and does not stop later ones; calls of several threads equal each other's wherever experts are, while they are copied, moved and given up; the plan for caches; which experts move | the definitions |
 | `ertlm-compute` | `placement.rs`: products equal the exact ones wherever a matrix lies, on the device, on the processor, split by rows or copied for the call | f64 sums |
 | `ertlm-device` | `products.rs`: decoding equals `ertlm-quant`'s and reads nothing beyond the last block; products against the exact sum for every type and number of tokens, with very large and very small activations, odd addresses, padded rows and sentinels around the output | `ertlm-quant`, f64 sums |
 | `ertlm-device` | `attention.rs`: paged attention against the softmax in f64, dense and with selections, with pages on the device and on the host, and with scores that rise and fall steeply; forks are independent; the block indexer keeps the blocks its rule keeps | the definitions |
-| `ertlm-device` | `compressed.rs`: compressed rows, their attention with windows and sinks, and choices by keys with weights and candidate groups | the definitions in f64 |
+| `ertlm-device` | `compressed.rs`: compressed rows, their attention with windows and sinks, and choices by keys with weights and candidate groups; selections with incomplete blocks, or of rows given up, refused | the definitions in f64 |
 | `ertlm-device` | `experts.rs`: routed experts against the exact SwiGLU; routes on the GPU follow the rule; lists made on the GPU and on the host give the same; bad offsets, tables and indices refused | the definitions |
 | `ertlm-device` | `delta.rs`: Gated DeltaNet in chunks equals token by token; Gated DeltaProduct with several updates; the state after the first of two tokens | the recurrence |
 | `ertlm-device` | `tensors.rs`: elementwise operations, norms, heads, streams, the n-gram embedding and greedy choices | the definitions in f64 |
-| `ertlm-device` | `device.rs`: a memory limit counts what is in use, holds for threads that allocate together, and is given back once | the interface's documentation |
+| `ertlm-device` | `device.rs`: a memory limit counts what is in use, holds for threads that allocate together, and is given back once; chunks of pages that no cache uses go back when asked | the interface's documentation |
 | `ertlm-device` | `memory.rs`: bad sizes and buffers of another device refused; copies beside the main queue keep their order, fill what they should and never write memory given to another buffer; files read in place | the interface's documentation |
-| `ertlm-server` | `api.rs`: status codes, shapes, stream framing and errors of the three APIs; the fields a 401 and a 405 must carry; 501 for unknown methods; `HEAD` answered as `GET` without content; requests a page could have caused refused without keys (hosts, origins, every field of either, over a connection too) and taken with them; the bound on JSON values, those inside tool calls' argument strings included; a place taken before a body is read, given back by a body that does not arrive (408), and kept by an answer until it is sent; a refusal read by a client that is still sending; an answer over HTTP/1.0 whole; a stream that ends with its last event or an error, when the server begins to close at the end and when the generation panics; unsupported OpenAI parameters refused; model ids percent-encoded; answers and streams of a closing server, including an unread response that must release the generation slot and report a short body; options that could never work refused | the OpenAI and Anthropic API references, RFC 9110, RFC 9112, RFC 3986, RFC 6454 |
+| `ertlm-server` | `api.rs`: status codes, shapes, stream framing and errors of the three APIs; the fields a 401 and a 405 must carry; 501 for unknown methods; `HEAD` answered as `GET` without content; requests a page could have caused refused without keys (hosts, origins, every field of either, over a connection too) and taken with them; the bound on JSON values, those inside tool calls' argument strings included; a place taken before a body is read, given back by a body that does not arrive (408), and kept by an answer until it is sent; a refusal read by a client that is still sending; an answer over HTTP/1.0 whole; a stream that ends with its last event or an error, when the server begins to close at the end and when the generation panics; unsupported OpenAI parameters refused; model ids percent-encoded; timings that fit the usage in whole answers and streams of every API, and their sums; progress events; prompts of one API key unknown to another; the files of the web interface, their policies and `--no-ui`; a body that is too large answered over a connection to a client that is still sending; HTTP/2 not spoken; answers that end after their first tool call; answers and streams of a closing server, including an unread response that must release the generation slot and report a short body; options that could never work refused | the OpenAI and Anthropic API references, RFC 9110, RFC 9112, RFC 3986, RFC 6454 |
 | `ertlm-server` | `bodies.rs`: the bodies of responses that wait, on a paused clock: a comment at each heartbeat and only between events, white space only before the JSON, a failure ends the body in an error, dropping a body cancels. The writer tests in `runner.rs` use a one-byte pipe and a paused clock to verify the shared shutdown deadline and exact bytes after a partial write | the HTML standard's server-sent events, RFC 8259 |
 | `ertlm-cli` | `cli.rs`: API keys that the environment names are never quietly none | the documented behaviour (`docs/cli.md`) |
 
@@ -58,8 +60,20 @@ for cards too; the timing of real copies still needs a card.
 or another test binary at the same time, takes some. `limits.rs` is a binary of its own because
 memory of the host is counted for the whole process.
 
-CUDA was tested on an AMD card through ZLUDA (v7-preview.25), with its
-directory and that of CUDA 12.9's runtime in `LD_LIBRARY_PATH`.
+CUDA was tested on an AMD card through ZLUDA (v7-preview.28), with its
+directory in `LD_LIBRARY_PATH`. Run one program at a time through HIP and CUDA on such a card, with
+`GPU_MAX_HW_QUEUES=1`: AMD's scheduler can leave one of several without its turn for ever (see
+[docs/platforms.md of Mibri](https://github.com/nercone-dev/mibri/blob/main/docs/platforms.md)).
+
+The programs of the tests do not depend on each other. Building once (`cargo test --no-run`) and running them side by
+side takes a third of the time of `cargo test --workspace`, except for `device.rs`, which has to run alone.
+
+Where a system lets programs make no code, kernels are interpreted. To test that, open the device with
+`Engines::only(Engine::Interpreter)` in `Device::open`. All tests of the kernels were run so on an M5 (2026-12-28).
+
+The web interface has no tests of its own in this repository, which would need a browser. It was checked by hand in one: chats
+that are edited, answered again, stopped and deleted while they are answered, two pages with the same chat, dark
+and small screens, and Markdown made to break it (HTML, scripts, links with `javascript:`, nesting and repetition without end).
 
 Two runs that divide a prompt differently give logits that differ in the last bits,
 on the processor as on a GPU. Tests compare them within a tolerance. By default few tokens are
@@ -140,6 +154,7 @@ not imply better task accuracy.
 Omit `ERTLM_PREFILL_ONLY` to compare decode as well.
 Use `ERTLM_LOGITS_THREADS` to select the CPU worker count explicitly.
 
+`ERTLM_KV_CACHE` (`f16`, `q8`) says what key/value caches store.
 Use `ERTLM_GPU_KEEP_MIB=16` to compare the CLI's `--gpu-keep-mib 16`
 policy or `ERTLM_GPU_FULL=1` to keep every 16-bit matrix. Measured with
 Qwen3.5 0.8B (BF16, Q8_0) and Qwen3.6 27B (Q4_K_M), CPU and GPU: the top token
@@ -596,3 +611,54 @@ What held it back when it was first run on Mibri 0.4.0 as it was, on the
 processor: 50 / 12 with 0.8B on the M5. And, on the card, 241 instead of 434 at prompts of 512
 tokens with Qwen4, because buffers for streaming had moved from the card's memory
 to the host's (see "Memory" in [architecture.md](architecture.md)).
+
+### Defaults (2026-12-28)
+
+With Mibri 1.0.0, release builds. RX 9060 XT (16 GB) with a Ryzen 9 5900XT through Vulkan unless said otherwise.
+
+Mibri 1.0.0 against 0.5.0 (commit b06f841), the same settings, medians of alternating runs, tokens per second, prompt / generation:
+
+| Device | Model | Prompt | 0.5.0 | 1.0.0 |
+|---|---|---|---|---|
+| Vulkan | Qwen3.5 0.8B Q8_0 | 8192 | 10107 / 229 | 10087 / 228 |
+| | Qwen3.6 27B Q4_K_M | 2048 | 599 / 12.0 | 617 / 11.7 |
+| Ryzen 9 5900XT | Qwen3.5 0.8B Q8_0 | 512 | 567 / 40.8 | 577 / 40.6 |
+| Apple M5, Metal | Qwen3.5 0.8B Q8_0 | 2048 | 2355 / 115 | 2216 / 113 |
+| Apple M5, processor | Qwen3.5 0.8B Q8_0 | 512 | 643 / 81.5 | 667 / 84.1 |
+
+What caches store, over 1798 tokens of `docs/api.md` (`examples/logits.rs`, passes of 512). The last column compares f16 with itself in
+passes of 384, which shows how much of a difference is chance:
+
+| Model | Perplexity f16 / q8 | Mean KL of q8 to f16 | Mean KL of f16 in other passes |
+|---|---|---|---|
+| Qwen3.5 0.8B Q8_0 | 21.494 / 21.498 | 7.1e-5 | 6.7e-7 |
+| Qwen3.6 27B Q4_K_M | 8.116 / 8.109 | 7.7e-5 | 0 |
+| Qwen4 35B UD-Q8_K_XL | 5.983 / 5.971 | 1.1e-2 | 4.3e-3 |
+
+After 25,000 tokens of text the 27B model answered at 8.5 instead of 7.1 tok/s and read them at 456 instead of 475. Qwen4 read and
+answered as fast either way (1718 against 1746 and 41 against 42, whose single runs spread from 37 to 58 with
+the guesses that were right).
+
+Three questions in one conversation of 9500 tokens over HTTP, seconds to the first text of each answer, commit
+b06f841 with `--device vulkan` against now without any option:
+
+| Model | Before | Now |
+|---|---|---|
+| Qwen3.6 27B Q4_K_M | 16.6, 16.4, 16.5 | 17.9, 0.50, 0.54 |
+| Qwen4 35B UD-Q8_K_XL | 5.4, 5.6, 5.4 | 5.3, 0.34, 0.26 |
+
+Settings that were looked at and stay (tokens per second, prompt / generation):
+
+| | | |
+|---|---|---|
+| 27B, prompt of 4096 | default (reserve 1.25 GiB, floor 1.5) | 641 / 11.3 |
+| | reserve 1.0 | 632 / 7.0 |
+| | reserve 1.5 (q8) | 589 / 11.5 |
+| | floor 0.5 | 630 / 6.5 |
+| | `--gpu-copy-tokens 8` | 636 / 11.3 |
+| Qwen4, 4500 tokens of text | default (one guess, lookup) | 1945 / 43.6 |
+| | no guesses | 1986 / 34.7 |
+| | two guesses | 1885 / 41.2 |
+| M5, Metal, prompt of 4096 | passes of 512, 1024, 2048 | 2074, 2145, 2133 |
+| Ryzen, prompt of 2048 | passes of 512, 1024, 2048 | 427, 436, 465 |
+| M5, processor, prompt of 512 | 4, 6, 8, 10 threads | 383, 539, 664, 701 |

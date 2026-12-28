@@ -7,6 +7,7 @@
 //! copy). A copy of a cache ([`PagedKV::fork`]) shares its pages; a shared
 //! page is copied only when one of the caches writes to it.
 
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use mibri::kernel::{Expr, PointerValue, View};
@@ -293,6 +294,25 @@ impl PagePool {
     pub fn used(&self) -> (usize, usize) {
         let state = Device::lock(&self.state);
         (state.device_used, state.host_used)
+    }
+
+    /// Give the chunks of which no page is in use back, and return the bytes of the
+    /// device's memory among them. (Work that is queued keeps what it uses until it is over.)
+    pub fn trim(&self) -> usize {
+        let mut state = Device::lock(&self.state);
+        let state = &mut *state;
+        let pages = (PagePool::CHUNK / self.page_bytes).max(1);
+        let unused = |free: &[PageMemory]| -> HashSet<u64> {
+            let mut counts: HashMap<u64, usize> = HashMap::new();
+            free.iter().for_each(|page| *counts.entry(page.chunk.pointer().address()).or_default() += 1);
+            counts.into_iter().filter(|(_, count)| *count == pages).map(|(chunk, _)| chunk).collect()
+        };
+        let (device, host) = (unused(&state.free_device), unused(&state.free_host));
+        state.free_device.retain(|page| !device.contains(&page.chunk.pointer().address()));
+        state.free_host.retain(|page| !host.contains(&page.chunk.pointer().address()));
+        state.device_chunks.retain(|chunk| !device.contains(&chunk.memory().pointer().address()));
+        state.host_chunks.retain(|chunk| !host.contains(&chunk.memory().pointer().address()));
+        device.len() * pages * self.page_bytes
     }
 
     /// Let the pool take `bytes` of device memory whatever the floor: memory

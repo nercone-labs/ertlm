@@ -6,6 +6,7 @@ REST API, an OpenAI-compatible API and an Anthropic-compatible API.
 
 - [Command line](cli.md)
 - [HTTP APIs](api.md)
+- [Web interface](web-ui.md)
 - [Security policy](../SECURITY.md)
 
 ## Supported models
@@ -43,8 +44,8 @@ SDK.
 
 ### With a GPU
 
-Run with `--device gpu`. The kernels are part of the program and are compiled
-for the GPU by its driver when they first run, so one build serves every GPU
+Nothing needs to be said: the best GPU is used if there is one. The kernels are part of the
+program and are compiled for the GPU by its driver when they first run, so one build serves every GPU
 that Vulkan 1.3, CUDA, HIP (ROCm) or Metal reaches. See
 [Choosing a device](cli.md#choosing-a-device).
 

@@ -15,7 +15,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use common::Devices;
-use ertlm::{Architectures, Backend, DeviceOptions, Model, Sequence, Weights};
+use ertlm::{Architectures, Backend, DeviceChoice, DeviceOptions, Model, Sequence, Weights};
 use ertlm_gguf::{GGUFArray, GGUFLimits, GGUFSplit, GGUFValue, GGUFWriter};
 use ertlm_quant::GGMLType;
 
@@ -1242,16 +1242,17 @@ fn guessing_ahead_changes_no_output() {
     let reference: Reference = Reference::random_with(9, true);
     let path: PathBuf = std::env::temp_dir().join(format!("ertlm-test-{}-q4-engine.gguf", std::process::id()));
     std::fs::write(&path, reference.to_gguf(GGMLType::F32, false)).unwrap();
-    let engine = |draft: usize, lookup: usize| -> Engine {
+    let engine = |draft: usize, lookup: Option<usize>| -> Engine {
         let mut config: EngineConfig = EngineConfig::new(path.clone());
+        config.device = DeviceChoice::CPU;
         config.device_options.threads = Some(2);
         config.draft_tokens = draft;
         config.lookup_draft_tokens = lookup;
         config.prefix_cache = 0;
         Engine::load(&config).unwrap()
     };
-    let adaptive = engine(1, 0).with_adaptive_lookup();
-    let (plain, guessing, lookup) = (engine(0, 0), engine(3, 0), engine(0, 4));
+    let adaptive = engine(1, None);
+    let (plain, guessing, lookup) = (engine(0, Some(0)), engine(3, Some(0)), engine(0, Some(4)));
     std::fs::remove_file(&path).unwrap();
     for (temperature, frequency_penalty) in [(0.0, 0.0), (0.8, 0.0), (0.8, 0.45)] {
         let run = |e: &Engine, prompt: Vec<u32>| {
@@ -1312,6 +1313,7 @@ fn an_answer_kept_after_guesses_continues_as_one_computed_afresh() {
     std::fs::write(&path, &gguf).unwrap();
     let engine = |draft: usize, cache: usize| -> Engine {
         let mut config: EngineConfig = EngineConfig::new(path.clone());
+        config.device = DeviceChoice::CPU;
         config.device_options.threads = Some(2);
         config.draft_tokens = draft;
         config.prefix_cache = cache;

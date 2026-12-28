@@ -131,6 +131,11 @@ impl ByteLevel {
 }
 
 impl Tokenizer {
+    /// The longest text of a special token in bytes, and all of them together. Those of real
+    /// vocabularies have some dozen bytes, and some ten thousand together.
+    pub const MAX_SPECIAL: usize = 1024;
+    pub const MAX_SPECIALS: usize = 4 << 20;
+
     /// Build a tokenizer from a vocabulary (byte-level token texts as in
     /// GGUF/`tokenizer.json`), token kinds and merges (`"left right"`).
     pub fn new(
@@ -193,6 +198,16 @@ impl Tokenizer {
             {
                 byte_pairs[Merge::index(a, b)] = pair;
             }
+        }
+        // (The search for them keeps a node for each byte.)
+        if specials.keys().any(|text| text.len() > Tokenizer::MAX_SPECIAL)
+            || specials.keys().map(String::len).sum::<usize>() > Tokenizer::MAX_SPECIALS
+        {
+            return Err(TokenizerError::Invalid(format!(
+                "special tokens of more than {} bytes, or {} together",
+                Tokenizer::MAX_SPECIAL,
+                Tokenizer::MAX_SPECIALS
+            )));
         }
         let mut special_texts: Vec<(String, u32)> = specials.iter().map(|(t, i)| (t.clone(), *i)).collect();
         special_texts.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then(a.0.cmp(&b.0)));

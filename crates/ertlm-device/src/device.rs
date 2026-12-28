@@ -1,9 +1,10 @@
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
+use mibri::prelude::*;
 use mibri::{
-    BackendKind, Buffer, Commands, DeviceInfo, DeviceKind, DeviceOptions, DeviceQueue, Dispatch, Fence, FileCache,
-    Invocation, QueueKind,
+    BackendKind, Buffer, Commands, DeviceInfo, DeviceKind, DeviceOptions, DeviceQueue, Dispatch, Engine, Engines,
+    Fence, FileCache, Invocation, QueueKind,
 };
 
 use crate::error::DeviceError;
@@ -41,6 +42,8 @@ pub struct Device {
     /// The first failure of queued work. What was lost with it is not known,
     /// so every later operation reports it.
     failure: Mutex<Option<mibri::Error>>,
+    /// Held while the host waits for the main queue.
+    waiting: Mutex<()>,
     pub(crate) account: Arc<Account>,
     /// The most bytes to allocate.
     pub(crate) limit: usize,
@@ -69,6 +72,8 @@ pub struct DeviceSettings {
 struct Work {
     commands: Option<Commands>,
     count: usize,
+    /// What the operations in it take, as far as they said ([`Device::spend`]).
+    load: u64,
     last: Option<Fence>,
     /// How many times work was handed over.
     submitted: u64,
@@ -79,6 +84,12 @@ impl Device {
     const BATCH: usize = 48;
     /// As many go at once when the device has nothing to do.
     const EAGER: usize = 6;
+    /// Multiplications handed over together at about most. Systems end work of a card that
+    /// takes some seconds, and the device is lost then: on one of 1 TFLOPS
+    /// this is a quarter of a second, and on a fast one still more than handing over costs.
+    const HEAVY: u64 = 1 << 37;
+    /// Lanes that the kernels for processors are made for.
+    const PROCESSOR_LANES: u32 = 8;
 
     /// The devices of this machine, the best for general use first and the
     /// processor last. A card can appear once for each backend that reaches it.
@@ -90,15 +101,29 @@ impl Device {
     }
 
     /// The devices of [`Device::list`] that `backend` reaches.
+    /// No driver of another is loaded for it.
     pub fn list_of(backend: BackendKind) -> Vec<DeviceInfo> {
-        let mut devices = Device::list();
-        devices.retain(|info| info.backend == backend);
+        let mut devices = mibri::Device::list_of(backend);
+        devices.retain(|info| info.kind != DeviceKind::Software);
         devices
     }
 
-    /// The processor, unless it lacks the vector instructions that Mibri needs.
+    /// The processor.
     pub fn processor() -> Option<DeviceInfo> {
-        mibri::Device::list().into_iter().find(|info| info.backend == BackendKind::CPU)
+        Device::list_of(BackendKind::CPU).into_iter().next()
+    }
+
+    /// Whether Mibri makes machine code for this processor. Where a system lets
+    /// programs make none, it goes through kernels step by step.
+    fn compiles_for_processor() -> bool {
+        #[kernel]
+        fn probe(values: &mut [f32]) {
+            values[Global::id().x] = 0.0;
+        }
+        let options =
+            DeviceOptions { engines: Engines::only(Engine::JIT), threads: Some(1), ..DeviceOptions::default() };
+        let opened = Device::processor().and_then(|info| mibri::Device::open(&info, options).ok());
+        opened.is_some_and(|device| device.buffer::<f32>(1).is_ok_and(|values| device.prepare(&probe(&values)).is_ok()))
     }
 
     /// The threads that the processor computes with if nobody says: one for each
@@ -116,13 +141,18 @@ impl Device {
             threads: settings.threads,
             memory_block: Device::BLOCK as u64,
             program_cache,
+            // (An interpreted subgroup would have 32 lanes, more than share a run.)
+            cpu_subgroup_size: Some(Device::PROCESSOR_LANES),
             ..DeviceOptions::default()
         };
+        // The interpreter only reads words at whole words, where the codes
+        // of blocks do not lie.
+        let exact = settings.exact || (info.backend == BackendKind::CPU && !Device::compiles_for_processor());
         let driver = mibri::Device::open(info, options)?;
         let copies = driver.queue(QueueKind::Copy)?;
         let memory = usize::try_from(info.memory).unwrap_or(usize::MAX);
         Ok(Arc::new(Device {
-            plan: ProductPlan::new(&driver, settings.exact),
+            plan: ProductPlan::new(&driver, exact),
             driver,
             copies,
             copying: Mutex::default(),
@@ -137,6 +167,7 @@ impl Device {
             imported: Mutex::default(),
             reclaim: Mutex::default(),
             failure: Mutex::default(),
+            waiting: Mutex::default(),
             account: Arc::new(Account::new(info)),
             limit: settings.memory.unwrap_or(memory).min(memory),
         }))
@@ -177,10 +208,24 @@ impl Device {
         add(work.commands.get_or_insert_with(|| self.driver.commands()))?;
         work.count += 1;
         let idle = || work.last.as_ref().is_none_or(|fence| fence.is_done().unwrap_or(true));
-        if work.count >= Device::BATCH || (work.count >= Device::EAGER && idle()) {
+        if work.count >= Device::BATCH || work.load >= Device::HEAVY || (work.count >= Device::EAGER && idle()) {
             self.submit(&mut work)?;
         }
         Ok(())
+    }
+
+    /// Say how many multiplications the operations queued next take, so that not too
+    /// much is handed over at once.
+    pub(crate) fn spend(&self, factors: &[usize]) {
+        let load = factors.iter().fold(1u64, |load, factor| load.saturating_mul(*factor as u64));
+        let mut work = Device::lock(&self.work);
+        work.load = work.load.saturating_add(load);
+    }
+
+    /// The failure that ended the work of this device, if one did: nothing
+    /// works with it any more.
+    pub fn failure(&self) -> Option<DeviceError> {
+        self.check().err()
     }
 
     /// Queue a kernel.
@@ -202,9 +247,11 @@ impl Device {
     }
 
     fn submit(&self, work: &mut Work) -> Result<(), DeviceError> {
+        // Taken also after a failure: they hold memory of the host whose owner may unmap it.
+        let commands = work.commands.take();
+        (work.count, work.load) = (0, 0);
         self.check()?;
-        work.count = 0;
-        if let Some(commands) = work.commands.take() {
+        if let Some(commands) = commands {
             work.last = Some(self.kept(commands.submit())?);
             work.submitted += 1;
         }
@@ -255,9 +302,15 @@ impl Device {
         let returning = self.account.given();
         let submitted = self.submit(&mut Device::lock(&self.work));
         // (Also after a failure: memory may be freed once this returns.)
-        self.kept(self.driver.wait())?;
-        self.account.returned_up_to(returning);
+        let waited = {
+            // Of threads that wait together one is given the failure: the others must
+            // find it kept.
+            let _order = Device::lock(&self.waiting);
+            self.kept(self.driver.wait())
+        };
+        waited?;
         self.check_copies()?;
+        self.account.returned_up_to(returning);
         submitted
     }
 

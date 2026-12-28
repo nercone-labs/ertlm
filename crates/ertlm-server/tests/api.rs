@@ -11,7 +11,7 @@ use std::sync::Arc;
 use serde_json::{Value, json};
 use soyokaze::{Body, BodyStream, Client, Handler, Headers, Method, Port, Request, ServerHandle};
 
-use ertlm::{Engine, EngineConfig, SamplerConfig};
+use ertlm::{DeviceChoice, Engine, EngineConfig, SamplerConfig};
 use ertlm_gguf::{GGUFArray, GGUFValue, GGUFWriter};
 use ertlm_quant::GGMLType;
 use ertlm_server::{APIServer, ServerOptions};
@@ -128,6 +128,7 @@ impl Fixture {
 
     fn engine_of(path: PathBuf) -> Arc<Engine> {
         let mut config: EngineConfig = EngineConfig::new(path.clone());
+        config.device = DeviceChoice::CPU;
         config.device_options.threads = Some(2);
         let engine: Engine = Engine::load(&config).unwrap();
         std::fs::remove_file(&path).unwrap();
@@ -465,6 +466,7 @@ async fn dropping_stream_body_cancels_generation() {
     let prepared: Prepared = Prepared {
         request: ertlm::GenerationRequest::new(vec![97; 4], 64, SamplerConfig::greedy()),
         parser: Box::new(ertlm_chat::PlainParser),
+        single_call: false,
     };
     let count: Arc<AtomicUsize> = Arc::new(AtomicUsize::new(0));
     let admission: Admission = Admission::acquire(&count, 1).unwrap();
@@ -490,7 +492,7 @@ async fn a_stream_unread_at_shutdown_releases_its_worker_and_ends_short() {
         fn start(&mut self, _prompt_tokens: usize) -> String {
             "a".repeat(128 * 1024)
         }
-        fn event(&mut self, _event: &ertlm_chat::ChatEvent) -> String {
+        fn event(&mut self, _event: &ertlm_chat::ChatEvent, _tokens: usize) -> String {
             "event".into()
         }
         fn finish(&mut self, _result: &ertlm::GenerationResult) -> String {
@@ -505,6 +507,7 @@ async fn a_stream_unread_at_shutdown_releases_its_worker_and_ends_short() {
     let prepared = Prepared {
         request: ertlm::GenerationRequest::new(vec![97; 4], 2, SamplerConfig::greedy()),
         parser: Box::new(ertlm_chat::PlainParser),
+        single_call: false,
     };
     let generations = Generations::new();
     let count = Arc::new(AtomicUsize::new(0));
@@ -1162,6 +1165,7 @@ async fn dropping_the_body_of_a_pending_answer_cancels_generation() {
             ..ertlm::GenerationRequest::new(vec![97; 4], 400, SamplerConfig::greedy())
         },
         parser: Box::new(ertlm_chat::PlainParser),
+        single_call: false,
     };
     let count: Arc<AtomicUsize> = Arc::new(AtomicUsize::new(0));
     let admission: Admission = Admission::acquire(&count, 1).unwrap();
@@ -1504,7 +1508,7 @@ async fn a_stream_ends_with_its_last_event_or_with_an_error() {
         fn start(&mut self, _prompt_tokens: usize) -> String {
             "[start]".into()
         }
-        fn event(&mut self, event: &ChatEvent) -> String {
+        fn event(&mut self, event: &ChatEvent, _tokens: usize) -> String {
             let held: bool = matches!(event, ChatEvent::Content(text) if text == "held");
             match self.fault {
                 Fault::ClosingAtTheEnd if held => self.cancel.store(true, Ordering::Relaxed),
@@ -1532,6 +1536,7 @@ async fn a_stream_ends_with_its_last_event_or_with_an_error() {
                 ..ertlm::GenerationRequest::new(vec![97; 4], 6, SamplerConfig::greedy())
             },
             parser: Box::new(Late),
+            single_call: false,
         };
         let count: Arc<AtomicUsize> = Arc::new(AtomicUsize::new(0));
         let admission: Admission = Admission::acquire(&count, 1).unwrap();
@@ -1686,5 +1691,303 @@ async fn detokenization_checks_the_size_of_the_expanded_token_bytes() {
         if want == 200 {
             assert_eq!(serde_json::from_str::<Value>(&answer).unwrap()["text"], Fixture::SPECIALS[0].0.repeat(n));
         }
+    }
+}
+
+/// Every API tells the speeds and rates of a generation in the same form, in whole answers
+/// and at the end of streams, and they fit the counts of its usage.
+#[tokio::test(flavor = "multi_thread")]
+async fn every_answer_tells_its_timings() {
+    let server = APIServer::new(Fixture::engine(), ServerOptions::new("fixture")).unwrap();
+    let check = |timings: &Value, prompt: u64, cached: u64, generated: u64| {
+        assert_eq!(timings["cached_tokens"], json!(cached), "{timings}");
+        assert_eq!(timings["processed_prompt_tokens"], json!(prompt - cached));
+        assert_eq!(timings["generated_tokens"], json!(generated));
+        assert_eq!(timings["cache_hit_rate"], json!(cached as f64 / prompt as f64));
+        let number = |key: &str| timings[key].as_f64().unwrap_or_else(|| panic!("{key}: {timings}"));
+        let (seconds, speed) = (number("prompt_seconds"), number("prompt_tokens_per_second"));
+        assert!((seconds * speed - (prompt - cached) as f64).abs() < 1e-6);
+        // The first token comes with the prompt.
+        if generated > 1 {
+            let (seconds, speed) = (number("generation_seconds"), number("generation_tokens_per_second"));
+            assert!((seconds * speed - (generated - 1) as f64).abs() < 1e-6);
+        } else {
+            assert_eq!(timings["generation_tokens_per_second"], Value::Null);
+        }
+        assert!(number("time_to_first_token_seconds") >= number("prompt_seconds"));
+        assert!(number("waiting_seconds") >= 0.0);
+        assert_eq!(timings["draft_acceptance_rate"], Value::Null);
+    };
+    let anthropic = [("anthropic-version", "2023-06-01")];
+    let messages = json!([{"role": "user", "content": "How long does this take, and how fast is it?"}]);
+    let mut totals = (0, 0, 0);
+    for (path, headers) in [
+        ("/api/v1/chat", &[][..]),
+        ("/v1/chat/completions", &[]),
+        ("/v1/messages", &anthropic),
+        ("/v1/completions", &[]),
+    ] {
+        for stream in [false, true] {
+            let mut body = json!({"model": "fixture", "messages": messages, "max_tokens": 6, "stream": stream});
+            if path == "/v1/completions" {
+                body = json!({"prompt": format!("A prompt of its own, {stream}"), "max_tokens": 6, "stream": stream});
+            }
+            if stream && path.starts_with("/v1/c") {
+                body["stream_options"] = json!({"include_usage": true});
+            }
+            let (status, _, text) = Fixture::ask(&server, Method::POST, path, headers, Some(body)).await;
+            assert_eq!(status, 200, "{path}: {text}");
+            let parts: Vec<Value> = if stream {
+                let events = Fixture::events(&text).into_iter().filter(|(_, data)| data != "[DONE]");
+                events.map(|(_, data)| serde_json::from_str(&data).unwrap()).collect()
+            } else {
+                vec![serde_json::from_str(&text).unwrap()]
+            };
+            let timed: Vec<&Value> = parts.iter().filter_map(|part| part.get("timings")).collect();
+            assert_eq!(timed.len(), 1, "{path}, stream {stream}: {text}");
+            let usage =
+                parts.iter().rev().filter_map(|part| part.get("usage")).find(|usage| usage.is_object()).unwrap();
+            let count = |key: &str| usage[key].as_u64().unwrap();
+            let (prompt, cached, generated) = match path {
+                "/api/v1/chat" => (count("prompt_tokens"), count("cached_tokens"), count("completion_tokens")),
+                "/v1/messages" => {
+                    let cached = count("cache_read_input_tokens");
+                    (count("input_tokens") + cached, cached, count("output_tokens"))
+                }
+                _ => {
+                    let cached = usage["prompt_tokens_details"]["cached_tokens"].as_u64().unwrap();
+                    (count("prompt_tokens"), cached, count("completion_tokens"))
+                }
+            };
+            if cached < prompt {
+                check(timed[0], prompt, cached, generated);
+            } else {
+                // All of the prompt was known: there is no speed of reading it.
+                assert_eq!(timed[0]["cache_hit_rate"], json!(1.0));
+                assert_eq!(timed[0]["prompt_tokens_per_second"], Value::Null);
+            }
+            totals = (totals.0 + prompt, totals.1 + cached, totals.2 + generated);
+        }
+    }
+    assert!(totals.1 > 0, "no prompt was reused");
+    let (status, _, body) = Fixture::ask(&server, Method::GET, "/api/v1/status", &[], None).await;
+    let state: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(status, 200);
+    assert_eq!(state["requests"], json!({"completed": 8, "cancelled": 0, "failed": 0}));
+    assert_eq!(
+        [&state["prompt_tokens"], &state["cached_tokens"], &state["generated_tokens"]],
+        [&json!(totals.0), &json!(totals.1), &json!(totals.2)]
+    );
+    assert_eq!(state["cache_hit_rate"], json!(totals.1 as f64 / totals.0 as f64));
+    assert_eq!(state["max_pending"], json!(ServerOptions::DEFAULT_MAX_PENDING));
+}
+
+/// ErtLM's own streams tell how far the prompt is, and how many tokens there are.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_native_stream_tells_its_progress() {
+    let server = APIServer::new(Fixture::engine(), ServerOptions::new("fixture")).unwrap();
+    let body = json!({"messages": [{"role": "user", "content": "x".repeat(400)}], "max_tokens": 5, "stream": true});
+    let (status, _, text) = Fixture::ask(&server, Method::POST, "/api/v1/chat", &[], Some(body)).await;
+    assert_eq!(status, 200);
+    let events = Fixture::events(&text);
+    let of = |wanted: &str| -> Vec<Value> {
+        let found = events.iter().filter(|(name, _)| name.as_deref() == Some(wanted));
+        found.map(|(_, data)| serde_json::from_str(data).unwrap()).collect()
+    };
+    let (start, progress, done) = (of("start"), of("progress"), of("done"));
+    let total = start[0]["prompt_tokens"].as_u64().unwrap();
+    assert!(!progress.is_empty() && progress.iter().all(|p| p["prompt_tokens"] == json!(total)));
+    let steps: Vec<u64> = progress.iter().map(|p| p["processed_tokens"].as_u64().unwrap()).collect();
+    assert!(steps.is_sorted() && steps[0] == 0 && steps.last() == Some(&total), "{steps:?}");
+    let counts: Vec<u64> = of("content").iter().map(|c| c["tokens"].as_u64().unwrap()).collect();
+    assert!(counts.is_sorted());
+    assert!(counts.last().copied().unwrap_or(0) <= done[0]["usage"]["completion_tokens"].as_u64().unwrap());
+}
+
+/// What a request finds in the prefix cache would tell one client what another asked: clients
+/// with different keys share nothing, and those with the same key do.
+#[tokio::test(flavor = "multi_thread")]
+async fn clients_with_different_keys_do_not_share_prompts() {
+    let mut options = ServerOptions::new("fixture");
+    options.api_keys = vec!["first".into(), "second".into()];
+    let server = APIServer::new(Fixture::engine(), options).unwrap();
+    let cached = |field: &'static str, value: &'static str| {
+        let server = &server;
+        async move {
+            let body = json!({"messages": [{"role": "user", "content": "A secret of some length to be kept."}],
+                "max_tokens": 1});
+            let (status, _, text) =
+                Fixture::ask(server, Method::POST, "/v1/chat/completions", &[(field, value)], Some(body)).await;
+            assert_eq!(status, 200, "{text}");
+            let answer: Value = serde_json::from_str(&text).unwrap();
+            answer["usage"]["prompt_tokens_details"]["cached_tokens"].as_u64().unwrap()
+        }
+    };
+    assert_eq!(cached("authorization", "Bearer first").await, 0);
+    assert_eq!(cached("authorization", "Bearer second").await, 0);
+    assert!(cached("x-api-key", "first").await > 0);
+    assert!(cached("x-api-key", "second").await > 0);
+}
+
+/// The web interface is there without a key, because it says nothing of the model; what it
+/// asks for is not. Its policy keeps it to this server.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_web_interface_is_served_and_can_be_left_out() {
+    let mut options = ServerOptions::new("fixture");
+    options.api_keys = vec!["key".into()];
+    let engine = Fixture::engine();
+    let server = APIServer::new(Arc::clone(&engine), options.clone()).unwrap();
+    let (status, headers, page) = Fixture::ask(&server, Method::GET, "/", &[], None).await;
+    assert_eq!((status, headers.get("content-type")), (200, Some("text/html; charset=utf-8")));
+    // Every file the page and its scripts name is there, and nothing of another server is named.
+    let mut files: Vec<String> = Vec::new();
+    let mut open = vec![page];
+    while let Some(text) = open.pop() {
+        for name in text.split(['"', '\'']).filter(|part| part.starts_with("/ui/") || part.starts_with("./")) {
+            let path = name.replace("./", "/ui/");
+            if files.contains(&path) {
+                continue;
+            }
+            let (status, headers, text) = Fixture::ask(&server, Method::GET, &path, &[], None).await;
+            assert_eq!(status, 200, "{path}");
+            let policy = headers.get("content-security-policy").unwrap();
+            assert!(policy.contains("default-src 'none'"), "{path}: {policy}");
+            assert!(!policy.contains("http") && !policy.contains('*'), "{path}: {policy}");
+            assert_eq!(headers.get("x-content-type-options"), Some("nosniff"));
+            files.push(path);
+            open.push(text);
+        }
+    }
+    assert!(files.len() >= 5, "{files:?}");
+    // Pages that a model wrote run in a sandbox without an origin.
+    let (_, headers, _) = Fixture::ask(&server, Method::GET, "/ui/preview.html", &[], None).await;
+    let policy = headers.get("content-security-policy").unwrap();
+    assert!(policy.contains("sandbox allow-scripts;") && !policy.contains("allow-same-origin"), "{policy}");
+    for path in ["/api/v1/model", "/api/v1/status"] {
+        assert_eq!(Fixture::ask(&server, Method::GET, path, &[], None).await.0, 401, "{path}");
+    }
+    let (status, headers, _) = Fixture::ask(&server, Method::POST, "/", &[], Some(json!({}))).await;
+    assert_eq!((status, headers.get("allow")), (405, Some("GET, HEAD")));
+    options.web_ui = false;
+    let server = APIServer::new(engine, options).unwrap();
+    for path in ["/", "/ui/app.js"] {
+        assert_eq!(Fixture::ask(&server, Method::GET, path, &[("x-api-key", "key")], None).await.0, 404, "{path}");
+    }
+}
+
+/// A body over the limit is answered with the API's own error, over a connection, to a client
+/// that sends all of it before it reads; and HTTP/2, which has no time limit for a client
+/// that stops reading, is not spoken.
+#[tokio::test(flavor = "multi_thread")]
+async fn over_a_connection_a_body_that_is_too_large_gets_its_answer() {
+    use std::time::Duration;
+
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let mut options = ServerOptions::new("fixture");
+    options.max_body_bytes = 100_000;
+    let handle = APIServer::new(Fixture::engine(), options).unwrap().serve(&[Port::TCP(0)]).await.unwrap();
+    let port = handle.address().unwrap().port();
+    let exchange = |head: String, body: Vec<u8>| async move {
+        let mut client = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        client.write_all(head.as_bytes()).await.unwrap();
+        for piece in body.chunks(8192) {
+            client.write_all(piece).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        let mut answer: Vec<u8> = Vec::new();
+        tokio::time::timeout(Duration::from_secs(30), client.read_to_end(&mut answer)).await.unwrap().unwrap();
+        String::from_utf8_lossy(&answer).into_owned()
+    };
+    let text = json!({"text": "a".repeat(400_000)}).to_string();
+    let head = |length: &str| {
+        format!("POST /api/v1/tokenize HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n{length}\r\n\r\n")
+    };
+    let mut chunked = Vec::new();
+    for piece in text.as_bytes().chunks(5000) {
+        chunked.extend(format!("{:x}\r\n", piece.len()).bytes().chain(piece.iter().copied()).chain(*b"\r\n"));
+    }
+    chunked.extend(b"0\r\n\r\n");
+    for (length, body) in [
+        (format!("Content-Length: {}", text.len()), text.clone().into_bytes()),
+        ("Transfer-Encoding: chunked".to_string(), chunked),
+    ] {
+        let answer = exchange(head(&length), body).await;
+        assert!(answer.starts_with("HTTP/1.1 413 "), "{length}: {answer}");
+        assert!(answer.contains(r#""kind":"too_large""#), "{length}: {answer}");
+    }
+    let mut client = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    client.write_all(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\0\0\0\x04\0\0\0\0\0").await.unwrap();
+    let mut answer: Vec<u8> = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(30), client.read_to_end(&mut answer)).await.unwrap();
+    assert!(answer.is_empty() || answer.starts_with(b"HTTP/1.1 "), "{answer:?}");
+    handle.close(Some(1.0)).await;
+}
+
+/// Calls of one answer after another have ids of their own, and a client that wants a single
+/// call gets an answer that ends with it.
+#[tokio::test]
+async fn an_answer_ends_after_its_first_call_if_asked_to() {
+    use std::sync::atomic::AtomicUsize;
+
+    use ertlm_chat::{ChatEvent, OutputParser, ToolCall};
+    use ertlm_server::runner::{Admission, Generations, Prepared, Runner};
+
+    /// Text, then a call with every further token.
+    struct Calls(usize);
+    impl OutputParser for Calls {
+        fn push(&mut self, _text: &str) -> Vec<ChatEvent> {
+            self.0 += 1;
+            if self.0 == 1 {
+                return vec![ChatEvent::Content("text".into())];
+            }
+            let call = ToolCall { id: format!("call_{}", self.0), name: "f".into(), arguments: Default::default() };
+            vec![ChatEvent::ToolCall(call.clone()), ChatEvent::ToolCall(call)]
+        }
+        fn finish(&mut self) -> Vec<ChatEvent> {
+            vec![ChatEvent::Content("rest".into())]
+        }
+    }
+    let engine = Fixture::engine();
+    for (single_call, calls, reason) in [(true, 1, "end"), (false, 6, "length")] {
+        let mut request = ertlm::GenerationRequest::new(vec![97; 4], 4, SamplerConfig::greedy());
+        request.ignore_end = true;
+        // (Bytes above 127 alone are held back as parts of characters.)
+        let prepared = Prepared { request, parser: Box::new(Calls(0)), single_call };
+        let admission = Admission::acquire(&Arc::new(AtomicUsize::new(0)), 1).unwrap();
+        let render = |outcome: &ertlm_server::runner::Outcome, result: &ertlm::GenerationResult| json!({"calls": outcome.tool_calls.len(), "content": outcome.content, "reason": result.finish_reason});
+        let mut response =
+            Runner::respond(&engine, prepared, admission, &Generations::new(), None, render).await.unwrap();
+        let answer: Value = serde_json::from_str(&response.text().await.unwrap()).unwrap();
+        assert_eq!(answer["reason"], reason, "{answer}");
+        assert!(answer["calls"].as_u64().unwrap() <= calls, "{answer}");
+        if single_call {
+            assert_eq!((&answer["calls"], &answer["content"]), (&json!(1), &json!("text")));
+        }
+    }
+}
+
+#[tokio::test]
+async fn parameters_that_promise_what_is_not_done_are_refused() {
+    let server = APIServer::new(Fixture::engine(), ServerOptions::new("fixture")).unwrap();
+    let user = json!([{"role": "user", "content": "hi"}]);
+    let schema = json!({"format": {"type": "json_schema", "schema": {"type": "object"}}});
+    for (path, field, value, status) in [
+        ("/v1/chat/completions", "functions", json!([{"name": "f"}]), 400),
+        ("/v1/chat/completions", "function_call", json!("auto"), 400),
+        ("/v1/chat/completions", "best_of", json!(2), 400),
+        ("/v1/chat/completions", "best_of", json!(1), 200),
+        ("/v1/chat/completions", "reasoning_effort", json!("none"), 200),
+        ("/v1/messages", "output_config", schema, 400),
+        ("/v1/messages", "output_config", json!({"effort": "high"}), 200),
+        // An answer that is begun, and instructions in the middle.
+        ("/v1/messages", "messages", json!([user[0], {"role": "assistant", "content": "It is"}]), 400),
+        ("/v1/messages", "messages", json!([user[0], {"role": "system", "content": "Be brief."}]), 200),
+    ] {
+        let mut body = json!({"messages": user, "max_tokens": 1});
+        body[field] = value;
+        let headers = [("anthropic-version", "2023-06-01")];
+        let (got, _, text) = Fixture::ask(&server, Method::POST, path, &headers, Some(body)).await;
+        assert_eq!(got, status, "{path} {field}: {text}");
     }
 }

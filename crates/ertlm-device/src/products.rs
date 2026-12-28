@@ -1106,6 +1106,7 @@ impl Device {
             };
             kernel.uses(product.weights.memory(), mibri::Access::Read);
             kernel.uses(&tables, mibri::Access::Read);
+            self.spend(&[product.rows, columns, n]);
             self.run(kernel, size)?;
         }
         Ok(())

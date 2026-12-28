@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-use ertlm::{Engine, EngineConfig, GenerationRequest, GenerationResult, SamplerConfig};
+use ertlm::{DeviceChoice, Engine, EngineConfig, GenerationRequest, GenerationResult, SamplerConfig};
 use ertlm_gguf::{GGUFArray, GGUFValue, GGUFWriter};
 use ertlm_quant::GGMLType;
 use ertlm_tokenizer::ByteLevel;
@@ -105,6 +105,7 @@ impl Fixture {
 
     pub fn engine(path: &Path, prefix_cache: usize) -> Engine {
         let mut config: EngineConfig = EngineConfig::new(path.to_path_buf());
+        config.device = DeviceChoice::CPU;
         config.device_options.threads = Some(2);
         config.prefix_cache = prefix_cache;
         config.prefill_chunk = Some(5);

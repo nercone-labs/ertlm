@@ -9,7 +9,10 @@ running big open-weight models on consumer hardware.
 - A library (`ertlm`), a command (`ertlm`) and an HTTP server with three APIs:
   ErtLM's own REST API, an OpenAI-compatible API (chat completions,
   completions, models) and an Anthropic-compatible API (messages, token
-  counting), with streaming, tool calls and reasoning.
+  counting), with streaming, tool calls and reasoning. Every answer tells its
+  speeds, cache hit rate and waiting time.
+- A [web interface](docs/web-ui.md) at the server's address to chat with the model.
+  It is a part of the program and loads nothing from anywhere else.
 - Runs on the CPU and on GPUs, through Vulkan, CUDA, HIP (ROCm) or Metal. The
   kernels are one source for all of them, written in Rust with
   [Mibri](https://github.com/nercone-dev/mibri); one binary serves every
@@ -82,18 +85,21 @@ build without it:
 cargo install ertlm-cli --no-default-features
 ```
 
-Select a GPU with `--device gpu`. See [Choosing a device](docs/cli.md#choosing-a-device)
+The best GPU is used if there is one, and the processor otherwise. See
+[Choosing a device](docs/cli.md#choosing-a-device)
 and [NemoChonk GGUF support](docs/cli.md#mistral-5-nano-and-flash-preview).
 
 ## Usage
 
 ```bash
-ertlm chat Qwen3.6-27B-Q4_K_M.gguf --device gpu
+ertlm chat Qwen3.6-27B-Q4_K_M.gguf
 ```
 
 ```bash
-ertlm serve Qwen3.6-27B-Q4_K_M.gguf --device gpu --port 8080
+ertlm serve Qwen3.6-27B-Q4_K_M.gguf --port 8080
 ```
+
+Then open <http://127.0.0.1:8080/> to chat, or ask one of the APIs:
 
 ```bash
 curl http://127.0.0.1:8080/v1/chat/completions \

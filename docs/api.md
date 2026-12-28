@@ -67,10 +67,33 @@ still generating gets 503, and a stream ends with an error event instead of
 its final event. A stream always ends with one of the two: its final event
 (the answer is complete) or an error event (it is not).
 
-The `serve` command defaults to `--prefix-cache 0`. A positive value retains
-recent prompt and answer states for reuse. When enabled, clients share
-this cache and may infer that a recent request began with a supplied text
-from the response time or `cached_tokens`.
+The server keeps the state of recent prompts and answers for reuse (`--prefix-cache`, 4 by default). Only requests
+with the same API key reuse each other's. Clients that share a key, or use a server without
+keys, may learn from the response time or `cached_tokens` that a recent request began with
+a text they send. `--prefix-cache 0` turns it off.
+
+## Speeds and rates
+
+Every answer of a generation carries `timings` beside its usage, in the same form in all three APIs. In
+streams it comes with the event that gives the reason of the end (`done`, the last chunk with a
+`finish_reason`, `message_delta`). Clients that do not know the field ignore it.
+
+| Field | |
+|---|---|
+| `cache_hit_rate` | the part of the prompt that was reused from a recent request, from 0 to 1 |
+| `cached_tokens`, `processed_prompt_tokens` | prompt tokens that were reused, and those that were computed |
+| `prompt_seconds`, `prompt_tokens_per_second` | the time to compute them and its speed (`null` if all were reused) |
+| `generated_tokens` | tokens of the answer |
+| `generation_seconds`, `generation_tokens_per_second` | the time after the first token, which comes with the prompt, and the speed of the others |
+| `time_to_first_token_seconds` | from the start of the generation, waiting included |
+| `waiting_seconds` | time the request waited for the steps of others and for its client to read. It is no part of the other times, so the speeds are the model's also when a server is busy |
+| `drafted_tokens`, `accepted_tokens`, `draft_acceptance_rate` | tokens that were guessed ahead and checked, those that were right, and their part (`null` without guesses) |
+
+The end of an answer (`done` and the like, or an answer that is not streamed) comes once its state is kept for the next
+message. While other requests run that takes a turn of theirs.
+
+`GET /api/v1/status` gives the sums over all generations since the server started. Of cancelled ones
+only what was done counts.
 
 Chat requests that exceed the [template limits](cli.md#chat-template-limits)
 return HTTP 400. This can happen within the HTTP body size limit, for
@@ -103,7 +126,12 @@ content, `suffix`, `echo`, `response_format` other than `{"type": "text"}`,
 a `logit_bias` that is not empty, and `tool_choice` `"required"` or a named
 function (forcing a call is not supported). They are refused rather than
 ignored: an answer in free text where JSON was asked for would look like a
-success. `tool_choice: "none"` hides the tools from the model. At most 16
+success. `tool_choice: "none"` hides the tools from the model. `functions` and `function_call`, the predecessors
+of tools, and `best_of` other than 1 are refused, too. `parallel_tool_calls: false` ends an answer after its first
+tool call. (`strict` of a function is not enforced.) Without tools in the request nothing is
+read as a tool call: what looks like one is text. Tools are refused for models whose calls ErtLM cannot
+read (DeepSeek's). `reasoning_effort: "none"` turns reasoning off. A last message of the assistant is a turn that is
+over: the answer begins a new one. At most 16
 stop texts of up to 256 bytes each are accepted, and `max_tokens` must be at
 least 1. `top_p` is between 0 and 1 inclusive. A `developer` message is
 given to the model as a system message unless its chat template knows the
@@ -121,8 +149,10 @@ chat template get a 400; `/v1/completions` works with any model.
 
 As in Anthropic's API, the model does not think unless `thinking` is
 `enabled` or `adaptive`; `budget_tokens` is not enforced. Thinking blocks carry
-an empty `signature`. Image and document blocks, and `tool_choice` `any` or
-`tool`, are refused with a 400. `message_start` reports the whole prompt as
+an empty `signature`. Image and document blocks, `tool_choice` `any` or
+`tool`, `output_config.format` and a last message of the assistant (a prefill) are refused with a 400;
+`output_config.effort` is not enforced. `disable_parallel_tool_use` ends an answer after its first tool
+use. Messages with the role `system` are taken where the model's template takes them. `message_start` reports the whole prompt as
 `input_tokens`; the `usage` of `message_delta` gives the final split into
 `input_tokens` and `cache_read_input_tokens`.
 
@@ -130,12 +160,13 @@ an empty `signature`. Image and document blocks, and `tool_choice` `any` or
 
 | Endpoint | Body | Answer |
 |---|---|---|
-| `GET /api/v1/health` | | `{"status": "ok"}` (no key needed) |
-| `GET /api/v1/model` | | architecture, context lengths, vocabulary size, size |
+| `GET /api/v1/health` | | `{"status": "ok"}`, or 503 with `"failed"` once the device failed, after which only a new start helps (no key needed) |
+| `GET /api/v1/model` | | architecture, context lengths, vocabulary size, size, device, default sampling, whether tool calls are read |
+| `GET /api/v1/status` | | requests, tokens, cache hit rate and speeds since the start, and how many requests are running or waiting |
 | `POST /api/v1/tokenize` | `{"text", "specials": false}` | `{"tokens"}` |
 | `POST /api/v1/detokenize` | `{"tokens"}` | `{"text"}` |
 | `POST /api/v1/generate` | `{"prompt"` or `"tokens", "specials": true, "max_tokens", "sampler", "stop", "stream"}` | `{"content", "finish_reason", "usage", …}` |
-| `POST /api/v1/chat` | `{"messages", "tools", "thinking", "preserve_thinking", "reasoning_effort", "template_variables", "max_tokens", "sampler", "stop", "stream"}` | `{"reasoning", "content", "tool_calls", "finish_reason", "stop", "usage"}` |
+| `POST /api/v1/chat` | `{"messages", "tools", "thinking", "preserve_thinking", "reasoning_effort", "template_variables", "max_tokens", "sampler", "stop", "parallel_tool_calls", "stream"}` | `{"reasoning", "content", "tool_calls", "finish_reason", "stop", "usage", "timings"}` |
 
 `sampler` holds the sampling fields (`temperature`, `top_k`, `top_p`,
 `min_p`, `presence_penalty`, `frequency_penalty`, `repetition_penalty`,
@@ -147,8 +178,11 @@ reached; `stop` names it), `length` or `cancelled`. `usage` counts
 `prompt_tokens`, `cached_tokens` (reused from a recent request),
 `completion_tokens`, and the seconds spent on each.
 
-A streamed response is server-sent events: `start`, then `reasoning`,
-`content` and `tool_call` as they are produced, then `done` (or `error`).
+A streamed response is server-sent events: `start`, then `progress` before the first pass over the prompt and
+after each (`prompt_tokens`, `cached_tokens`, and `processed_tokens`, those that are done, the cached ones
+among them), `reasoning`,
+`content` (`text`, and `tokens`, the number generated so far) and `tool_call` as they are produced, then
+`done` (or `error`).
 
 Errors are `{"error": {"kind", "message"}}` with an HTTP status: 400 for a bad
 request, 401 without a valid key (with a `WWW-Authenticate` field), 403 for

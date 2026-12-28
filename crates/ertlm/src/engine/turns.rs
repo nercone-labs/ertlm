@@ -1,4 +1,5 @@
 use std::sync::{Condvar, Mutex};
+use std::time::Instant;
 
 /// A lock granted in the order it was asked for: the requests running at once
 /// take one step each in turn.
@@ -14,6 +15,14 @@ pub(super) struct FairGuard<'a> {
 impl FairLock {
     pub fn new() -> FairLock {
         FairLock { tickets: Mutex::new((0, 0)), turn: Condvar::new() }
+    }
+
+    /// Take a turn, and add the seconds it took to get it.
+    pub fn lock_timed(&self, waited: &mut f64) -> FairGuard<'_> {
+        let asked = Instant::now();
+        let guard = self.lock();
+        *waited += asked.elapsed().as_secs_f64();
+        guard
     }
 
     pub fn lock(&self) -> FairGuard<'_> {

@@ -815,17 +815,22 @@ impl<'a> AttentionSource<'a> {
 
     fn check(&self, device: &Device, s: AttentionShape, end: usize) -> Result<(), DeviceError> {
         let cache = &self.cache;
+        // A selection may name any row, whatever the window.
+        let window = if self.selection.is_some() { usize::MAX } else { self.window };
         if !std::ptr::eq(Arc::as_ptr(cache.pages.pool().device()), device)
             || s.kv_heads.checked_mul(s.head_dim) != Some(cache.width())
             || self.per_row == 0
             || self.window == 0
             || cache.len() < end / self.per_row
-            || cache.kept_from() > ((s.start + 1) / self.per_row).saturating_sub(self.window)
+            || cache.kept_from() > ((s.start + 1) / self.per_row).saturating_sub(window)
         {
             return Err(DeviceError::argument("attention: shape does not match the cache"));
         }
         if let Some(chosen) = self.selection {
             chosen.check(device, s.n, s.start, self.per_row)?;
+            if !chosen.is_complete() {
+                return Err(DeviceError::argument("attention: the selection has blocks that are not complete"));
+            }
         }
         Ok(())
     }
@@ -898,6 +903,7 @@ impl Device {
         }
         let index = |value: usize| Size::index(value, WHAT);
         // Every source in parts, which are joined together.
+        self.spend(&[results, 2, end]);
         let plans: Vec<SourcePlan> = sources
             .iter()
             .map(|source| {

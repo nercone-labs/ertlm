@@ -58,7 +58,7 @@ pub struct Backend {
     /// Rope frequency tables, uploaded once each.
     ropes: Mutex<HashMap<Vec<u32>, Arc<DeviceBuffer>>>,
     /// Key/value caches and indexers.
-    pub(crate) caches: CachePages,
+    pub(crate) caches: Arc<CachePages>,
     /// Bytes of pinned memory held by matrices left in host memory.
     pub(crate) pinned: Arc<AtomicUsize>,
     pub(crate) expert_caches: Arc<ExpertCaches>,
@@ -68,6 +68,8 @@ pub struct Backend {
     pub(crate) ahead: Copier,
     /// Moves experts into the slots of others.
     pub(crate) mover: Copier,
+    /// See [`Backend::skipped`].
+    skipped: Vec<String>,
 }
 
 /// `len` f32 values on the device.
@@ -89,31 +91,51 @@ impl Tensor {
 impl Backend {
     /// Open the device that `choice` names.
     pub fn open(choice: DeviceChoice, options: DeviceOptions) -> Result<Backend, ComputeError> {
-        Backend::open_device(&choice.find()?, options)
+        let mut failure = ComputeError::Unsupported(format!("there is no device {choice}"));
+        let mut skipped: Vec<String> = Vec::new();
+        for info in choice.find()? {
+            match Backend::open_device(&info, options.clone()) {
+                Err(error) => {
+                    skipped.push(format!("{} ({}): {error}", DeviceChoice::name_of(info.backend), info.name));
+                    failure = error;
+                }
+                Ok(backend) => return Ok(Backend { skipped, ..backend }),
+            }
+        }
+        Err(failure)
     }
 
     pub fn open_device(info: &DeviceInfo, options: DeviceOptions) -> Result<Backend, ComputeError> {
         let device = Device::open(info, Backend::settings(&options, options.memory))?;
         let expert_caches = Arc::new(ExpertCaches::default());
-        let reclaimed = Arc::clone(&expert_caches);
-        device.set_reclaim(Some(Box::new(move |missing| reclaimed.reclaim(missing))));
+        let caches = Arc::new(CachePages::new(
+            options.kv_type,
+            options.kv_floor,
+            options.kv_positions.unwrap_or(DeviceOptions::DEFAULT_KV_POSITIONS),
+        ));
+        // An allocation that finds no memory takes what caches left unused, then experts'.
+        // (The pages hold the device, which holds this.)
+        let (reclaimed, pages) = (Arc::clone(&expert_caches), Arc::downgrade(&caches));
+        device.set_reclaim(Some(Box::new(move |missing| {
+            let trimmed = pages.upgrade().map_or(0, |pages| pages.trim());
+            if trimmed < missing {
+                reclaimed.reclaim(missing - trimmed);
+            }
+        })));
         Ok(Backend {
             device,
             processor: OnceLock::new(),
             workers: Workers::new(options.threads),
             profile: options.profile.then(Profile::default),
             ropes: Mutex::default(),
-            caches: CachePages::new(
-                options.kv_type,
-                options.kv_floor,
-                options.kv_positions.unwrap_or(DeviceOptions::DEFAULT_KV_POSITIONS),
-            ),
+            caches,
             pinned: Arc::default(),
             expert_caches,
             ring: CopyRing::default(),
             calls: Mutex::default(),
             ahead: Copier::new("ertlm-ahead"),
             mover: Copier::new("ertlm-mover"),
+            skipped: Vec::new(),
             options,
         })
     }
@@ -124,6 +146,18 @@ impl Backend {
 
     pub fn device(&self) -> &Arc<Device> {
         &self.device
+    }
+
+    /// Better devices that [`DeviceChoice::Auto`] passed over because they did not
+    /// open, and why.
+    pub fn skipped(&self) -> &[String] {
+        &self.skipped
+    }
+
+    /// Why nothing can be computed any more, if a device failed.
+    pub fn failure(&self) -> Option<ComputeError> {
+        let processor = self.processor.get().and_then(|processor| processor.failure());
+        self.device.failure().or(processor).map(ComputeError::from)
     }
 
     /// The processor as a device.

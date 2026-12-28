@@ -12,10 +12,11 @@ use tokio::io::{AsyncRead, AsyncWriteExt, DuplexStream, ReadBuf};
 use tokio::sync::{oneshot, watch};
 use tokio::time::Instant;
 
-use ertlm::{Engine, FinishReason, GenerationRequest, GenerationResult, Random, SamplerConfig};
+use ertlm::{Engine, FinishReason, GenerationEvent, GenerationRequest, GenerationResult, Random, SamplerConfig};
 use ertlm_chat::{ChatEvent, Conversation, OutputParser, PlainParser, ToolCall};
 
 use crate::errors::APIError;
+use crate::statistics::Statistics;
 
 /// What to generate, as every API describes it after parsing.
 #[derive(Clone, Debug)]
@@ -24,6 +25,10 @@ pub struct GenerationOptions {
     pub max_tokens: Option<usize>,
     pub sampler: SamplerConfig,
     pub stop: Vec<String>,
+    /// End the answer after its first tool call.
+    pub single_call: bool,
+    /// See [`GenerationRequest::cache_scope`].
+    pub cache_scope: u64,
 }
 
 /// A prepared generation: the request for the engine and the parser that
@@ -31,6 +36,8 @@ pub struct GenerationOptions {
 pub struct Prepared {
     pub request: GenerationRequest,
     pub parser: Box<dyn OutputParser>,
+    /// See [`GenerationOptions::single_call`].
+    pub single_call: bool,
 }
 
 /// Everything a finished generation produced.
@@ -45,7 +52,14 @@ pub struct Outcome {
 pub trait StreamFormat: Send {
     /// Events sent before any text.
     fn start(&mut self, prompt_tokens: usize) -> String;
-    fn event(&mut self, event: &ChatEvent) -> String;
+    /// `processed` of the prompt's `total` tokens are done, `cached` of them from
+    /// before. An API without a word for it says nothing.
+    fn progress(&mut self, total: usize, cached: usize, processed: usize) -> String {
+        let _ = (total, cached, processed);
+        String::new()
+    }
+    /// A part of the answer; `tokens` were generated so far.
+    fn event(&mut self, event: &ChatEvent, tokens: usize) -> String;
     fn finish(&mut self, result: &GenerationResult) -> String;
     /// An error after the stream began (the HTTP status is already sent).
     fn error(&mut self, error: &APIError) -> String;
@@ -91,6 +105,34 @@ impl Outcome {
     }
 }
 
+/// Ends an answer after its first tool call, for clients that want no more.
+struct FirstCall {
+    wanted: bool,
+    seen: bool,
+}
+
+impl FirstCall {
+    /// `events` up to the first tool call.
+    fn cut(&mut self, mut events: Vec<ChatEvent>) -> Vec<ChatEvent> {
+        if self.seen {
+            events.clear();
+        } else if self.wanted
+            && let Some(at) = events.iter().position(|event| matches!(event, ChatEvent::ToolCall(_)))
+        {
+            events.truncate(at + 1);
+            self.seen = true;
+        }
+        events
+    }
+
+    /// The generation was stopped by this: the answer is complete.
+    fn settle(&self, result: &mut GenerationResult) {
+        if self.seen && result.finish_reason == FinishReason::Cancelled {
+            result.finish_reason = FinishReason::End;
+        }
+    }
+}
+
 impl Runner {
     const STREAM_BUFFER_BYTES: usize = 64 * 1024;
 
@@ -128,6 +170,7 @@ impl Runner {
         let max_tokens: usize = options.max_tokens.unwrap_or(room).min(room);
         let mut request: GenerationRequest = GenerationRequest::new(prompt, max_tokens, options.sampler.clone());
         request.stop = options.stop.clone();
+        request.cache_scope = options.cache_scope;
         if options.max_tokens == Some(0) {
             return Err(APIError::invalid("max_tokens must be at least 1"));
         }
@@ -144,7 +187,7 @@ impl Runner {
     ) -> Result<Prepared, APIError> {
         tokio::task::spawn_blocking(Self::chat_task(Arc::clone(engine), conversation, options, id_prefix))
             .await
-            .map_err(|e| APIError::internal(e.to_string()))?
+            .map_err(|_| APIError::panicked())?
     }
 
     pub(crate) fn chat_task(
@@ -159,9 +202,13 @@ impl Runner {
                     "the served model has no chat template: give it a raw prompt (completions)",
                 ));
             }
+            if !conversation.tools.is_empty() && !engine.reads_tool_calls() {
+                return Err(APIError::invalid("the tool calls of the served model are not supported: send no tools"));
+            }
             let limit = engine.context_length().saturating_sub(1);
             let (prompt, parser) = engine.chat_prompt_bounded(&conversation, &id_prefix, limit)?;
-            Ok(Prepared { request: Runner::request(&engine, prompt, &options)?, parser })
+            let request = Runner::request(&engine, prompt, &options)?;
+            Ok(Prepared { request, parser, single_call: options.single_call })
         }
     }
 
@@ -175,7 +222,7 @@ impl Runner {
     ) -> Result<Prepared, APIError> {
         tokio::task::spawn_blocking(Self::raw_task(Arc::clone(engine), text, specials, options))
             .await
-            .map_err(|e| APIError::internal(e.to_string()))?
+            .map_err(|_| APIError::panicked())?
     }
 
     pub(crate) fn raw_task(
@@ -195,7 +242,8 @@ impl Runner {
             if let Some(id) = bos {
                 tokens.insert(0, id);
             }
-            Ok(Prepared { request: Runner::request(&engine, tokens, &options)?, parser: Box::new(PlainParser) })
+            let request = Runner::request(&engine, tokens, &options)?;
+            Ok(Prepared { request, parser: Box::new(PlainParser), single_call: false })
         }
     }
 
@@ -224,25 +272,25 @@ impl Runner {
         // Dropped with this future (the server closing), or with the body.
         let cancel: CancelOnDrop = CancelOnDrop(Arc::clone(&prepared.request.cancel));
         let (sender, mut receiver) = oneshot::channel::<Result<String, APIError>>();
+        let statistics = generations.statistics();
         tokio::task::spawn_blocking(move || {
             let _admission: Admission = admission;
-            let Prepared { request, mut parser } = prepared;
+            let Prepared { request, mut parser, single_call } = prepared;
             let mut outcome: Outcome = Outcome::default();
-            let result = engine.generate(&request, &mut |text: &str| {
-                for event in parser.push(text) {
-                    outcome.apply(event);
-                }
-                true
+            let mut first: FirstCall = FirstCall { wanted: single_call, seen: false };
+            let mut result = engine.generate(&request, &mut |text: &str| {
+                first.cut(parser.push(text)).into_iter().for_each(|event| outcome.apply(event));
+                !first.seen
             });
+            result.iter_mut().for_each(|result| first.settle(result));
+            statistics.record(&result);
             let answer: Result<String, APIError> = result.map_err(APIError::from).and_then(|result| {
                 // Stopped from outside: by the client leaving (nobody reads
                 // this) or by the server closing.
                 if result.finish_reason == FinishReason::Cancelled {
                     return Err(APIError::unavailable());
                 }
-                for event in parser.finish() {
-                    outcome.apply(event);
-                }
+                first.cut(parser.finish()).into_iter().for_each(|event| outcome.apply(event));
                 Ok(render(&outcome, &result).to_string())
             });
             let _ = sender.send(answer);
@@ -313,9 +361,11 @@ impl Runner {
         let mut closing = generations.closing.subscribe();
         let runtime: tokio::runtime::Handle = tokio::runtime::Handle::current();
         let engine: Arc<Engine> = Arc::clone(engine);
+        let statistics = generations.statistics();
         tokio::task::spawn_blocking(move || {
             let _admission: Admission = admission;
-            let Prepared { request, mut parser } = prepared;
+            let Prepared { request, mut parser, single_call } = prepared;
+            let mut first: FirstCall = FirstCall { wanted: single_call, seen: false };
             let mut write = |frame: String| -> bool {
                 // A failed write can leave a partial event. Appending an
                 // error or a completion to it would corrupt the stream.
@@ -340,12 +390,20 @@ impl Runner {
                     write(format.error(&APIError::unavailable()));
                     return;
                 }
-                let mut send_events = |events: Vec<ChatEvent>, format: &mut dyn StreamFormat| -> bool {
-                    events.iter().all(|e| send(format.event(e)))
-                };
-                let result = engine.generate(&request, &mut |text: &str| {
-                    send_events(parser.push(text), format.as_mut()) && !request.cancelled()
+                let mut generated: usize = 0;
+                let mut result = engine.generate_events(&request, &mut |event| match event {
+                    GenerationEvent::Prompt { total, cached, processed } => {
+                        send(format.progress(total, cached, processed))
+                    }
+                    GenerationEvent::Text { text, tokens } => {
+                        generated = tokens;
+                        first.cut(parser.push(text)).iter().all(|e| send(format.event(e, tokens)))
+                            && !first.seen
+                            && !request.cancelled()
+                    }
                 });
+                result.iter_mut().for_each(|result| first.settle(result));
+                statistics.record(&result);
                 // What ends the stream is written whatever was asked of the
                 // generation since (a client that left reads nothing, and
                 // the write fails): a stream ends with its last event or
@@ -357,7 +415,7 @@ impl Runner {
                         write(format.error(&APIError::unavailable()));
                     }
                     Ok(result) => {
-                        if parser.finish().iter().all(|e| write(format.event(e))) {
+                        if first.cut(parser.finish()).iter().all(|e| write(format.event(e, generated))) {
                             write(format.finish(&result));
                         }
                     }
@@ -566,6 +624,7 @@ pub struct Generations {
     /// The first shutdown deadline is shared by all streams, including
     /// those still starting as the server closes.
     closing: watch::Sender<Option<Instant>>,
+    statistics: Arc<Statistics>,
 }
 
 impl Generations {
@@ -574,6 +633,11 @@ impl Generations {
 
     pub fn new() -> Generations {
         Generations::default()
+    }
+
+    /// The sums over those that are over.
+    pub fn statistics(&self) -> Arc<Statistics> {
+        Arc::clone(&self.statistics)
     }
 
     /// Have a request stopped when the server closes.
@@ -615,7 +679,7 @@ impl Admission {
         self,
         task: impl FnOnce() -> Result<T, APIError> + Send + 'static,
     ) -> Result<(T, Self), APIError> {
-        tokio::task::spawn_blocking(move || Ok((task()?, self))).await.map_err(|e| APIError::internal(e.to_string()))?
+        tokio::task::spawn_blocking(move || Ok((task()?, self))).await.map_err(|_| APIError::panicked())?
     }
 
     /// Take a place if fewer than `limit` are taken.

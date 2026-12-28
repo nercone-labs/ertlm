@@ -80,6 +80,8 @@ pub struct QwenParser {
     /// content if what follows turns out not to be a call.
     before: String,
     tools: Vec<Tool>,
+    /// Whether tool calls are looked for.
+    reads_calls: bool,
     calls: usize,
     id_prefix: String,
 }
@@ -104,9 +106,16 @@ impl QwenParser {
             blank: 0,
             before: String::new(),
             tools,
+            reads_calls: true,
             calls: 0,
             id_prefix: id_prefix.to_string(),
         }
+    }
+
+    /// Reasoning only: what looks like a tool call is the text it is, as in an answer
+    /// to somebody who offered no tools.
+    pub fn without_calls(self) -> QwenParser {
+        QwenParser { reads_calls: false, ..self }
     }
 
     /// The output not yet decided.
@@ -211,6 +220,12 @@ impl QwenParser {
                 self.blank = 0;
                 self.state = State::Content;
                 true
+            }
+            State::Content if !self.reads_calls => {
+                let all: usize = self.text().len();
+                QwenParser::emit(events, State::Content, self.text());
+                self.take(all);
+                false
             }
             State::Content => {
                 if let Some(at) = self.text()[self.blank..].find(QwenParser::CALL_OPEN).map(|at| self.blank + at) {
@@ -418,6 +433,8 @@ impl OutputParser for QwenParser {
 pub struct MistralParser {
     held: String,
     state: MistralState,
+    /// Whether tool calls are looked for.
+    reads_calls: bool,
     calls: usize,
     id_prefix: String,
 }
@@ -438,17 +455,26 @@ impl MistralParser {
         Self {
             held: String::new(),
             state: MistralState::Text(starts_in_reasoning),
+            reads_calls: true,
             calls: 0,
             id_prefix: id_prefix.into(),
         }
+    }
+
+    /// As [`QwenParser::without_calls`].
+    pub fn without_calls(self) -> Self {
+        Self { reads_calls: false, ..self }
     }
 
     fn step(&mut self, events: &mut Vec<ChatEvent>, last: bool) -> bool {
         match &mut self.state {
             MistralState::Text(reasoning) => {
                 let state: State = if *reasoning { State::Reasoning } else { State::Content };
-                let markers: &[&str] =
-                    if *reasoning { &[Self::THINK_CLOSE, Self::THINK_OPEN] } else { &[Self::THINK_OPEN, Self::CALL] };
+                let markers: &[&str] = match (*reasoning, self.reads_calls) {
+                    (true, _) => &[Self::THINK_CLOSE, Self::THINK_OPEN],
+                    (false, true) => &[Self::THINK_OPEN, Self::CALL],
+                    (false, false) => &[Self::THINK_OPEN],
+                };
                 if let Some((at, tag)) = markers.iter().filter_map(|tag| self.held.find(tag).map(|at| (at, *tag))).min()
                 {
                     QwenParser::emit(events, state, &self.held[..at]);

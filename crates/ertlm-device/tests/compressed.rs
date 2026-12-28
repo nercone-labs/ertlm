@@ -263,3 +263,35 @@ fn layer_norms_and_gated_additions_equal_their_definitions() {
         }
     });
 }
+
+/// Groups of keys, whose last may not be complete, are no selection for an
+/// attention, and a selection does not reach rows that were given up.
+#[test]
+fn attention_refuses_selections_of_rows_that_are_not_there() {
+    Fixture::each(|device| {
+        let (heads, dim, per_key, size) = (2usize, 32usize, 1usize, 8usize);
+        let (count, n) = (1100usize, 2usize);
+        let start = count - n;
+        let pool = PagePool::new(device, PagedKeys::page_bytes(dim), 0).unwrap();
+        let mut keys = PagedKeys::new(&pool, dim).unwrap();
+        keys.append(&device.upload_f32(&Fixture::random(count * dim, 1)).unwrap(), count).unwrap();
+        let queries = device.upload_f32(&Fixture::random(n * heads * dim, 2)).unwrap();
+        let query = KeyQuery { queries: &queries, weights: None, n, start, heads, per_key, rows: 1, top: 4 };
+        let (chosen, groups) = keys.select(&query, KeyGroups::Choose { size, top: 3 }).unwrap();
+        let groups = groups.unwrap();
+        let pages = PagePool::new(device, KVType::F16.page_bytes(heads * dim, false).unwrap(), 0).unwrap();
+        let mut cache = PagedKV::new(&pages, KVType::F16, heads * dim, false).unwrap();
+        let rows = device.upload_f32(&Fixture::random(count * heads * dim, 3)).unwrap();
+        cache.append(&rows, &rows, count).unwrap();
+        let shape = AttentionShape { n, start, heads, kv_heads: heads, head_dim: dim };
+        let mut out = device.alloc(n * heads * dim * 4).unwrap();
+        let mut attend = |cache: &mut PagedKV, selection, window| {
+            let source = AttentionSource { cache, per_row: 1, window, selection: Some(selection), tails: false };
+            device.attention(&queries, false, None, shape, &mut [source], &mut out).and_then(|()| device.synchronize())
+        };
+        attend(&mut cache, &chosen, usize::MAX).unwrap();
+        assert!(attend(&mut cache, &groups, usize::MAX).is_err());
+        cache.forget(3 * PagedKV::PAGE);
+        assert!(attend(&mut cache.fork(), &chosen, 1).is_err());
+    });
+}

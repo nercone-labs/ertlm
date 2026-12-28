@@ -19,6 +19,20 @@ pub struct GenerationRequest {
     /// Set to stop the generation: it is checked between prompt chunks and
     /// before every token (a request waiting its turn takes that step first).
     pub cancel: Arc<AtomicBool>,
+    /// Whose request it is, as far as the prefix cache goes: only requests of the
+    /// same scope continue each other's sequences. How long an answer takes tells
+    /// whether its prompt was there before, which strangers must not learn.
+    pub cache_scope: u64,
+}
+
+/// What a generation tells while it runs.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum GenerationEvent<'a> {
+    /// A pass over the prompt is done: `processed` of its `total` tokens are,
+    /// `cached` of which came from a recent request.
+    Prompt { total: usize, cached: usize, processed: usize },
+    /// The next piece of the answer, and the tokens generated so far.
+    Text { text: &'a str, tokens: usize },
 }
 
 /// Why a generation ended.
@@ -41,13 +55,50 @@ pub struct Usage {
     pub prompt_tokens: usize,
     /// Prompt tokens whose state was reused from a recent request.
     pub cached_tokens: usize,
+    /// Prompt tokens that were computed: the others, unless the request was cancelled
+    /// before its answer began.
+    pub processed_tokens: usize,
     pub completion_tokens: usize,
-    /// Tokens guessed by prompt lookup or the model's prediction layers, and how many of them
-    /// were right (each right guess saved a pass of the model).
+    /// Tokens guessed by prompt lookup, a draft model or the model's prediction layers, and how
+    /// many of them were right (each right guess saved a pass of the model).
     pub drafted_tokens: usize,
     pub accepted_tokens: usize,
+    /// Seconds spent on the prompt and on the answer, without `waiting_seconds`.
     pub prompt_seconds: f64,
     pub generation_seconds: f64,
+    /// Seconds the request waited: for the steps of other requests, and for
+    /// whoever takes its text.
+    pub waiting_seconds: f64,
+    /// Seconds from the start to the first token, waiting included.
+    pub first_token_seconds: Option<f64>,
+}
+
+impl Usage {
+    /// The part of the prompt that was reused, from 0 to 1. (What a cancelled request never came
+    /// to is no part of it.)
+    pub fn cache_hit_rate(&self) -> f64 {
+        self.cached_tokens as f64 / (self.cached_tokens + self.processed_tokens).max(1) as f64
+    }
+
+    /// Prompt tokens computed per second; `None` if there were none.
+    pub fn prompt_tokens_per_second(&self) -> Option<f64> {
+        Usage::rate(self.processed_tokens, self.prompt_seconds)
+    }
+
+    /// Tokens generated per second. The first one comes with the prompt and
+    /// does not count; `None` if there was no other.
+    pub fn generation_tokens_per_second(&self) -> Option<f64> {
+        Usage::rate(self.completion_tokens.saturating_sub(1), self.generation_seconds)
+    }
+
+    /// The part of the guesses that was right, from 0 to 1; `None` without guesses.
+    pub fn draft_acceptance_rate(&self) -> Option<f64> {
+        (self.drafted_tokens > 0).then_some(self.accepted_tokens as f64 / self.drafted_tokens as f64)
+    }
+
+    fn rate(tokens: usize, seconds: f64) -> Option<f64> {
+        (tokens > 0 && seconds > 0.0).then_some(tokens as f64 / seconds)
+    }
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -80,6 +131,7 @@ impl GenerationRequest {
             stop: Vec::new(),
             ignore_end: false,
             cancel: Arc::new(AtomicBool::new(false)),
+            cache_scope: 0,
         }
     }
 

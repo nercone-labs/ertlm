@@ -3,11 +3,12 @@
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::time::Instant;
 
 use ertlm_compute::HostValues;
 
 use super::prediction::Prediction;
-use super::{Engine, GenerationRequest, Usage};
+use super::{Engine, GenerationEvent, GenerationRequest, Usage};
 use crate::errors::EngineError;
 use crate::model::Sequence;
 
@@ -32,6 +33,8 @@ enum Kind {
 }
 
 struct Entry {
+    /// See [`GenerationRequest::cache_scope`].
+    scope: u64,
     tokens: Vec<u32>,
     state: Box<dyn Sequence>,
     kind: Kind,
@@ -74,11 +77,11 @@ impl PrefixCache {
         self.entries.clear();
     }
 
-    fn lookup(&mut self, prompt: &[u32], greedy: bool, marker: Option<u32>) -> Result<Hit, EngineError> {
+    fn lookup(&mut self, scope: u64, prompt: &[u32], greedy: bool, marker: Option<u32>) -> Result<Hit, EngineError> {
         let mut index = None;
         let mut best = 0;
         let mut common = 0;
-        for (i, entry) in self.entries.iter().enumerate() {
+        for (i, entry) in self.entries.iter().enumerate().filter(|(_, entry)| entry.scope == scope) {
             let n = entry.tokens.iter().zip(prompt).take_while(|(a, b)| a == b).count();
             if n < prompt.len() {
                 common = common.max(n);
@@ -125,11 +128,11 @@ impl PrefixCache {
     /// The oldest entry is first. When it is a shared root of this very
     /// branch, replace the next oldest entry instead. Unrelated prompts can
     /// evict any root. Nothing is pinned outside the limit.
-    fn insert(&mut self, tokens: Vec<u32>, state: Box<dyn Sequence>, kind: Kind) {
+    fn insert(&mut self, scope: u64, tokens: Vec<u32>, state: Box<dyn Sequence>, kind: Kind) {
         if self.limit == 0 || tokens.is_empty() || state.len() != tokens.len() {
             return;
         }
-        if let Some(i) = self.entries.iter().position(|e| e.tokens == tokens) {
+        if let Some(i) = self.entries.iter().position(|e| e.scope == scope && e.tokens == tokens) {
             if matches!(kind, Kind::Prefix) && !matches!(self.entries[i].kind, Kind::Prefix) {
                 return;
             }
@@ -139,38 +142,50 @@ impl PrefixCache {
             let shared = self.limit >= 3
                 && matches!(first.kind, Kind::Shared)
                 && !matches!(kind, Kind::Shared)
+                && first.scope == scope
                 && tokens.starts_with(&first.tokens);
             self.entries.remove(usize::from(shared));
         } else if self.entries.try_reserve(1).is_err() {
             return;
         }
-        self.entries.push(Entry { tokens, state, kind });
+        self.entries.push(Entry { scope, tokens, state, kind });
     }
 }
 
 impl Engine {
     /// The caller holds the turn for this sequence. A failed checkpoint
     /// only costs a future cache miss.
-    fn checkpoint(&self, tokens: &[u32], sequence: &dyn Sequence, kind: Kind) {
+    fn checkpoint(&self, scope: u64, tokens: &[u32], sequence: &dyn Sequence, kind: Kind) {
         if let Ok(keys) = HostValues::copy(tokens)
             && let Ok(state) = sequence.snapshot()
         {
-            self.cache.lock().unwrap_or_else(|e| e.into_inner()).insert(keys, state, kind);
+            self.cache.lock().unwrap_or_else(|e| e.into_inner()).insert(scope, keys, state, kind);
         }
     }
 
-    /// Release active device state before another step starts. A backend
-    /// can park this copy in cheaper memory.
-    pub(super) fn keep(&self, tokens: Vec<u32>, sequence: Box<dyn Sequence>) {
+    /// Keep the sequence of an answer, in one turn. Release active device state before another
+    /// step starts: a backend can park the copy in cheaper memory. `unwound` are the tokens that
+    /// stay of the last pass, if some of its guesses do not: a sequence that cannot
+    /// return to them is dropped, as the answer is complete without it.
+    pub(super) fn keep(
+        &self,
+        scope: u64,
+        tokens: Vec<u32>,
+        mut sequence: Box<dyn Sequence>,
+        unwound: Option<usize>,
+        waited: &mut f64,
+    ) {
         if !self.caching || tokens.is_empty() {
             return;
         }
-        let step = self.steps.lock();
+        let _step = self.steps.lock_timed(waited);
+        if unwound.is_some_and(|kept| sequence.rewind(kept).is_err()) {
+            return;
+        }
         let parked = sequence.snapshot();
         drop(sequence);
-        drop(step);
         if let Ok(parked) = parked {
-            self.cache.lock().unwrap_or_else(|e| e.into_inner()).insert(tokens, parked, Kind::Prefix);
+            self.cache.lock().unwrap_or_else(|e| e.into_inner()).insert(scope, tokens, parked, Kind::Prefix);
         }
     }
 
@@ -187,19 +202,25 @@ impl Engine {
         request: &GenerationRequest,
         greedy: bool,
         usage: &mut Usage,
+        tell: &mut dyn FnMut(GenerationEvent<'_>) -> bool,
     ) -> Result<Option<Ready>, EngineError> {
-        let mut limit = self.pass_limit.load(Ordering::Relaxed);
+        let before = self.pass_limit.load(Ordering::Relaxed);
+        let mut limit = before;
         let mut shortened = false;
+        // Once: each attempt keeps sequences itself, and dropping those again
+        // and again would never come to shorter passes.
+        let mut forgot = false;
         // What an attempt computed itself is not reused, though a later one
         // may find it in the cache.
         let mut cached = usize::MAX;
         loop {
-            let mut pass = 0;
-            let result = self.prefill_once(request, greedy, limit, usage, &mut pass);
+            let (mut pass, mut reached) = (0, 0);
+            let result = self.prefill_once(request, greedy, limit, usage, [&mut pass, &mut reached], tell);
             cached = cached.min(usage.cached_tokens);
             usage.cached_tokens = cached;
+            usage.processed_tokens = reached.saturating_sub(cached);
             match result {
-                Err(EngineError::OutOfMemory(_)) if self.forget_cached() => {}
+                Err(EngineError::OutOfMemory(_)) if !forgot && self.forget_cached() => forgot = true,
                 Err(EngineError::OutOfMemory(_)) if pass > Engine::SMALLEST_PASS => {
                     limit = (pass / 2).max(Engine::SMALLEST_PASS);
                     shortened = true;
@@ -207,8 +228,14 @@ impl Engine {
                 Ok(Some(ready)) => {
                     // Later prompts begin with the length that worked, and
                     // each tries a little more: memory comes back.
-                    let next = if shortened { limit } else { limit.saturating_add(limit / 8) };
-                    self.pass_limit.store(next, Ordering::Relaxed);
+                    if shortened {
+                        self.pass_limit.store(limit, Ordering::Relaxed);
+                    } else {
+                        // (Unless another request learnt meanwhile that less fits.)
+                        let more = before.saturating_add(before / 8);
+                        let order = Ordering::Relaxed;
+                        let _ = self.pass_limit.compare_exchange(before, more, order, order);
+                    }
                     return Ok(Some(ready));
                 }
                 result => return result,
@@ -226,25 +253,26 @@ impl Engine {
     }
 
     /// Run the prompt in passes of at most `limit` tokens. `pass` is the
-    /// length of the last one begun. Never publishes an uncommitted chunk.
+    /// length of the last one begun, and `reached` the tokens that are done. Never publishes an uncommitted chunk.
     fn prefill_once(
         &self,
         request: &GenerationRequest,
         greedy: bool,
         limit: usize,
         usage: &mut Usage,
-        pass: &mut usize,
+        [pass, reached]: [&mut usize; 2],
+        tell: &mut dyn FnMut(GenerationEvent<'_>) -> bool,
     ) -> Result<Option<Ready>, EngineError> {
-        let prompt = &request.prompt[..];
+        let (prompt, scope) = (&request.prompt[..], request.cache_scope);
         let hit = if self.caching {
-            let _turn = self.steps.lock();
+            let _turn = self.steps.lock_timed(&mut usage.waiting_seconds);
             if request.cancelled() {
                 return Ok(None);
             }
             self.cache
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .lookup(prompt, greedy, self.tokenizer.special("<|im_start|>"))
+                .lookup(scope, prompt, greedy, self.tokenizer.special("<|im_start|>"))
                 .unwrap_or_default()
         } else {
             Hit::default()
@@ -259,6 +287,18 @@ impl Engine {
         };
         let mut pos = sequence.len();
         usage.cached_tokens = pos;
+        *reached = pos;
+        // What the prompt has come to, told between the turns: whoever is told may
+        // take long.
+        let mut told = |usage: &mut Usage, processed: usize| {
+            let asked = Instant::now();
+            let cached = usage.cached_tokens;
+            if !tell(GenerationEvent::Prompt { total: prompt.len(), cached, processed }) {
+                request.cancel.store(true, Ordering::Relaxed);
+            }
+            usage.waiting_seconds += asked.elapsed().as_secs_f64();
+        };
+        told(usage, pos);
         if let Some(logits) = hit.next {
             return Ok(Some(Ready { sequence, logits }));
         }
@@ -266,17 +306,17 @@ impl Engine {
         let short = self.caching && prompt.len() < ENDPOINT;
         let body = prompt.len() - usize::from(short);
         loop {
-            let _turn = self.steps.lock();
+            let turn = self.steps.lock_timed(&mut usage.waiting_seconds);
             if request.cancelled() {
                 if self.caching && pos > usage.cached_tokens {
-                    self.checkpoint(&prompt[..pos], sequence.as_ref(), Kind::Prefix);
+                    self.checkpoint(scope, &prompt[..pos], sequence.as_ref(), Kind::Prefix);
                 }
                 return Ok(None);
             }
             let end = if pos == body {
                 // Short prompts still share all but their last token.
                 if pos > usage.cached_tokens {
-                    self.checkpoint(&prompt[..pos], sequence.as_ref(), Kind::Prefix);
+                    self.checkpoint(scope, &prompt[..pos], sequence.as_ref(), Kind::Prefix);
                 }
                 prompt.len()
             } else {
@@ -296,15 +336,21 @@ impl Engine {
                     && logits.reusable(greedy)
                     && let Ok(row) = logits.duplicate()
                 {
-                    self.checkpoint(prompt, sequence.as_ref(), Kind::Prompt(row));
+                    self.checkpoint(scope, prompt, sequence.as_ref(), Kind::Prompt(row));
                 }
+                drop(turn);
+                *reached = prompt.len();
+                told(usage, prompt.len());
                 return Ok(Some(Ready { sequence, logits }));
             }
             sequence.advance(chunk)?;
             pos = end;
+            *reached = pos;
             if pos == hit.split {
-                self.checkpoint(&prompt[..pos], sequence.as_ref(), Kind::Shared);
+                self.checkpoint(scope, &prompt[..pos], sequence.as_ref(), Kind::Shared);
             }
+            drop(turn);
+            told(usage, pos);
         }
     }
 }

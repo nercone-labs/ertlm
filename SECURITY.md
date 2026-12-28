@@ -50,16 +50,17 @@ Examples of what counts: memory unsafety; a panic or abort reachable from a
 request; a request that bypasses API keys; a web page that gets a browser to
 use a server without API keys (a request from another origin, or to a host
 name the page pointed at the server); prompt injection through special
-tokens in user or tool text; a request that exhausts memory or holds the
+tokens in user or tool text; output of a model that runs as code in the web interface,
+or leaves the sandbox of its preview; a client that learns of the prompts of another API key;
+a request that exhausts memory or holds the
 engine beyond the documented limits; an out-of-bounds GPU access reachable
 from the safe API.
 
 Out of scope:
 
 - what a model says: ErtLM runs models, it does not make their output safe;
-- the prompt cache shared between clients of one server, which is documented
-  (`docs/api.md`): run one server per user, or per group of users who trust
-  each other;
+- the prompt cache shared between clients that use the same API key, or a server without keys, which is
+  documented (`docs/api.md`): give each user a key, or each group of users who trust each other;
 - denial of service on a server listening beyond 127.0.0.1 without API keys,
   or from settings that raise the documented limits;
 - vulnerabilities in dependencies (soyokaze, mibri, tokio, GPU drivers, ...) that

@@ -11,7 +11,7 @@ use super::draft::Draft;
 use super::lookup::Proposer;
 use super::prediction::Prediction;
 use super::prefix::{ENDPOINT, Ready};
-use super::{Engine, FinishReason, GenerationRequest, GenerationResult, StopMatcher, Usage};
+use super::{Engine, FinishReason, GenerationEvent, GenerationRequest, GenerationResult, StopMatcher, Usage};
 use crate::errors::EngineError;
 use crate::model::Sequence;
 use crate::sampler::Sampler;
@@ -31,7 +31,8 @@ impl Output {
         token: u32,
         engine: &Engine,
         request: &GenerationRequest,
-        emit: &mut dyn FnMut(&str) -> bool,
+        usage: &mut Usage,
+        emit: &mut dyn FnMut(GenerationEvent<'_>) -> bool,
     ) -> Option<FinishReason> {
         if let Some(counts) = &mut self.counts {
             *counts.entry(token).or_default() += 1;
@@ -40,11 +41,29 @@ impl Output {
             return Some(FinishReason::End);
         }
         let (text, stopped) = self.stops.push(&self.decoder.push(engine.tokenizer.token_bytes(token)));
-        if !text.is_empty() && !emit(&text) {
-            request.cancel.store(true, Ordering::Relaxed);
+        if !Output::pass_on(&text, request, usage, emit) {
             return Some(FinishReason::Cancelled);
         }
         stopped.then_some(FinishReason::Stop)
+    }
+
+    /// Give text to whoever takes it, who may take long. Whether they want more.
+    fn pass_on(
+        text: &str,
+        request: &GenerationRequest,
+        usage: &mut Usage,
+        emit: &mut dyn FnMut(GenerationEvent<'_>) -> bool,
+    ) -> bool {
+        if text.is_empty() {
+            return true;
+        }
+        let asked = Instant::now();
+        let more = emit(GenerationEvent::Text { text, tokens: usage.completion_tokens });
+        usage.waiting_seconds += asked.elapsed().as_secs_f64();
+        if !more {
+            request.cancel.store(true, Ordering::Relaxed);
+        }
+        more
     }
 }
 
@@ -89,7 +108,8 @@ struct Runner<'a> {
 struct Generation<'a> {
     engine: &'a Engine,
     request: &'a GenerationRequest,
-    emit: &'a mut dyn FnMut(&str) -> bool,
+    emit: &'a mut dyn FnMut(GenerationEvent<'_>) -> bool,
+    started: Instant,
     usage: Usage,
     sampler: Sampler,
     out: Output,
@@ -109,6 +129,18 @@ impl Engine {
         request: &GenerationRequest,
         emit: &mut dyn FnMut(&str) -> bool,
     ) -> Result<GenerationResult, EngineError> {
+        self.generate_events(request, &mut |event| match event {
+            GenerationEvent::Prompt { .. } => true,
+            GenerationEvent::Text { text, .. } => emit(text),
+        })
+    }
+
+    /// [`Engine::generate`] that also tells how far the prompt is.
+    pub fn generate_events(
+        &self,
+        request: &GenerationRequest,
+        emit: &mut dyn FnMut(GenerationEvent<'_>) -> bool,
+    ) -> Result<GenerationResult, EngineError> {
         request.validate().map_err(EngineError::Request)?;
         if request.prompt.len() >= self.context_length {
             return Err(EngineError::Request(format!(
@@ -124,21 +156,22 @@ impl Engine {
         let started = Instant::now();
         let mut usage = Usage { prompt_tokens: request.prompt.len(), ..Usage::default() };
         let greedy = request.sampler.temperature == 0.0 && !request.sampler.uses_penalties();
-        let ready = if request.cancelled() { None } else { self.prefill(request, greedy, &mut usage)? };
+        let ready = if request.cancelled() { None } else { self.prefill(request, greedy, &mut usage, emit)? };
         let Some(Ready { sequence, logits }) = ready else {
-            usage.prompt_seconds = started.elapsed().as_secs_f64();
+            usage.prompt_seconds = (started.elapsed().as_secs_f64() - usage.waiting_seconds).max(0.0);
             return Ok(GenerationResult { finish_reason: FinishReason::Cancelled, stop: None, usage });
         };
         // Charge the optional second prompt pass to prefill, including
         // on a target prefix hit. Draft state is private to this request.
-        let draft = self.draft_model.as_ref().and_then(|model| model.start(self, request));
-        usage.prompt_seconds = started.elapsed().as_secs_f64();
+        let draft = self.draft_model.as_ref().and_then(|model| model.start(self, request, &mut usage.waiting_seconds));
+        usage.prompt_seconds = (started.elapsed().as_secs_f64() - usage.waiting_seconds).max(0.0);
         let proposer = self.lookup.start(request.sampler.temperature == 0.0);
         let keeps_history = self.caching || proposer.enabled() || draft.is_some();
         let generation = Generation {
             engine: self,
             request,
             emit,
+            started,
             usage,
             sampler: Sampler::new(request.sampler.clone()),
             out: Output {
@@ -177,9 +210,15 @@ impl Runner<'_> {
     /// One step, one turn: what the last guesses left to undo, those of
     /// `lookup` or at most `room` of a model, and the pass over them (or over the token alone). `None` if
     /// the request was cancelled before its turn.
-    fn step(&mut self, token: u32, lookup: Option<Vec<u32>>, room: usize) -> Result<Option<Step>, EngineError> {
+    fn step(
+        &mut self,
+        token: u32,
+        lookup: Option<Vec<u32>>,
+        room: usize,
+        waited: &mut f64,
+    ) -> Result<Option<Step>, EngineError> {
         let engine = self.engine;
-        let _turn = engine.steps.lock();
+        let _turn = engine.steps.lock_timed(waited);
         if self.request.cancelled() {
             return Ok(None);
         }
@@ -232,36 +271,26 @@ impl Runner<'_> {
         let rows = self.sequence.forward_all(&window)?.into_iter().map(Prediction::Scores).collect();
         Ok(Step::Guessed(Guesses { window, rows, checkpoint: Some(checkpoint), from_lookup }))
     }
-
-    /// Undo the guesses that did not stay, for a sequence that is kept only:
-    /// the answer is complete without it, so a sequence that cannot return to
-    /// its tokens is dropped, not an error. Whether it holds its tokens.
-    fn settle(&mut self) -> bool {
-        let Some(kept) = self.unwound.take() else { return true };
-        if !self.engine.caching || self.history.is_none() {
-            return false;
-        }
-        let _turn = self.engine.steps.lock();
-        self.sequence.rewind(kept).is_ok()
-    }
 }
 
 impl Generation<'_> {
     fn run(mut self) -> Result<GenerationResult, EngineError> {
-        let started = Instant::now();
+        let (started, waited) = (Instant::now(), self.usage.waiting_seconds);
         let finish = loop {
             if let Some(finish) = self.advance()? {
                 break finish;
             }
         };
-        let whole = self.runner.settle();
+        // The last text goes out before the sequence is kept, which waits for a turn. The call
+        // returns after it, so that whoever goes on with the answer finds the sequence.
         let finish = self.flush(finish);
-        self.usage.generation_seconds = started.elapsed().as_secs_f64();
-        if whole
-            && let Some(tokens) = self.runner.history
+        let waited = self.usage.waiting_seconds - waited;
+        self.usage.generation_seconds = (started.elapsed().as_secs_f64() - waited).max(0.0);
+        if let Some(tokens) = self.runner.history
             && (tokens.len() != self.request.prompt.len() || tokens.len() < ENDPOINT)
         {
-            self.engine.keep(tokens, self.runner.sequence);
+            let (scope, waited) = (self.request.cache_scope, &mut self.usage.waiting_seconds);
+            self.engine.keep(scope, tokens, self.runner.sequence, self.runner.unwound, waited);
         }
         let stop = self.out.stops.matched().map(str::to_string);
         Ok(GenerationResult { finish_reason: finish, stop, usage: self.usage })
@@ -296,7 +325,7 @@ impl Generation<'_> {
         let room =
             (request.max_tokens - self.usage.completion_tokens - 1).min(self.engine.context_length - position - 1);
         let lookup = self.runner.history.as_deref().and_then(|tokens| self.proposer.window(tokens, token, room));
-        match self.runner.step(token, lookup, room)? {
+        match self.runner.step(token, lookup, room, &mut self.usage.waiting_seconds)? {
             None => Ok(Some(FinishReason::Cancelled)),
             Some(Step::Plain(next)) => {
                 self.logits = next;
@@ -310,7 +339,8 @@ impl Generation<'_> {
     /// Count a token and pass its text on.
     fn take(&mut self, token: u32) -> Option<FinishReason> {
         self.usage.completion_tokens += 1;
-        self.out.take(token, self.engine, self.request, self.emit)
+        self.usage.first_token_seconds.get_or_insert_with(|| self.started.elapsed().as_secs_f64());
+        self.out.take(token, self.engine, self.request, &mut self.usage, self.emit)
     }
 
     /// Keep each guess while the token sampled from the real logits before it
@@ -322,6 +352,7 @@ impl Generation<'_> {
         if rows.len() != window.len() || rows.iter().any(|row| !row.fits(vocabulary)) {
             return Err(EngineError::Invalid("invalid logits shape for draft verification".into()));
         }
+        self.usage.drafted_tokens += window.len() - 1;
         let mut fed = 1;
         let mut finish = None;
         for (row, guess) in rows.iter_mut().zip(&window[1..]) {
@@ -329,7 +360,6 @@ impl Generation<'_> {
                 break;
             }
             let sampled = row.sample(&mut self.sampler, self.out.counts.as_ref())?;
-            self.usage.drafted_tokens += 1;
             if sampled != *guess {
                 self.pending = Some(sampled);
                 break;
@@ -361,7 +391,7 @@ impl Generation<'_> {
                     self.runner.history = None;
                     return Ok(finish);
                 }
-                let turn = self.engine.steps.lock();
+                let turn = self.engine.steps.lock_timed(&mut self.usage.waiting_seconds);
                 self.runner.sequence = checkpoint;
                 let (sequence, greedy) = (self.runner.sequence.as_mut(), self.runner.greedy);
                 let replayed = Prediction::forward(sequence, &window[..fed], greedy);
@@ -389,8 +419,7 @@ impl Generation<'_> {
         if !stopped {
             rest += &self.out.stops.finish();
         }
-        if !rest.is_empty() && !(self.emit)(&rest) {
-            self.request.cancel.store(true, Ordering::Relaxed);
+        if !Output::pass_on(&rest, self.request, &mut self.usage, self.emit) {
             return FinishReason::Cancelled;
         }
         if stopped { FinishReason::Stop } else { finish }

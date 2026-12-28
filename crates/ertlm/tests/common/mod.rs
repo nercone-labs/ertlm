@@ -7,7 +7,7 @@ pub mod engine;
 use std::sync::Arc;
 
 use ertlm::compute::{Device, DeviceInfo};
-use ertlm::{Backend, DeviceChoice, DeviceOptions};
+use ertlm::{Backend, DeviceChoice, DeviceOptions, KVType};
 
 pub struct Devices;
 
@@ -25,7 +25,7 @@ impl Devices {
 
     /// The processor; `exact`: with activations as they are.
     pub fn cpu(exact: bool) -> Arc<Backend> {
-        let options = DeviceOptions { threads: Some(2), exact, ..DeviceOptions::default() };
+        let options = DeviceOptions { threads: Some(2), exact, kv_type: KVType::F16, ..DeviceOptions::default() };
         Arc::new(Backend::open(DeviceChoice::CPU, options).unwrap())
     }
 
@@ -40,6 +40,8 @@ impl Devices {
                 }
                 let options = DeviceOptions {
                     compact_weights: false,
+                    // (As llama.cpp's references were made.)
+                    kv_type: KVType::F16,
                     pin_experts: options.pin_experts.or(Some(false)),
                     threads: Some(2),
                     exact: true,

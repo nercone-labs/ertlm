@@ -7,6 +7,8 @@ use crate::error::ComputeError;
 /// Which device to run on, as a user names it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DeviceChoice {
+    /// `auto`: the best GPU that opens, else the processor.
+    Auto,
     /// `gpu`, the best GPU, or `gpu:N`, number N of all: the same card
     /// counts once for each interface that reaches it.
     GPU(usize),
@@ -23,13 +25,15 @@ impl DeviceChoice {
         [BackendKind::CPU, BackendKind::Vulkan, BackendKind::CUDA, BackendKind::HIP, BackendKind::Metal];
 
     pub fn parse(text: &str) -> Result<DeviceChoice, String> {
-        let unknown = || format!("unknown device {text:?} (cpu, gpu, vulkan, cuda, hip or metal; :N for number N)");
+        let unknown =
+            || format!("unknown device {text:?} (auto, cpu, gpu, vulkan, cuda, hip or metal; :N for number N)");
         let (name, number) = match text.split_once(':') {
             Some((name, number)) => (name, Some(number.parse::<usize>().map_err(|_| unknown())?)),
             None => (text, None),
         };
         match (name, number) {
-            ("cpu", Some(1..)) => Err(unknown()),
+            ("auto", None) => Ok(DeviceChoice::Auto),
+            ("cpu", Some(1..)) | ("auto", Some(_)) => Err(unknown()),
             ("gpu", number) => Ok(DeviceChoice::GPU(number.unwrap_or(0))),
             (name, number) => DeviceChoice::INTERFACES
                 .into_iter()
@@ -44,21 +48,25 @@ impl DeviceChoice {
         interface.to_string().to_lowercase()
     }
 
-    /// Whether it is a GPU.
-    pub fn is_gpu(self) -> bool {
-        !matches!(self, DeviceChoice::Interface(BackendKind::CPU, _))
-    }
-
-    /// The device it names on this machine.
-    pub(crate) fn find(self) -> Result<DeviceInfo, ComputeError> {
-        let devices = Device::list();
+    /// The devices it names on this machine, of which the first that opens is meant:
+    /// one, except for [`DeviceChoice::Auto`]. An interface that is not asked for is
+    /// left alone: its driver takes time and memory to load.
+    pub(crate) fn find(self) -> Result<Vec<DeviceInfo>, ComputeError> {
         let is_gpu = |d: &&DeviceInfo| d.backend != BackendKind::CPU;
-        let found = match self {
-            DeviceChoice::GPU(n) => devices.iter().filter(is_gpu).nth(n),
-            DeviceChoice::Interface(interface, n) => devices.iter().filter(|d| d.backend == interface).nth(n),
-        };
-        if let Some(info) = found {
-            return Ok(info.clone());
+        if let DeviceChoice::Interface(interface, n) = self
+            && let Some(info) = Device::list_of(interface).into_iter().nth(n)
+        {
+            return Ok(vec![info]);
+        }
+        let devices = Device::list();
+        match self {
+            DeviceChoice::Auto if !devices.is_empty() => return Ok(devices),
+            DeviceChoice::GPU(n) => {
+                if let Some(info) = devices.iter().filter(is_gpu).nth(n) {
+                    return Ok(vec![info.clone()]);
+                }
+            }
+            _ => {}
         }
         let names: Vec<String> = devices
             .iter()
@@ -73,6 +81,7 @@ impl DeviceChoice {
 impl fmt::Display for DeviceChoice {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
+            DeviceChoice::Auto => write!(f, "auto"),
             DeviceChoice::CPU => write!(f, "cpu"),
             DeviceChoice::GPU(n) => write!(f, "gpu:{n}"),
             DeviceChoice::Interface(interface, n) => write!(f, "{}:{n}", DeviceChoice::name_of(interface)),

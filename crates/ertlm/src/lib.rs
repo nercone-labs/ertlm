@@ -14,7 +14,9 @@ pub mod sampler;
 pub mod weights;
 
 pub use architectures::Architectures;
-pub use engine::{Engine, EngineConfig, FinishReason, GenerationRequest, GenerationResult, StopMatcher, Usage};
+pub use engine::{
+    Engine, EngineConfig, FinishReason, GenerationEvent, GenerationRequest, GenerationResult, StopMatcher, Usage,
+};
 pub use errors::EngineError;
 pub use model::{Model, ModelInfo, Sequence};
 pub use sampler::{Random, Sampler, SamplerConfig};

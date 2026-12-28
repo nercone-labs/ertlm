@@ -36,7 +36,8 @@ pub struct DeviceOptions {
     /// and after it, so the whole runs slower) and print a table to the
     /// standard error when the backend closes.
     pub profile: bool,
-    /// How key/value caches store keys and values.
+    /// How key/value caches store keys and values. Those whose widths Q8 cannot hold
+    /// are F16 all the same.
     pub kv_type: KVType,
     /// Device memory that key/value cache pages leave free for work buffers:
     /// past it, pages go to pinned host memory, which the GPU reads across
@@ -111,6 +112,13 @@ impl DeviceOptions {
     /// cache in host memory and slowed the prompt from 1274 to 913 tok/s.
     pub const DEFAULT_KV_FLOOR: usize = 3 << 29;
 
+    /// Eight bits hold keys and values as well as sixteen do: with 1800 tokens of text the
+    /// perplexity was 21.498 for 21.494 (Qwen3.5 0.8B), 8.109 for 8.116 (Qwen3.6
+    /// 27B) and 5.971 for 5.983 (Qwen4 35B), the last of which differs as much
+    /// between two ways to divide the prompt. They take half the memory, and answers
+    /// after 25K tokens came at 8.5 instead of 7.1 tok/s (27B on a 16 GB card).
+    pub const DEFAULT_KV_TYPE: KVType = KVType::Q8;
+
     /// Positions of key/value cache planned in device memory by default
     /// (the engine plans its context length instead).
     pub const DEFAULT_KV_POSITIONS: usize = 32768;
@@ -125,7 +133,7 @@ impl Default for DeviceOptions {
             pin_experts: None,
             copy_tokens: DeviceOptions::DEFAULT_COPY_TOKENS,
             profile: false,
-            kv_type: KVType::F16,
+            kv_type: DeviceOptions::DEFAULT_KV_TYPE,
             kv_floor: DeviceOptions::DEFAULT_KV_FLOOR,
             kv_positions: None,
             prefill_tokens: None,

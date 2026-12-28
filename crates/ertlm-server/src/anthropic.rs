@@ -9,6 +9,7 @@ use ertlm_chat::{ChatEvent, ContentPart, Conversation, Message, Role, Tool, Tool
 use crate::errors::{APIError, Dialect};
 use crate::params::Params;
 use crate::runner::{GenerationOptions, Outcome, Runner, SSE, StreamFormat};
+use crate::statistics::Timings;
 
 /// A Messages API request, parsed.
 pub struct AnthropicRequest {
@@ -73,6 +74,8 @@ impl Anthropic {
         let role: Role = match value.get("role").and_then(Value::as_str) {
             Some("user") => Role::User,
             Some("assistant") => Role::Assistant,
+            // (Instructions in the middle of a conversation.)
+            Some("system") => Role::System,
             other => return Err(APIError::invalid(format!("{what}: unsupported role {other:?}"))),
         };
         let blocks: &[Value] = match value.get("content") {
@@ -156,6 +159,17 @@ impl Anthropic {
         {
             Anthropic::messages(m, i, &mut messages)?;
         }
+        // An answer that is begun would have to be continued. Newer models of Anthropic refuse
+        // it as well.
+        if messages.last().is_some_and(|message| message.role == Role::Assistant) {
+            return Err(APIError::invalid("the last message must not be the assistant's: prefilling is not supported"));
+        }
+        // (`effort` is a wish, as `budget_tokens` is. A form would be a promise.)
+        if let Some(config) = p.object("output_config")?
+            && Params::new(config).get("format").is_some()
+        {
+            return Err(APIError::invalid("output_config.format is not supported"));
+        }
         let mut tools: Vec<Tool> = Vec::new();
         for (i, tool) in p.array("tools")?.into_iter().flatten().enumerate() {
             if let Some(kind) = tool.get("type").and_then(Value::as_str)
@@ -217,6 +231,11 @@ impl Anthropic {
                 max_tokens: Some(max_tokens),
                 sampler: p.sampler(sampler)?,
                 stop: p.strings("stop_sequences")?,
+                single_call: match p.object("tool_choice")? {
+                    Some(choice) => Params::new(choice).bool("disable_parallel_tool_use")? == Some(true),
+                    None => false,
+                },
+                cache_scope: 0,
             },
             stream: p.bool("stream")?.unwrap_or(false),
         })
@@ -266,6 +285,7 @@ impl Anthropic {
             "stop_reason": Anthropic::stop_reason(result, !outcome.tool_calls.is_empty()),
             "stop_sequence": result.stop,
             "usage": Anthropic::usage(result),
+            "timings": Timings::json(&result.usage),
         })
     }
 
@@ -359,7 +379,7 @@ impl StreamFormat for AnthropicStream {
         }))
     }
 
-    fn event(&mut self, event: &ChatEvent) -> String {
+    fn event(&mut self, event: &ChatEvent, _tokens: usize) -> String {
         match event {
             ChatEvent::Reasoning(t) => self.delta(Block::Thinking, t),
             ChatEvent::Content(t) => self.delta(Block::Text, t),
@@ -388,6 +408,7 @@ impl StreamFormat for AnthropicStream {
             "delta": {"stop_reason": Anthropic::stop_reason(result, self.tool_use), "stop_sequence": result.stop},
             // The final counts; message_start could only give the prompt length.
             "usage": Anthropic::usage(result),
+            "timings": Timings::json(&result.usage),
         })));
         out.push_str(&AnthropicStream::frame(json!({"type": "message_stop"})));
         out

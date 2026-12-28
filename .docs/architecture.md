@@ -194,7 +194,12 @@ while the model runs.
   wait that began after the drop is over; counters that only grow keep two threads
   that wait together from giving it back twice.
 - Work beside the main queue fails by itself. Some drivers signal its end as
-  that of any other, so `Device::check_copies` looks at every such copy.
+  that of any other, so `Device::check_copies` looks at every such copy, and reports a failure to
+  every thread, not only to the one that found it. It also waits for copies that are over: with Mibri 1.0
+  only that lets go of the memory they used.
+- Not too much work is handed over at once (`Device::spend`, `Device::HEAVY`): systems end work of a
+  card that takes some seconds, and the device is lost then, for good. The operations say how many
+  multiplications they take, which is right to a small factor on every card.
 
 #### The reserve
 
@@ -438,6 +443,13 @@ Set aside:
   from 64 on, for a second layout that everything that reads them must know.
 - Unpacked weights kept for the next call: they are eight times as large as the
   weights, and RAM is what models lack.
+- Kernels compiled together with the program (`mibri::Precompiler`), which Mibri 1.0 recommends for processors.
+  Tried with the products of Q8_0 and Q4_K (4096 x 2048, the build script going through the operations of
+  `ertlm-device` on Mibri's recording device). On a Ryzen 9 5900XT they were as fast as those of the JIT, whatever
+  the number of tokens: tiles and byte products are Mibri's own code either way, and memory is the limit. On an M5 one
+  token of Q4_K took 110 instead of 174 us, two 151 instead of 285, and all else was the same. Every type, number of
+  tokens and shape is a kernel of its own, for two kinds of x86-64: the 20 (M5) and 30 (x86-64) kernels of the trial took
+  up to a minute to build, and some hundreds would be needed. That is much for one case on processors whose GPU is faster.
 - A second backend beside this one, for processors. It would be 15 to 40% faster on Apple's
   processors, whose GPU is faster than both, and hardly on x86-64.
 
@@ -478,6 +490,11 @@ bounds. Kernels that read much run without Mibri's own bounds checks
 must be limited in the kernel, and rows, tokens or heads that do not exist
 must not be read, not even to throw the value away.
 
+Where a system lets programs make no code (hardened programs on macOS, some sandboxes), Mibri goes through
+kernels step by step. `Device::open` asks for subgroups of eight lanes there as elsewhere, because the 32
+that Mibri would take do not fit the runs of the block formats, and turns the products of bytes off: they
+read words at addresses that are no multiples of four, which only machine code may.
+
 #### Fusing small kernels
 
 Tried and set aside: one kernel for a residual's addition and the norm after it, and one for a
@@ -488,6 +505,11 @@ as the same few microseconds stand beside larger products. Two more kernels to k
 right cost more than that.
 
 #### Which device
+
+`DeviceChoice::Auto`, the default, opens the first device of the list that opens. The processor was the default
+before: whoever did not read the documentation got a tenth of the speed. An interface that is
+named is asked alone (`Device::list_of`), because looking for all devices loads every driver, which takes 66 ms and 78 MB on a
+machine with ROCm.
 
 `Device::list` lists what Mibri finds, the processor last, without software renderers
 (llvmpipe), which are slower than the processor as a device of its own. The same card appears once
@@ -1277,10 +1299,13 @@ size, which allocates 32 MiB chunks and keeps freed pages for reuse.
     default stays.
 - The attention kernels read a table of page addresses, which is uploaded
   again only when a page changes.
-- `--kv-cache q8` stores keys and values as int8 with an f16 scale per 32
-  values (ggml's Q8_0 rounding), about half the bytes. Strata keeps int8 by
-  default with a scale per 64 values. Here f16 stays the default: q8 changes
-  the output, and only long contexts need it.
+- Keys and values are stored as int8 with an f16 scale per 32
+  values (ggml's Q8_0 rounding), about half the bytes of f16, which `--kv-cache f16` asks for. F16 was the default
+  until it was measured what it is good for: nothing (see "Defaults" in [testing.md](testing.md#defaults-2026-12-28)). Caches whose width
+  is no multiple of 32 are f16 (`CachePages::type_for`).
+- Chunks of which no page is in use go back to the driver when an allocation finds no memory (`PagePool::trim`), before
+  experts have to go. They were kept for ever before, and dropping the prefix cache made room for
+  other caches only. They are not given back at once, because the next request takes them again.
 
 Qwen4's block selection runs on the GPU too (`PagedIndexer`):
 - Block keys (the mean of a block's keys, normalized and rotated) live in
@@ -1302,6 +1327,16 @@ Qwen4's block selection runs on the GPU too (`PagedIndexer`):
   memory in order. If at least `top` blocks and not too many reach the
   floor, every kept block is among them; else the whole row is searched. The
   kept blocks are the same either way.
+
+Entries of the prefix cache belong to a scope (`GenerationRequest::cache_scope`), and requests only find those of their
+own. The server gives each API key one: how long an answer takes tells whether its prompt was there
+before. That made it possible to turn the cache on by default for the server, too. Without it every
+message of a conversation read all of it again: the second question about a text of 9500 tokens was answered after
+16.4 s with Qwen3.6 27B and 5.6 with Qwen4 35B, now after 0.50 and 0.34. Clients can still push each other's entries
+out, which costs time and tells nothing.
+
+An attempt at a prompt that finds no memory may have filled the cache itself. So the cache is emptied once for a
+prompt and not at every shortage (`Engine::prefill`): emptied again and again, the same passes failed for ever.
 
 The prefix cache (`EngineConfig::prefix_cache`, default 4) holds a
 bounded list of token sequences and their snapshots. Each request gets
@@ -1351,8 +1386,15 @@ plain pass.
 
 SSE generation writes to a bounded 64 KiB buffer. Dropping the body
 shares a cancellation signal with the generation loop, which checks it
-after acquiring the fair step lock and before running inference. The
-CLI disables cross-request prefix caching by default when serving.
+after acquiring the fair step lock and before running inference.
+
+Times are told so that they mean the same on a busy server as on an idle one: what a request waits
+for (turns of others, and whoever takes its text) is `Usage::waiting_seconds` and no part of the time of
+its prompt or answer. The last text goes out before the sequence of an answer is kept, which waits for
+a turn. The call returns only then, and so the last event of a stream comes up to one pass of another request late: a
+client that sends the next message as soon as it has it must find the sequence. (Telling the end first was
+considered: a next message that comes before the sequence is kept reads the whole conversation again, which
+costs far more than the wait. Holding a turn while telling it would let a client that does not read stop all others.)
 
 A client that leaves must stop its generation, and the HTTP library does
 not say when one does: soyokaze 2.0.0 awaits the handler without watching
@@ -1433,9 +1475,8 @@ accepted step above 94% grows the limit by two. Available context,
 remaining output and `--draft` always cap the actual window. These
 thresholds are a throughput heuristic. The target verifies every guess.
 
-`EngineConfig::lookup_draft_tokens` selects a fixed proposal window (zero
-by default). The CLI opts into `Engine::with_adaptive_lookup` when
-`--lookup-draft` is absent. This enables greedy Qwen4 requests with
+`EngineConfig::lookup_draft_tokens` selects a fixed proposal window.
+`None`, the default, enables greedy Qwen4 requests with
 model drafting to start with two suffix guesses, grow up to seven after
 complete acceptance, and shrink to the accepted length (at least one)
 on a miss. The state belongs to one request. The last 4096 tokens are
@@ -1473,6 +1514,21 @@ forward over several sequences in every architecture, and is not done yet.
 
 The HTTP layer decides a few things the APIs leave open:
 
+- `timings` (`statistics.rs`) has the same fields in every API, because one part of a client can then read
+  them all. It is a field of its own beside `usage`, whose fields the APIs define. A rate that there is nothing to measure of is `null`, not 0.
+- Only HTTP/1.1 is spoken. The library also takes HTTP/2 without TLS, but has no time limit there for a client that
+  stops reading one of its streams, and eight of them would hold every place for hours. Browsers do not speak it without TLS.
+- The library's own limit for bodies is far above the server's, because it closes the connection with an
+  empty answer, which a client that still sends does not even see.
+- Two conversations at most are turned into prompts at once (`APIServer::RENDERING`), as that takes up to thirty times the
+  memory of a request.
+- Ids of tool calls begin with an id of the answer. They were `call_0`, `call_1` in every answer before, and
+  a conversation with several held each of them more than once.
+- A client that wants a single tool call (`parallel_tool_calls: false`) gets an answer that is stopped after the first.
+- `strict` of a tool and the effort of Anthropic's API are not refused although nothing enforces them: common clients
+  always send them, and the answer is as good as the model's without them. What promises a form
+  of the answer is refused.
+- `/api/v1/health` is a 503 once the device failed. It does not come back, and whoever watches the server has to know.
 - `GET /v1/models` exists in both the OpenAI and the Anthropic API with
   different shapes. A request with an `anthropic-version` header gets the
   Anthropic shape (Anthropic's SDKs always send it; OpenAI's never do).
@@ -1548,6 +1604,46 @@ The HTTP layer decides a few things the APIs leave open:
   model without a chat template is the client's error (400), not a 500.
 - A request names the model it wants; a name other than the served one is a
   404, not silently answered by the wrong model.
+
+### Defaults
+
+`DeviceOptions`, `EngineConfig` and `ServerOptions` hold every default beside what it was measured with. What a default has to do is
+to be right for somebody who changes nothing, so it follows the machine and the model where they differ:
+
+- The device, as above.
+- Sampling follows the model file (`SamplerConfig::of_model`). Its makers know what it was tuned
+  for, and sampling from every token, as before, let one of a quarter of a million unlikely ones through now and then. A
+  small top-k is also ten times as fast to draw from. The configuration without truncation stays what `SamplerConfig::default` gives,
+  for programs that build one field by field.
+- Eight-bit caches, and the prefix cache of the server, as above.
+
+Looked at and left as they were: the reserve and the floor of dense models (less of either made answers a third slower
+on a full card, more changed nothing), the length of passes on processors (2048 tokens instead of 512 read 9% faster, but every
+other request, and a client that leaves, then waits four times as long), one guess for a step, guesses from the text for
+models without layers for it (none in 96 tokens of prose), one thread for a core.
+`--gpu-cache` stays off: nothing is written to disk that nobody asked for.
+
+### Web interface
+
+`crates/ertlm-server/ui` is what a browser gets, as it is: no framework, no build step and no package, so
+that `cargo build` stays all there is to building, and nothing has to be updated for a hole in a dependency. It looks and
+works as the one of [llama.app](https://llama.app/docs/webui) does: a narrow bar of pictures, tabs, a greeting
+with the message box in the middle, numbers and tools below each message.
+
+- It uses ErtLM's own API, which tells how far a prompt is and counts tokens as they come.
+- **Output of a model is never HTML.** `markdown.js` makes every element itself. The page's policy allows no script, style or
+  request but those of the server, so that a mistake there has a second wall behind it. Pictures are links, because loading one
+  tells its server what is being read.
+- Pages that a model wrote are shown by `preview.html`, whose own policy puts it into a sandbox without an origin. (A frame with `srcdoc` would
+  inherit the page's policy, and no script of it would run.)
+- The files are served without a key, as they say nothing of the model, and a browser cannot send one for a page.
+- Chats are trees: a message knows the one before it, and `leaf` is the end of the branch that is shown. They are kept in the browser.
+  Several pages may have the same chat open, so each write takes in what is kept already, and deleted
+  messages are remembered (`removed`): else they would come back from the other page.
+- While an answer is written only the blocks of Markdown that changed are made anew, once for each picture of the
+  screen, and code is coloured when it is whole.
+- Not there, because the engine lacks them: pictures and sound, other models, MCP servers, a given form of answers.
+  Formulas are shown as they are written: a library for them would be larger than all the rest.
 
 ## Decisions set aside
 

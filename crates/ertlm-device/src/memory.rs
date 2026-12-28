@@ -4,7 +4,7 @@ use std::any::Any;
 use std::collections::HashMap;
 use std::ops::Range;
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
@@ -28,6 +28,8 @@ pub struct DeviceBuffer {
     /// is not in the order of the work queued on the device, which is what
     /// lets dropped memory go to later work at once.
     behind: Mutex<Option<Fence>>,
+    /// Whether the main queue waits for that copy already.
+    awaited: AtomicBool,
 }
 
 /// Where the memory of a [`DeviceBuffer`] goes when it is dropped.
@@ -515,7 +517,15 @@ impl Device {
     fn device_buffer(self: &Arc<Device>, memory: Buffer<u8>, bytes: usize, kind: BufferKind) -> DeviceBuffer {
         // (The driver gives memory out only after the work that used it.)
         let since = if matches!(kind, BufferKind::Pooled(_)) { self.position() } else { 0 };
-        DeviceBuffer { device: Arc::clone(self), memory, bytes, kind, since, behind: Mutex::new(None) }
+        DeviceBuffer {
+            device: Arc::clone(self),
+            memory,
+            bytes,
+            kind,
+            since,
+            behind: Mutex::new(None),
+            awaited: AtomicBool::new(false),
+        }
     }
 
     /// A buffer for kernels to be given where they read nothing.
@@ -670,8 +680,9 @@ impl Device {
 
     fn host_memory(&self, bytes: usize, location: MemoryLocation) -> Result<HostMemory, DeviceError> {
         let buffer = self.driver.buffer_in::<u8>(bytes, location)?;
-        // (On a card this is its own memory where the host can write to that.)
-        let is_own = self.info().unified_memory || location == MemoryLocation::DeviceWrite;
+        // (With Vulkan this is a card's own memory where the host can write to that.)
+        let is_direct = location == MemoryLocation::DeviceWrite && self.info().backend == BackendKind::Vulkan;
+        let is_own = self.info().unified_memory || is_direct;
         let counted = is_own.then(|| Counted::new(&self.account, bytes));
         Ok(HostMemory { buffer, counted })
     }
@@ -841,6 +852,7 @@ impl Device {
         let mut behind = Device::lock(&target.behind);
         let fence = self.kept(commands.submit())?;
         *behind = Some(fence.clone());
+        target.awaited.store(false, Ordering::Relaxed);
         drop(behind);
         Device::lock(&self.copying).push(fence.clone());
         self.check_copies()?;
@@ -849,17 +861,18 @@ impl Device {
 
     /// Keep the failure of any copy beside the main queue. (A driver may
     /// signal the end of a failed one like that of any other, and work that
-    /// waited for it then goes on with what it left.)
+    /// waited for it then goes on with what it left.) An error also if another
+    /// thread found the failure first.
     pub(crate) fn check_copies(&self) -> Result<(), DeviceError> {
-        let mut result = Ok(());
-        Device::lock(&self.copying).retain(|fence| match fence.is_done() {
-            Ok(done) => !done,
-            Err(error) => {
-                result = self.kept(Err(error));
-                false
+        Device::lock(&self.copying).retain(|fence| {
+            let running = matches!(fence.is_done(), Ok(false));
+            if !running {
+                // Over already. Only waiting for it lets go of the memory it used.
+                let _ = self.kept(fence.wait());
             }
+            running
         });
-        result
+        self.failure().map_or(Ok(()), Err)
     }
 
     /// Bytes of host memory that [`Device::stream_behind`] fills at a time.
@@ -1100,6 +1113,14 @@ impl DeviceBuffer {
         &self.memory
     }
 
+    /// Make the work queued from now on wait for the copy that `event` ends, the last one
+    /// beside the main queue into this buffer. (Dropping the buffer then need not.)
+    pub fn wait_for_copy(&self, event: &DeviceEvent) -> Result<(), DeviceError> {
+        event.wait_on_device()?;
+        self.awaited.store(true, Ordering::Relaxed);
+        Ok(())
+    }
+
     /// The device's address of the byte at `offset`.
     pub(crate) fn address(&self, offset: usize) -> u64 {
         self.memory.pointer().address() + offset as u64
@@ -1264,6 +1285,7 @@ impl Drop for DeviceBuffer {
         // nothing, unless that cannot be arranged.
         let behind = self.behind.get_mut().unwrap_or_else(PoisonError::into_inner).take();
         if let Some(fence) = behind
+            && !self.awaited.load(Ordering::Relaxed)
             && !fence.is_done().unwrap_or(false)
             && self.device.wait_for(&fence).is_err()
         {

@@ -10,6 +10,8 @@ pub mod openai;
 pub mod params;
 pub mod runner;
 pub mod server;
+pub mod statistics;
+pub mod ui;
 
 pub use errors::{APIError, APIErrorKind, Dialect};
 pub use runner::Generations;

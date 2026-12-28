@@ -7,6 +7,7 @@ use std::net::IpAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use clap::{Args, Parser, Subcommand};
@@ -48,7 +49,7 @@ enum Command {
         #[arg(short, long)]
         prompt: Option<String>,
         /// Continue the prompt as raw text instead of as a chat message.
-        #[arg(long)]
+        #[arg(long, conflicts_with_all = ["no_think", "show_thinking"])]
         raw: bool,
     },
     /// Talk with a model in the terminal.
@@ -95,6 +96,9 @@ enum Command {
         /// Seconds a request's body has to arrive; a slower one is answered 408 (0: no limit).
         #[arg(long, default_value_t = ServerOptions::DEFAULT_BODY_TIMEOUT)]
         body_timeout: f64,
+        /// Do not serve the web interface at `/`.
+        #[arg(long)]
+        no_ui: bool,
     },
     /// Measure prompt processing and generation speed.
     Bench(bench::BenchArgs),
@@ -139,7 +143,7 @@ struct ModelArgs {
     /// Verify N suffix guesses at most (0: off, omitted: adaptive for greedy Qwen4 with drafting).
     #[arg(long)]
     lookup_draft: Option<usize>,
-    /// Prompt states kept for reuse (default: 4 for run and chat, 0 for serve and bench).
+    /// Prompt states kept for reuse (default: 4; 0 for bench). Requests with different API keys never share them.
     #[arg(long)]
     prefix_cache: Option<usize>,
     /// GiB of GPU memory to keep free for caches and work buffers; weights that do not fit stay in RAM
@@ -167,8 +171,8 @@ struct ModelArgs {
     /// Directory to keep the kernels compiled for HIP in, which takes seconds each time without. Nothing is written if unset.
     #[arg(long, value_name = "DIR")]
     gpu_cache: Option<PathBuf>,
-    /// How key/value caches store keys and values: f16, or q8 (8-bit, half the memory).
-    #[arg(long, default_value = "f16", value_parser = ertlm::KVType::parse)]
+    /// How key/value caches store keys and values: q8 (8 bits), or f16 (twice the memory, no measurable gain).
+    #[arg(long, default_value = "q8", value_parser = ertlm::KVType::parse)]
     kv_cache: ertlm::KVType,
     /// GiB of GPU memory that key/value caches leave free for work buffers; pages beyond go to pinned RAM.
     #[arg(long, default_value_t = DeviceOptions::DEFAULT_KV_FLOOR as f64 / (1u64 << 30) as f64)]
@@ -176,13 +180,14 @@ struct ModelArgs {
     /// Positions of key/value cache that routed experts leave GPU memory for (default: the context length).
     #[arg(long)]
     gpu_kv_positions: Option<usize>,
-    /// Where to run: cpu, gpu (the best GPU), or vulkan, cuda, hip or metal; :N for number N, counted from 0 (gpu:1 is the second).
-    #[arg(long, default_value = "cpu", value_parser = DeviceChoice::parse)]
+    /// Where to run: auto (the best GPU, else the CPU), cpu, gpu (the best GPU), or vulkan, cuda, hip or metal; :N for number N, counted from 0 (gpu:1 is the second).
+    #[arg(long, default_value = "auto", value_parser = DeviceChoice::parse)]
     device: DeviceChoice,
 }
 
 #[derive(Args)]
 struct SamplingArgs {
+    /// 0 always takes the most likely token. What is not given is as the model file recommends.
     #[arg(long)]
     temperature: Option<f32>,
     #[arg(long)]
@@ -223,6 +228,12 @@ impl Console {
     fn show(text: &str) -> bool {
         let mut out = std::io::stdout().lock();
         out.write_all(text.as_bytes()).and_then(|()| out.flush()).is_ok()
+    }
+
+    /// Text on the standard error, for whoever still reads it.
+    fn note(text: &str) {
+        let mut out = std::io::stderr().lock();
+        let _ = out.write_all(text.as_bytes()).and_then(|()| out.flush());
     }
 }
 
@@ -283,7 +294,7 @@ impl ModelArgs {
         config.device = self.device;
         config.prefix_cache = self.prefix_cache.unwrap_or(config.prefix_cache);
         config.draft_tokens = self.draft;
-        config.lookup_draft_tokens = self.lookup_draft.unwrap_or(0);
+        config.lookup_draft_tokens = self.lookup_draft;
         config.device_options = self.device_options()?;
         if let Some(path) = &self.chat_template {
             use std::io::Read;
@@ -298,7 +309,7 @@ impl ModelArgs {
         let started: Instant = Instant::now();
         // Load the proposer first so target placement accounts for its
         // allocations when they share a discrete device.
-        if self.draft.max(config.lookup_draft_tokens) > EngineConfig::MAX_DRAFT_TOKENS {
+        if self.draft.max(self.lookup_draft.unwrap_or(0)) > EngineConfig::MAX_DRAFT_TOKENS {
             return Err(Failure(format!("at most {} draft tokens are allowed", EngineConfig::MAX_DRAFT_TOKENS)));
         }
         let draft = if let Some(path) = &self.draft_model {
@@ -313,6 +324,7 @@ impl ModelArgs {
                 cache: config.device_options.cache.clone(),
                 reserve: config.device_options.reserve,
                 threads: config.device_options.threads,
+                kv_type: config.device_options.kv_type,
                 ..DeviceOptions::default()
             };
             options.prefix_cache = 0;
@@ -332,7 +344,9 @@ impl ModelArgs {
         if let Some(draft) = draft {
             engine = engine.with_draft_model(draft)?;
         }
-        let engine = if self.lookup_draft.is_none() { engine.with_adaptive_lookup() } else { engine };
+        for device in engine.skipped_devices() {
+            eprintln!("warning: did not open {device}");
+        }
         let info = engine.info();
         eprintln!(
             "loaded {} ({}, {:.2} GiB) on {} in {:.1}s; context {}",
@@ -348,8 +362,14 @@ impl ModelArgs {
 }
 
 impl SamplingArgs {
-    fn config(&self) -> Result<SamplerConfig, Failure> {
-        let mut c: SamplerConfig = SamplerConfig::default();
+    /// Refuse values that no model takes.
+    fn check(&self) -> Result<(), Failure> {
+        self.config(&SamplerConfig::default()).map(drop)
+    }
+
+    /// These values, and `usual` for those not given.
+    fn config(&self, usual: &SamplerConfig) -> Result<SamplerConfig, Failure> {
+        let mut c: SamplerConfig = usual.clone();
         let set = |target: &mut f32, value: Option<f32>| {
             if let Some(v) = value {
                 *target = v;
@@ -379,8 +399,9 @@ impl Cli {
                     Some(p) => p,
                     None => std::io::read_to_string(std::io::stdin())?,
                 };
+                sampling.check()?;
                 let engine: Engine = model.load()?;
-                let sampler: SamplerConfig = sampling.config()?;
+                let sampler: SamplerConfig = sampling.config(engine.sampling())?;
                 if raw || !engine.has_chat() {
                     let tokens: Vec<u32> = Cli::raw_tokens(&engine, &prompt);
                     let request: GenerationRequest = Cli::request(&engine, tokens, &chat, sampler)?;
@@ -395,19 +416,20 @@ impl Cli {
                 Ok(())
             }
             Command::Chat { model, sampling, chat, system } => {
+                sampling.check()?;
                 let engine: Engine = model.load()?;
                 if !engine.has_chat() {
                     return Err(Failure("the model has no chat template (give one with --chat-template)".into()));
                 }
-                let sampler: SamplerConfig = sampling.config()?;
+                let sampler: SamplerConfig = sampling.config(engine.sampling())?;
                 let mut conversation: Conversation = Cli::conversation(&chat);
                 if let Some(system) = system {
                     conversation.messages.push(Message::text(Role::System, &system));
                 }
-                eprintln!("type a message; an empty line or end of input quits");
+                Console::note("type a message; an empty line or end of input quits\n");
                 let stdin = std::io::stdin();
                 loop {
-                    eprint!("> ");
+                    Console::note("> ");
                     let mut line: String = String::new();
                     if stdin.lock().read_line(&mut line)? == 0 || line.trim().is_empty() {
                         return Ok(());
@@ -418,7 +440,7 @@ impl Cli {
                 }
             }
             Command::Serve {
-                mut model,
+                model,
                 sampling,
                 host,
                 port,
@@ -429,6 +451,7 @@ impl Cli {
                 allowed_origins,
                 heartbeat,
                 body_timeout,
+                no_ui,
             } => {
                 // A variable that is set names the keys: one that names
                 // none, or an empty one, must not quietly mean "no keys".
@@ -452,7 +475,7 @@ impl Cli {
                     model.model.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "model".into())
                 });
                 let mut options: ServerOptions = ServerOptions::new(id);
-                options.sampler = sampling.config()?;
+                sampling.check()?;
                 options.api_keys = api_keys;
                 options.address = host;
                 options.max_pending = max_pending;
@@ -460,17 +483,19 @@ impl Cli {
                 options.allowed_origins = allowed_origins;
                 options.heartbeat = heartbeat;
                 options.body_timeout = body_timeout;
+                options.web_ui = !no_ui;
                 if !host.is_loopback() && options.api_keys.is_empty() {
                     eprintln!("warning: serving on {host} without an API key; anyone who can reach it can use it");
                 }
                 options.validate().map_err(Failure)?;
-                model.prefix_cache = Some(model.prefix_cache.unwrap_or(0));
+                APIServer::check_port(&options, port)?;
                 let engine: Arc<Engine> = Arc::new(model.load()?);
+                options.sampler = sampling.config(engine.sampling())?;
                 let runtime: tokio::runtime::Runtime =
                     tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
                 let served: Result<(), Failure> = runtime.block_on(async move {
                     let server: APIServer = APIServer::new(engine, options).map_err(Failure)?;
-                    let generations = server.generations();
+                    let (generations, pending) = (server.generations(), server.pending());
                     let handle = server.serve(&[soyokaze::Port::TCP(port)]).await?;
                     // The port that was bound (port 0 asks for any).
                     let bound: u16 = handle.address().map_or(port, |address| address.port());
@@ -482,8 +507,17 @@ impl Cli {
                     eprintln!("shutting down (a second signal stops at once)");
                     // Answers nobody will wait for are not generated.
                     generations.cancel();
+                    // Generations stop between two steps; one in a step that takes longer
+                    // than this is left to end with the process.
+                    let last = async {
+                        handle.close(Some(Generations::DRAIN_TIMEOUT.as_secs_f64())).await;
+                        let end = tokio::time::Instant::now() + Duration::from_secs_f64(Cli::STEP_SECONDS);
+                        while pending.load(Ordering::Acquire) > 0 && tokio::time::Instant::now() < end {
+                            tokio::time::sleep(Duration::from_millis(20)).await;
+                        }
+                    };
                     tokio::select! {
-                        () = handle.close(Some(Generations::DRAIN_TIMEOUT.as_secs_f64())) => {}
+                        () = last => {}
                         signal = Cli::stop_signal() => {
                             // As a process that the signal ended.
                             std::process::exit(128 + signal?);
@@ -491,10 +525,7 @@ impl Cli {
                     }
                     Ok::<(), Failure>(())
                 });
-                // The generations were told to stop, and do between two
-                // steps; one in a step that takes longer than this is left
-                // to end with the process.
-                runtime.shutdown_timeout(Duration::from_secs_f64(Cli::STEP_SECONDS));
+                runtime.shutdown_background();
                 served
             }
             Command::Bench(args) => args.run(),
@@ -619,7 +650,7 @@ impl Cli {
             match event {
                 ChatEvent::Reasoning(t) => {
                     if chat.show_thinking {
-                        eprint!("{t}");
+                        Console::note(&t);
                     }
                     reply.reasoning.get_or_insert_with(String::new).push_str(&t);
                 }
@@ -649,15 +680,16 @@ impl Cli {
 
     fn report(result: &GenerationResult) {
         let u = &result.usage;
-        eprintln!(
-            "[{:?}: prompt {} tokens ({} cached) at {:.1} tok/s, {} tokens at {:.2} tok/s]",
+        let speed = |speed: Option<f64>| speed.map_or(String::new(), |speed| format!(" at {speed:.1} tok/s"));
+        Console::note(&format!(
+            "[{:?}: prompt {} tokens ({} cached){}, {} tokens{}]\n",
             result.finish_reason,
             u.prompt_tokens,
             u.cached_tokens,
-            (u.prompt_tokens - u.cached_tokens) as f64 / u.prompt_seconds.max(1e-9),
+            speed(u.prompt_tokens_per_second()),
             u.completion_tokens,
-            u.completion_tokens.saturating_sub(1) as f64 / u.generation_seconds.max(1e-9)
-        );
+            speed(u.generation_tokens_per_second())
+        ));
     }
 }
 

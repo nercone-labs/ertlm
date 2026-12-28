@@ -743,6 +743,7 @@ impl Device {
         self.check_f32(out, Size::product(&[out_rows, shape.hidden], "moe_experts")?, "moe_experts output")?;
         layout.index(n, out_rows)?;
         gate.limit()?;
+        self.spend(&[3, shape.hidden, shape.ff, jobs.iter().map(|job| job.rows.len()).sum()]);
         let mut written: Vec<bool> = vec![false; out_rows];
         let mut addresses: Vec<u64> = Vec::with_capacity(3 * jobs.len());
         let mut reached = Reached { grids: layout.grids(self)?, ..Reached::default() };
@@ -1105,6 +1106,7 @@ impl Device {
         gate.limit()?;
         let hidden = shape.hidden;
         layout.index(lists.tokens, out_rows)?;
+        self.spend(&[3, hidden, shape.ff, lists.slots]);
         self.check_f32(x, Size::product(&[lists.tokens, hidden], "moe_experts_listed")?, "moe_experts_listed input")?;
         self.check_f32(out, Size::product(&[out_rows, hidden], "moe_experts_listed")?, "moe_experts_listed output")?;
         let mut addresses: Vec<u64> = Vec::with_capacity(3 * experts.len());

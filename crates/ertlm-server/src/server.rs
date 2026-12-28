@@ -1,6 +1,6 @@
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
-use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use serde_json::{Map, Value, json};
@@ -9,14 +9,16 @@ use soyokaze::{
 };
 
 use ertlm::{Engine, SamplerConfig};
-use ertlm_chat::PlainParser;
+use ertlm_chat::{Conversation, PlainParser};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::anthropic::{Anthropic, AnthropicRequest, AnthropicStream};
 use crate::errors::{APIError, Dialect};
 use crate::native::{Native, NativeChatRequest, NativeGenerateRequest, NativePrompt, NativeStream};
 use crate::openai::{OpenAI, OpenAIChatRequest, OpenAIChatStream, OpenAICompletionRequest, OpenAICompletionStream};
 use crate::params::Params;
-use crate::runner::{Admission, Generations, HeldBody, Outcome, Prepared, Runner};
+use crate::runner::{Admission, GenerationOptions, Generations, HeldBody, Outcome, Prepared, Runner};
+use crate::ui::UIFile;
 
 /// How the API server behaves.
 #[derive(Clone)]
@@ -66,6 +68,9 @@ pub struct ServerOptions {
     /// hundred bytes a second, for hours, while it holds one of the
     /// places.) 0 sets no limit.
     pub body_timeout: f64,
+    /// Serve the web interface at `/`. Its files say nothing of the model, so they
+    /// need no key: the page asks for one.
+    pub web_ui: bool,
 }
 
 // Diagnostics must never print the credentials, even with alternate Debug.
@@ -83,6 +88,7 @@ impl std::fmt::Debug for ServerOptions {
             .field("allowed_origins", &self.allowed_origins)
             .field("heartbeat", &self.heartbeat)
             .field("body_timeout", &self.body_timeout)
+            .field("web_ui", &self.web_ui)
             .finish()
     }
 }
@@ -97,6 +103,9 @@ pub struct APIServer {
     /// Requests beside the generations that take a place too.
     auxiliary: Arc<AtomicUsize>,
     generations: Arc<Generations>,
+    /// Conversations are turned into prompts by so many at once: the text of one can take
+    /// thirty times the size of its request meanwhile.
+    rendering: Arc<Semaphore>,
     max_values: usize,
 }
 
@@ -179,6 +188,7 @@ impl ServerOptions {
             allowed_origins: Vec::new(),
             heartbeat: ServerOptions::DEFAULT_HEARTBEAT,
             body_timeout: ServerOptions::DEFAULT_BODY_TIMEOUT,
+            web_ui: true,
         }
     }
 
@@ -243,6 +253,12 @@ impl Handler for APIServer {
 }
 
 impl APIServer {
+    /// See `rendering`.
+    const RENDERING: usize = 2;
+    /// The library's limit for a body, which it refuses without a word and by closing the
+    /// connection. This server refuses far smaller ones itself.
+    const LIBRARY_BODY_BYTES: u64 = 1 << 50;
+
     pub fn new(engine: Arc<Engine>, options: ServerOptions) -> Result<APIServer, String> {
         options.validate()?;
         let max_values: usize =
@@ -254,8 +270,22 @@ impl APIServer {
             pending: Arc::new(AtomicUsize::new(0)),
             auxiliary: Arc::new(AtomicUsize::new(0)),
             generations: Arc::new(Generations::new()),
+            rendering: Arc::new(Semaphore::new(APIServer::RENDERING)),
             max_values,
         })
+    }
+
+    /// How many generations are admitted now.
+    pub fn pending(&self) -> Arc<AtomicUsize> {
+        Arc::clone(&self.pending)
+    }
+
+    /// Whether a server with these options can listen on a port, found before a model is
+    /// loaded for minutes.
+    pub fn check_port(options: &ServerOptions, port: u16) -> Result<(), soyokaze::Error> {
+        let config: ServerConfig = ServerConfig { address: options.address, ..ServerConfig::default() };
+        // (Not shared with a program that would share its own.)
+        Server::new(config).open_with(&Port::TCP(port), false).map(drop)
     }
 
     /// The generations this server runs: [`Generations::cancel`] stops them
@@ -312,13 +342,12 @@ impl APIServer {
         let mut config: ServerConfig = ServerConfig { address: self.options.address, ..ServerConfig::default() };
         // A generation can stream for longer than any fixed limit.
         config.limits.message.send_timeout = 0.0;
-        config.limits.message.max_message_body_size = self.options.max_body_bytes as u64;
+        // HTTP/2 has no time limit for a client that stops reading one of its streams: a few of them
+        // would hold every place for hours. (Browsers do not speak it without TLS.)
+        config.versions = vec![Version::V1_1];
+        config.limits.message.max_message_body_size = APIServer::LIBRARY_BODY_BYTES;
+        config.limits.message.max_message_size = APIServer::LIBRARY_BODY_BYTES;
         config.limits.message.max_decompressed_body_size = self.options.max_body_bytes as u64;
-        config.limits.message.max_message_size = config
-            .limits
-            .message
-            .max_message_size
-            .max((self.options.max_body_bytes as u64).saturating_add(1024 * 1024));
         Server::new(config).serve(self, ports).await
     }
 
@@ -335,20 +364,35 @@ impl APIServer {
         }
     }
 
-    /// Whether `offered` is one of the configured keys (each compared in
-    /// constant time).
-    fn is_key(&self, offered: &str) -> bool {
-        !offered.is_empty()
-            && self.options.api_keys.iter().fold(false, |found, key| {
-                let same_length: bool = key.len() == offered.len();
-                let difference: u8 = key.bytes().zip(offered.bytes()).fold(0, |d, (a, b)| d | (a ^ b));
-                found | (same_length && difference == 0)
-            })
+    /// Which of the configured keys `offered` is. Each is compared in constant time, and all
+    /// of them are: how long it takes tells nothing of a key.
+    fn key_of(&self, offered: &str) -> Option<usize> {
+        self.options.api_keys.iter().enumerate().fold(None, |found, (index, key)| {
+            let same_length: bool = key.len() == offered.len();
+            let difference: u8 = key.bytes().zip(offered.bytes()).fold(0, |d, (a, b)| d | (a ^ b));
+            if same_length && difference == 0 && !offered.is_empty() { Some(index) } else { found }
+        })
     }
 
-    /// Whether the request carries one of the configured keys, as a bearer
-    /// token or as `x-api-key` (either is enough).
+    /// The configured key that the request carries, if it carries one.
+    fn key(&self, headers: &Headers) -> Option<usize> {
+        let [bearer, header] = APIServer::keys_offered(headers).map(|key| key.and_then(|key| self.key_of(key)));
+        bearer.or(header)
+    }
+
+    /// Whether the request carries one of the configured keys.
     fn authorized(&self, headers: &Headers) -> bool {
+        self.key(headers).is_some()
+    }
+
+    /// What the sequences of a request's prompt are shared by: the clients that use the same key.
+    /// (Without keys all clients are one.)
+    fn cache_scope(&self, headers: &Headers) -> u64 {
+        self.key(headers).map_or(0, |key| key as u64 + 1)
+    }
+
+    /// The keys a request offers, as a bearer token and as `x-api-key` (either is enough).
+    fn keys_offered(headers: &Headers) -> [Option<&str>; 2] {
         // The scheme is case-insensitive (RFC 9110 section 11.1).
         let bearer: Option<&str> = headers
             .get("authorization")
@@ -356,7 +400,7 @@ impl APIServer {
             .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer"))
             .map(|(_, credentials)| credentials.trim());
         let header: Option<&str> = headers.get("x-api-key").map(str::trim);
-        bearer.is_some_and(|key| self.is_key(key)) | header.is_some_and(|key| self.is_key(key))
+        [bearer, header]
     }
 
     /// Without API keys, refuse what a web page may have made a browser
@@ -396,22 +440,39 @@ impl APIServer {
 
     async fn body(&self, request: &mut Request) -> Result<Map<String, Value>, APIError> {
         let limit: usize = self.options.max_body_bytes;
-        let Some(body) = &mut request.body else { return Params::parse(&[], self.max_values) };
-        if body.len().is_some_and(|bytes| bytes > limit) {
+        // (One that says it is too long is let go of by `discard`.)
+        if request.body.as_ref().and_then(Body::len).is_some_and(|bytes| bytes > limit) {
             return Err(APIError::too_large(limit));
         }
-        if let Body::Stream(stream) = body
-            && let Some(deadline) = self.options.body_deadline(Instant::now())
-        {
-            stream.deadline(Some(deadline));
-        }
-        if let Some(trailers) = body.read_in(limit as u64).await.map_err(|e| match e {
+        let failed = |error: soyokaze::Error| match error {
             soyokaze::Error::Limit(_) => APIError::too_large(limit),
             soyokaze::Error::Timeout(_) => APIError::timeout(self.options.body_timeout),
             other => APIError::invalid(format!("the request body could not be read: {other}")),
-        })? {
-            request.trailers = Some(trailers);
-        }
+        };
+        // Taken out of the request, so that it is gone once it is parsed.
+        let mut body: Body = match request.body.take() {
+            None => return Params::parse(&[], self.max_values),
+            Some(Body::Stream(stream)) => match stream.into_incoming() {
+                Ok(mut incoming) => {
+                    incoming.deadline(self.options.body_deadline(Instant::now()));
+                    let mut bytes: Vec<u8> = Vec::new();
+                    while let Some(piece) = incoming.next().await {
+                        let piece = piece.map_err(failed)?;
+                        if bytes.len() + piece.len() > limit {
+                            drop(bytes);
+                            // As in `discard`: a client that still sends would not read why.
+                            while let Some(Ok(_)) = incoming.next().await {}
+                            return Err(APIError::too_large(limit));
+                        }
+                        bytes.extend_from_slice(&piece);
+                    }
+                    return Params::parse(&bytes, self.max_values);
+                }
+                Err(stream) => Body::Stream(stream),
+            },
+            Some(body) => body,
+        };
+        body.read_in(limit as u64).await.map_err(failed)?;
         let bytes =
             body.bytes().await.map_err(|e| APIError::invalid(format!("the request body could not be read: {e}")))?;
         if bytes.len() > limit {
@@ -459,7 +520,7 @@ impl APIServer {
     /// The method a path takes, for the paths there are.
     fn method_of(path: &str) -> Option<Method> {
         match path {
-            "/api/v1/health" | "/api/v1/model" | "/v1/models" => Some(Method::GET),
+            "/api/v1/health" | "/api/v1/model" | "/api/v1/status" | "/v1/models" => Some(Method::GET),
             "/api/v1/tokenize"
             | "/api/v1/detokenize"
             | "/api/v1/generate"
@@ -477,7 +538,8 @@ impl APIServer {
         if let Method::Other(_) = request.method {
             return Err(APIError::method_not_implemented(request.method));
         }
-        let Some(method) = APIServer::method_of(path) else {
+        let file: Option<UIFile> = if self.options.web_ui { UIFile::at(path) } else { None };
+        let Some(method) = APIServer::method_of(path).or(file.as_ref().map(|_| Method::GET)) else {
             // (Not before the key is checked: what paths exist is the
             // server's to tell those it serves.)
             if !self.options.api_keys.is_empty() && !self.authorized(&request.headers) {
@@ -491,12 +553,19 @@ impl APIServer {
             asked == method || (method == Method::GET && asked == Method::HEAD)
         };
         let allow = |method: Method| -> &'static str { if method == Method::GET { "GET, HEAD" } else { "POST" } };
-        if path == "/api/v1/health" {
-            return if takes(Method::GET, request.method) {
-                Ok(APIServer::json(json!({"status": "ok"})))
-            } else {
-                Err(APIError::method_not_allowed(allow(Method::GET)))
-            };
+        if path == "/api/v1/health" || file.is_some() {
+            if !takes(Method::GET, request.method) {
+                return Err(APIError::method_not_allowed(allow(Method::GET)));
+            }
+            if let Some(file) = file {
+                return Ok(file.response());
+            }
+            // A device that failed does not come back: whoever watches the server
+            // has to start it again.
+            let (status, word) = if self.engine.failure().is_some() { (503, "failed") } else { (200, "ok") };
+            let mut response: Response = APIServer::json(json!({"status": word}));
+            response.status_code = status;
+            return Ok(response);
         }
         if self.options.api_keys.is_empty() {
             self.check_browser(&request.headers)?;
@@ -508,20 +577,35 @@ impl APIServer {
         }
         let waiting: Option<Duration> = self.waiting_heartbeat(request.version);
         let id: &str = &self.options.model_id;
+        let scope: u64 = self.cache_scope(&request.headers);
         let anthropic: bool = request.headers.get("anthropic-version").is_some();
         match path {
-            "/api/v1/model" => Ok(APIServer::json(Native::info(id, self.engine.info(), &self.engine))),
+            "/api/v1/model" => {
+                Ok(APIServer::json(Native::info(id, self.engine.info(), &self.engine, &self.options.sampler)))
+            }
+            "/api/v1/status" => {
+                let mut status: Value = self.generations.statistics().json();
+                status["pending"] = json!(self.pending.load(Ordering::Relaxed));
+                status["max_pending"] = json!(self.options.max_pending);
+                Ok(APIServer::json(status))
+            }
             "/api/v1/tokenize" => self.tokenize(request).await,
             "/api/v1/detokenize" => self.detokenize(request).await,
             "/api/v1/generate" => {
                 let admission: Admission = self.admit()?;
                 let body: Map<String, Value> = self.body(request).await?;
-                self.native_generate(Native::generate_request(&body, &self.options.sampler)?, admission, waiting).await
+                let mut request: NativeGenerateRequest = Native::generate_request(&body, &self.options.sampler)?;
+                drop(body);
+                request.options.cache_scope = scope;
+                self.native_generate(request, admission, waiting).await
             }
             "/api/v1/chat" => {
                 let admission: Admission = self.admit()?;
                 let body: Map<String, Value> = self.body(request).await?;
-                self.native_chat(Native::chat_request(&body, &self.options.sampler)?, admission, waiting).await
+                let mut request: NativeChatRequest = Native::chat_request(&body, &self.options.sampler)?;
+                drop(body);
+                request.options.cache_scope = scope;
+                self.native_chat(request, admission, waiting).await
             }
             "/v1/models" => Ok(APIServer::json(if anthropic {
                 Anthropic::models(id, self.created)
@@ -532,37 +616,47 @@ impl APIServer {
                 let admission: Admission = self.admit()?;
                 let body: Map<String, Value> = self.body(request).await?;
                 self.check_model(&body)?;
-                let request: OpenAIChatRequest = OpenAI::chat_request(&body, &self.options.sampler, self.max_values)?;
+                let mut request: OpenAIChatRequest =
+                    OpenAI::chat_request(&body, &self.options.sampler, self.max_values)?;
+                drop(body);
+                request.options.cache_scope = scope;
                 self.openai_chat(request, admission, waiting).await
             }
             "/v1/completions" => {
                 let admission: Admission = self.admit()?;
                 let body: Map<String, Value> = self.body(request).await?;
                 self.check_model(&body)?;
-                let request: OpenAICompletionRequest = OpenAI::completion_request(&body, &self.options.sampler)?;
+                let mut request: OpenAICompletionRequest = OpenAI::completion_request(&body, &self.options.sampler)?;
+                drop(body);
+                request.options.cache_scope = scope;
                 self.openai_completion(request, admission, waiting).await
             }
             "/v1/messages" => {
                 let admission: Admission = self.admit()?;
                 let body: Map<String, Value> = self.body(request).await?;
                 self.check_model(&body)?;
-                self.anthropic_messages(Anthropic::request(&body, &self.options.sampler)?, admission, waiting).await
+                let mut request: AnthropicRequest = Anthropic::request(&body, &self.options.sampler)?;
+                drop(body);
+                request.options.cache_scope = scope;
+                self.anthropic_messages(request, admission, waiting).await
             }
             "/v1/messages/count_tokens" => {
                 let admission: Admission = self.admit_auxiliary()?;
                 let body: Map<String, Value> = self.body(request).await?;
                 self.check_model(&body)?;
                 let conversation = Anthropic::count_request(&body)?;
+                drop(body);
                 if !self.engine.has_chat() {
                     return Err(APIError::invalid("the served model has no chat template"));
                 }
                 let engine: Arc<Engine> = Arc::clone(&self.engine);
+                let turn = self.render_turn().await;
                 let count: usize = tokio::task::spawn_blocking(move || {
-                    let _admission: Admission = admission;
+                    let _held = (admission, turn);
                     engine.chat_prompt(&conversation, "").map(|(t, _)| t.len())
                 })
                 .await
-                .map_err(|e| APIError::internal(e.to_string()))??;
+                .map_err(|_| APIError::panicked())??;
                 Ok(APIServer::json(json!({"input_tokens": count})))
             }
             _ => {
@@ -638,6 +732,32 @@ impl APIServer {
         Ok(HeldBody::response(answer, admission))
     }
 
+    /// See `rendering`.
+    async fn render_turn(&self) -> Option<OwnedSemaphorePermit> {
+        // (The semaphore is never closed.)
+        Arc::clone(&self.rendering).acquire_owned().await.ok()
+    }
+
+    /// Turn a conversation into a prompt. The ids of its tool calls begin with `kind`, and are
+    /// like those of no other answer: a conversation holds the calls of many.
+    async fn prepare_chat(
+        &self,
+        admission: Admission,
+        conversation: Conversation,
+        options: GenerationOptions,
+        kind: &str,
+    ) -> Result<(Prepared, Admission), APIError> {
+        let turn = self.render_turn().await;
+        let prefix: String = format!("{}_", Runner::id(kind));
+        let task = Runner::chat_task(Arc::clone(&self.engine), conversation, options, prefix);
+        admission
+            .prepare(move || {
+                let _turn = turn;
+                task()
+            })
+            .await
+    }
+
     async fn native_generate(
         &self,
         r: NativeGenerateRequest,
@@ -649,7 +769,11 @@ impl APIServer {
                 admission.prepare(Runner::raw_task(Arc::clone(&self.engine), text, specials, r.options)).await?
             }
             NativePrompt::Tokens(tokens) => (
-                Prepared { request: Runner::request(&self.engine, tokens, &r.options)?, parser: Box::new(PlainParser) },
+                Prepared {
+                    request: Runner::request(&self.engine, tokens, &r.options)?,
+                    parser: Box::new(PlainParser),
+                    single_call: false,
+                },
                 admission,
             ),
         };
@@ -675,9 +799,7 @@ impl APIServer {
         admission: Admission,
         waiting: Option<Duration>,
     ) -> Result<Response, APIError> {
-        let (prepared, admission) = admission
-            .prepare(Runner::chat_task(Arc::clone(&self.engine), r.conversation, r.options, "call_".into()))
-            .await?;
+        let (prepared, admission) = self.prepare_chat(admission, r.conversation, r.options, "call_").await?;
         if r.stream {
             return Ok(Runner::stream(
                 &self.engine,
@@ -700,9 +822,7 @@ impl APIServer {
         admission: Admission,
         waiting: Option<Duration>,
     ) -> Result<Response, APIError> {
-        let (prepared, admission) = admission
-            .prepare(Runner::chat_task(Arc::clone(&self.engine), r.conversation, r.options, "call_".into()))
-            .await?;
+        let (prepared, admission) = self.prepare_chat(admission, r.conversation, r.options, "call_").await?;
         let model: String = self.options.model_id.clone();
         if r.stream {
             let format: OpenAIChatStream = OpenAIChatStream::new(&model, r.include_usage);
@@ -754,9 +874,7 @@ impl APIServer {
         admission: Admission,
         waiting: Option<Duration>,
     ) -> Result<Response, APIError> {
-        let (prepared, admission) = admission
-            .prepare(Runner::chat_task(Arc::clone(&self.engine), r.conversation, r.options, "toolu_".into()))
-            .await?;
+        let (prepared, admission) = self.prepare_chat(admission, r.conversation, r.options, "toolu_").await?;
         let model: String = self.options.model_id.clone();
         if r.stream {
             let format: AnthropicStream = AnthropicStream::new(&model);

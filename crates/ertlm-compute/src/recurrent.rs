@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use ertlm_device::{DeltaNetArguments, DeviceBuffer};
 
 use crate::backend::{Backend, Tensor};
@@ -8,8 +10,15 @@ use crate::values::HostValues;
 /// The convolution history and recurrent state of a Gated DeltaNet layer: on
 /// the device, or (a parked copy) in host memory until it is next used.
 pub enum RecurrentState {
-    Device { history: Box<DeviceBuffer>, state: Box<DeviceBuffer> },
-    Host { history: Vec<f32>, state: Vec<f32> },
+    Device {
+        history: Box<DeviceBuffer>,
+        state: Box<DeviceBuffer>,
+    },
+    /// (Never changed, so that copies share it.)
+    Host {
+        history: Arc<Vec<f32>>,
+        state: Arc<Vec<f32>>,
+    },
 }
 
 impl Backend {
@@ -26,13 +35,13 @@ impl Backend {
     pub(crate) fn copy_state(&self, state: &RecurrentState, park: bool) -> Result<RecurrentState, ComputeError> {
         Ok(match state {
             RecurrentState::Host { history, state } => {
-                RecurrentState::Host { history: HostValues::copy(history)?, state: HostValues::copy(state)? }
+                RecurrentState::Host { history: Arc::clone(history), state: Arc::clone(state) }
             }
             RecurrentState::Device { history, state } if park => {
                 let mut h = HostValues::zeros(history.len_f32())?;
                 let mut s = HostValues::zeros(state.len_f32())?;
                 self.device.download_many(&mut [(history, &mut h), (state, &mut s)])?;
-                RecurrentState::Host { history: h, state: s }
+                RecurrentState::Host { history: Arc::new(h), state: Arc::new(s) }
             }
             RecurrentState::Device { history, state } => {
                 RecurrentState::Device { history: history.duplicate()?.into(), state: state.duplicate()?.into() }

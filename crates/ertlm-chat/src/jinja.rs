@@ -9,7 +9,7 @@ use minijinja::{Environment, Error as JinjaError, ErrorKind};
 use serde_json::{Map, Value};
 
 use crate::errors::ChatError;
-use crate::messages::{ContentPart, Conversation, Message, Role, ToolCall};
+use crate::messages::{ContentPart, Conversation, Message, ReasoningEffort, Role, ToolCall};
 
 /// A chat format given by a Jinja template, as Hugging Face models (and GGUF's
 /// `tokenizer.chat_template`) carry them.
@@ -718,10 +718,13 @@ impl JinjaFormat {
         context.insert("add_generation_prompt".into(), Value::Bool(conversation.add_generation_prompt));
         context.insert("bos_token".into(), Value::String(self.bos.clone()));
         context.insert("eos_token".into(), Value::String(self.eos.clone()));
-        if let Some(t) = conversation.thinking {
+        // "No effort" is not one of the efforts templates know, but their switch.
+        let effort = conversation.reasoning_effort.filter(|effort| *effort != ReasoningEffort::Off);
+        let off: Option<bool> = conversation.reasoning_effort.filter(|e| *e == ReasoningEffort::Off).map(|_| false);
+        if let Some(t) = conversation.thinking.or(off) {
             context.insert("enable_thinking".into(), Value::Bool(t));
         }
-        if let Some(e) = conversation.reasoning_effort {
+        if let Some(e) = effort {
             context.insert("reasoning_effort".into(), Value::String(e.as_str().into()));
         }
         if let Some(p) = conversation.preserve_thinking {

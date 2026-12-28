@@ -145,6 +145,12 @@ impl APIError {
         APIError::new(500, APIErrorKind::Internal, message)
     }
 
+    /// 500 for a fault of this program. (What went wrong is on its standard error,
+    /// and is nothing to tell a client.)
+    pub fn panicked() -> APIError {
+        APIError::internal("the request failed inside of the server")
+    }
+
     /// 503 for a generation stopped before its end because the server is
     /// closing: part of an answer is not the answer.
     pub fn unavailable() -> APIError {

@@ -39,8 +39,10 @@ pub struct EngineConfig {
     pub draft_tokens: usize,
     /// Tokens to verify from a repeated suffix of the request (0: disabled).
     /// When a suffix matches, use its continuation before consulting the
-    /// model's prediction layers.
-    pub lookup_draft_tokens: usize,
+    /// model's prediction layers. `None` adapts the number to how often the guesses are
+    /// right, for greedy requests to models that guess themselves (Qwen4) if
+    /// `draft_tokens` is not 0; others would need a copy of their state for each guess.
+    pub lookup_draft_tokens: Option<usize>,
 }
 
 impl EngineConfig {
@@ -93,11 +95,11 @@ impl EngineConfig {
             context_length: None,
             prefill_chunk: None,
             chat_template: None,
-            device: DeviceChoice::CPU,
+            device: DeviceChoice::Auto,
             device_options: DeviceOptions::default(),
             prefix_cache: EngineConfig::DEFAULT_PREFIX_CACHE,
             draft_tokens: EngineConfig::DEFAULT_DRAFT_TOKENS,
-            lookup_draft_tokens: 0,
+            lookup_draft_tokens: None,
         }
     }
 }

@@ -25,6 +25,9 @@ pub struct BlockSelection {
     per_row: usize,
     /// Position of the first token.
     start: usize,
+    /// Whether every block is complete before its token. Of groups of keys the
+    /// last may not be: an attention would read rows that do not exist.
+    complete: bool,
 }
 
 impl BlockSelection {
@@ -56,7 +59,15 @@ impl BlockSelection {
         }
         let mut words: Vec<u32> = counts.iter().map(|c| Size::index(*c, "count")).collect::<Result<_, _>>()?;
         words.extend_from_slice(lists);
-        Ok(BlockSelection { buffer: device.upload_temporary(&words)?, n, width, block, per_row: 1, start })
+        Ok(BlockSelection {
+            buffer: device.upload_temporary(&words)?,
+            n,
+            width,
+            block,
+            per_row: 1,
+            start,
+            complete: true,
+        })
     }
 
     /// The counts and the lists, as [`BlockSelection::upload`] takes them. What
@@ -75,6 +86,11 @@ impl BlockSelection {
             return Err(DeviceError::argument("attention: the selection is for other tokens"));
         }
         Ok(())
+    }
+
+    /// Whether an attention may read all rows of its blocks.
+    pub(crate) fn is_complete(&self) -> bool {
+        self.complete
     }
 
     pub(crate) fn words(&self) -> Result<Buffer<u32>, DeviceError> {
@@ -603,20 +619,22 @@ impl PagedKeys {
         let index = |value: usize| Size::index(value, WHAT);
         let stride = (end / per_key).max(1);
         // (Nobody can take more than there are.)
-        let new = |top: usize, most: usize, block: usize| -> Result<BlockSelection, DeviceError> {
+        let new = |top: usize, most: usize, block: usize, complete: bool| -> Result<BlockSelection, DeviceError> {
             let width = top.min(most);
             let words = Size::product(&[n, Size::sum(&[width, 1], "selection")?], "selection")?;
             Size::index(words, "selection")?;
             let buffer = device.alloc(Size::product(&[words, 4], "selection")?)?;
-            Ok(BlockSelection { buffer, n, width, block, per_row: per_key / q.rows, start: q.start })
+            Ok(BlockSelection { buffer, n, width, block, per_row: per_key / q.rows, start: q.start, complete })
         };
-        let selection = new(q.top, stride, q.rows)?;
+        let selection = new(q.top, stride, q.rows, true)?;
         let (size, chosen, among) = match groups {
             KeyGroups::None => (1, None, None),
             KeyGroups::Choose { size: 0, .. } | KeyGroups::Choose { top: 0, .. } | KeyGroups::Among { size: 0, .. } => {
                 return Err(DeviceError::argument("indexer: groups of no keys"));
             }
-            KeyGroups::Choose { size, top } => (size, Some(new(top, stride.div_ceil(size), q.rows * size)?), None),
+            KeyGroups::Choose { size, top } => {
+                (size, Some(new(top, stride.div_ceil(size), q.rows * size, false)?), None)
+            }
             KeyGroups::Among { size, groups } => {
                 groups.check(&device, n, q.start, per_key / q.rows)?;
                 if groups.block != q.rows * size {

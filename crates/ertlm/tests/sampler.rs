@@ -424,3 +424,37 @@ fn sparse_min_p_does_not_reuse_weights_or_skip_a_tied_tail() {
         assert!(pair.iter().all(|&n| n > 0));
     }
 }
+
+/// A model file's recommendations (`general.sampling.*`, llama.cpp's keys) are the defaults.
+/// What it leaves out truncates nothing; nonsense is refused.
+#[test]
+fn a_model_file_says_how_to_sample() {
+    use ertlm_gguf::{GGUFLimits, GGUFSplit, GGUFValue, GGUFWriter};
+    let of = |name: &str, values: &[(&str, GGUFValue)]| {
+        let mut writer = GGUFWriter::new();
+        writer.set("general.architecture", GGUFValue::String("test".into()));
+        for (key, value) in values {
+            writer.set(&format!("general.sampling.{key}"), value.clone());
+        }
+        let mut bytes: Vec<u8> = Vec::new();
+        writer.write_to(&mut bytes).unwrap();
+        let path = std::env::temp_dir().join(format!("ertlm-sampling-{}-{name}.gguf", std::process::id()));
+        std::fs::write(&path, bytes).unwrap();
+        let split = GGUFSplit::open_paths(std::slice::from_ref(&path), GGUFLimits::default()).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        SamplerConfig::of_model(&split)
+    };
+    assert_eq!(of("none", &[]).unwrap(), SamplerConfig::recommended());
+    let given = [("top_k", GGUFValue::I32(20)), ("top_p", GGUFValue::F32(0.95)), ("temp", GGUFValue::F32(0.6))];
+    let expected = SamplerConfig { temperature: 0.6, top_k: 20, top_p: 0.95, ..SamplerConfig::default() };
+    assert_eq!(of("some", &given).unwrap(), expected);
+    // Zero and less keep every token.
+    assert_eq!(of("all", &[("top_k", GGUFValue::I32(-1))]).unwrap(), SamplerConfig::default());
+    for (name, key, value) in [
+        ("p", "top_p", GGUFValue::F32(1.5)),
+        ("t", "temp", GGUFValue::F32(f32::NAN)),
+        ("s", "top_k", GGUFValue::String("20".into())),
+    ] {
+        assert!(of(name, &[(key, value)]).is_err(), "{key}");
+    }
+}

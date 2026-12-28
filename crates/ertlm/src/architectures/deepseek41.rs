@@ -168,12 +168,19 @@ impl DeepSeek41Config {
         };
         let kv_layers: Vec<usize> = list("attention.kv_source_layers")?;
         let index_layers: Vec<usize> = list("attention.indexer.source_layers")?;
+        // (The lists may name a layer any number of times.)
+        let named = |list: &[usize]| -> Vec<bool> {
+            let mut named: Vec<bool> = vec![false; layers];
+            list.iter().for_each(|layer| named[*layer] = true);
+            named
+        };
+        let (kv_named, index_named) = (named(&kv_layers), named(&index_layers));
         let mut kv_source: Vec<Option<usize>> = vec![None; layers];
         let mut index_source: Vec<Option<usize>> = vec![None; layers];
         let (mut last_kv, mut last_index): (Option<usize>, Option<usize>) = (None, None);
         for i in 0..layers {
             let ratio: usize = base.compress_ratios[i];
-            let (is_kv, is_index) = (kv_layers.contains(&i), index_layers.contains(&i));
+            let (is_kv, is_index) = (kv_named[i], index_named[i]);
             if (is_kv || is_index) && ratio == 0 {
                 return Err(invalid(format!("source layer {i} has compression ratio 0")));
             }

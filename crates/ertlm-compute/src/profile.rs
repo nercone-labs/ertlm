@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::io::Write;
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -26,10 +27,12 @@ impl Drop for Profile {
             table.iter().map(|(name, (calls, time))| (*name, *calls, time.as_secs_f64())).collect();
         rows.sort_by(|a, b| b.2.total_cmp(&a.2));
         let total: f64 = rows.iter().map(|row| row.2).sum();
-        eprintln!("{:24} {:>10} {:>10} {:>10} {:>6}", "operation", "calls", "seconds", "ms/call", "%");
+        // (Nobody may read it any more: that is no reason to panic while dropping.)
+        let mut out = std::io::stderr().lock();
+        let _ = writeln!(out, "{:24} {:>10} {:>10} {:>10} {:>6}", "operation", "calls", "seconds", "ms/call", "%");
         for (name, calls, seconds) in rows {
             let (each, share) = (seconds * 1e3 / calls as f64, 100.0 * seconds / total);
-            eprintln!("{name:24} {calls:>10} {seconds:>10.3} {each:>10.3} {share:>6.1}");
+            let _ = writeln!(out, "{name:24} {calls:>10} {seconds:>10.3} {each:>10.3} {share:>6.1}");
         }
     }
 }

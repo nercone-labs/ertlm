@@ -44,10 +44,21 @@ impl CachePages {
         CachePages { kv_type, floor, positions, plan: Mutex::default(), pools: Mutex::default() }
     }
 
+    /// Give memory that no cache uses back. Returns the bytes of the device's among it.
+    pub fn trim(&self) -> usize {
+        let pools: Vec<Arc<PagePool>> = self.pools.locked().values().cloned().collect();
+        pools.iter().map(|pool| pool.trim()).sum()
+    }
+
+    /// What a cache of `width` values stores.
+    fn type_for(&self, width: usize, tied: bool) -> KVType {
+        if self.kv_type.page_bytes(width, tied).is_some() { self.kv_type } else { KVType::F16 }
+    }
+
     fn page_bytes(&self, width: usize, tied: bool) -> Result<usize, ComputeError> {
-        self.kv_type.page_bytes(width, tied).ok_or_else(|| {
-            ComputeError::Unsupported(format!("a key/value cache of {width} values per position as {:?}", self.kv_type))
-        })
+        self.type_for(width, tied)
+            .page_bytes(width, tied)
+            .ok_or_else(|| ComputeError::Unsupported(format!("a key/value cache of {width} values per position")))
     }
 
     fn check_indexer(dim: usize, block: usize) -> Result<(), ComputeError> {
@@ -127,7 +138,7 @@ impl CachePages {
     /// it is `tied`.
     pub fn kv_cache(&self, device: &Arc<Device>, width: usize, tied: bool) -> Result<PagedKV, ComputeError> {
         let pool = self.pool(device, self.page_bytes(width, tied)?)?;
-        Ok(PagedKV::new(&pool, self.kv_type, width, tied)?)
+        Ok(PagedKV::new(&pool, self.type_for(width, tied), width, tied)?)
     }
 
     pub fn keys(&self, device: &Arc<Device>, dim: usize) -> Result<PagedKeys, ComputeError> {
@@ -159,6 +170,10 @@ mod tests {
         assert_eq!(pages.plan.locked().set_aside, planned / 2 - 100);
         pages.limit_set_aside(5);
         assert_eq!(pages.plan.locked().set_aside, 5);
+        // Q8 has a scale for every 32 values: other widths are halves.
+        let pages = CachePages::new(KVType::Q8, 0, 1000);
+        assert_eq!([64, 40].map(|width| pages.type_for(width, true)), [KVType::Q8, KVType::F16]);
+        assert!(pages.page_bytes(40, true).is_ok());
         assert!(pages.plan_indexers(&[(0, 4)], 10).is_err());
         assert!(pages.plan_indexers(&[(8, 0)], 10).is_err());
     }

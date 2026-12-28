@@ -2,13 +2,14 @@
 //!
 //! - `GET  /api/v1/health`
 //! - `GET  /api/v1/model`
+//! - `GET  /api/v1/status`
 //! - `POST /api/v1/tokenize`   `{"text", "specials"}` → `{"tokens"}`
 //! - `POST /api/v1/detokenize` `{"tokens"}` → `{"text"}`
 //! - `POST /api/v1/generate`   a raw prompt (text or tokens)
 //! - `POST /api/v1/chat`       a conversation in ErtLM's message format
 //!
-//! Streams are server-sent events named after what they carry (`reasoning`,
-//! `content`, `tool_call`, `done`, `error`).
+//! Streams are server-sent events named after what they carry (`start`, `progress`,
+//! `reasoning`, `content`, `tool_call`, `done`, `error`).
 
 use serde_json::{Map, Value, json};
 
@@ -18,6 +19,7 @@ use ertlm_chat::{ChatEvent, ContentPart, Conversation, Message, ReasoningEffort,
 use crate::errors::{APIError, Dialect};
 use crate::params::Params;
 use crate::runner::{GenerationOptions, Outcome, SSE, StreamFormat};
+use crate::statistics::Timings;
 
 /// What `/api/v1/generate` should run.
 pub enum NativePrompt {
@@ -55,7 +57,9 @@ impl Native {
             Some(s) => Params::new(s).sampler(sampler)?,
             None => sampler.clone(),
         };
-        Ok(GenerationOptions { max_tokens: p.usize("max_tokens")?, sampler, stop: p.strings("stop")? })
+        let single_call = p.bool("parallel_tool_calls")? == Some(false);
+        let (max_tokens, stop) = (p.usize("max_tokens")?, p.strings("stop")?);
+        Ok(GenerationOptions { max_tokens, sampler, stop, single_call, cache_scope: 0 })
     }
 
     pub fn tokens(value: &Value, key: &str) -> Result<Vec<u32>, APIError> {
@@ -170,7 +174,7 @@ impl Native {
         })
     }
 
-    pub fn info(model_id: &str, info: &ModelInfo, engine: &Engine) -> Value {
+    pub fn info(model_id: &str, info: &ModelInfo, engine: &Engine, sampler: &SamplerConfig) -> Value {
         json!({
             "id": model_id,
             "architecture": info.architecture,
@@ -180,6 +184,10 @@ impl Native {
             "vocabulary_size": info.vocabulary_size,
             "tensor_bytes": info.tensor_bytes,
             "chat": engine.has_chat(),
+            "tool_calls": engine.reads_tool_calls(),
+            "device": engine.device(),
+            "sampler": sampler,
+            "server_version": env!("CARGO_PKG_VERSION"),
         })
     }
 
@@ -195,6 +203,7 @@ impl Native {
             "finish_reason": result.finish_reason,
             "stop": result.stop,
             "usage": result.usage,
+            "timings": Timings::json(&result.usage),
         })
     }
 }
@@ -204,10 +213,16 @@ impl StreamFormat for NativeStream {
         SSE::frame(Some("start"), &json!({"prompt_tokens": prompt_tokens}).to_string())
     }
 
-    fn event(&mut self, event: &ChatEvent) -> String {
+    fn progress(&mut self, total: usize, cached: usize, processed: usize) -> String {
+        let data = json!({"prompt_tokens": total, "cached_tokens": cached, "processed_tokens": processed});
+        SSE::frame(Some("progress"), &data.to_string())
+    }
+
+    fn event(&mut self, event: &ChatEvent, tokens: usize) -> String {
+        let text = |t: &str| json!({"text": t, "tokens": tokens}).to_string();
         match event {
-            ChatEvent::Reasoning(t) => SSE::frame(Some("reasoning"), &json!({"text": t}).to_string()),
-            ChatEvent::Content(t) => SSE::frame(Some("content"), &json!({"text": t}).to_string()),
+            ChatEvent::Reasoning(t) => SSE::frame(Some("reasoning"), &text(t)),
+            ChatEvent::Content(t) => SSE::frame(Some("content"), &text(t)),
             ChatEvent::ToolCall(c) => SSE::frame(Some("tool_call"), &Native::tool_call(c).to_string()),
         }
     }
@@ -215,7 +230,13 @@ impl StreamFormat for NativeStream {
     fn finish(&mut self, result: &GenerationResult) -> String {
         SSE::frame(
             Some("done"),
-            &json!({"finish_reason": result.finish_reason, "stop": result.stop, "usage": result.usage}).to_string(),
+            &json!({
+                "finish_reason": result.finish_reason,
+                "stop": result.stop,
+                "usage": result.usage,
+                "timings": Timings::json(&result.usage),
+            })
+            .to_string(),
         )
     }
 

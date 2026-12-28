@@ -26,7 +26,7 @@ use std::sync::Arc;
 
 use ertlm::gguf::GGUFSplit;
 use ertlm::tokenizer::Tokenizer;
-use ertlm::{Architectures, Backend, DeviceChoice, DeviceOptions, Model, Sampler, Sequence, Weights};
+use ertlm::{Architectures, Backend, DeviceChoice, DeviceOptions, KVType, Model, Sampler, Sequence, Weights};
 
 // Stream the reference twice, retaining only a single vocabulary row.
 // Validate the header against the actual model and ids before allocating.
@@ -79,6 +79,7 @@ impl Compare {
     /// `ERTLM_DEVICE` (default cpu); products keep f32 activations with `ERTLM_EXACT` set,
     /// and a GPU keeps 16-bit float matrices as they are with `ERTLM_GPU_FULL`.
     /// Use `ERTLM_GPU_KEEP_MIB` to exempt only matrices up to that size.
+    /// `ERTLM_KV_CACHE` is what key/value caches store (`f16`, `q8`).
     fn device() -> Backend {
         let exact: bool = std::env::var_os("ERTLM_EXACT").is_some();
         let choice: DeviceChoice =
@@ -91,6 +92,8 @@ impl Compare {
             keep_bytes: std::env::var("ERTLM_GPU_KEEP_MIB").map_or(0, |v| {
                 v.parse::<usize>().ok().and_then(|mib| mib.checked_mul(1 << 20)).expect("ERTLM_GPU_KEEP_MIB")
             }),
+            kv_type: std::env::var("ERTLM_KV_CACHE")
+                .map_or(DeviceOptions::default().kv_type, |v| KVType::parse(&v).expect("ERTLM_KV_CACHE")),
             ..DeviceOptions::default()
         };
         Backend::open(choice, options).expect("device")

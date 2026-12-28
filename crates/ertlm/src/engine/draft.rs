@@ -79,13 +79,13 @@ impl DraftModel {
         })
     }
 
-    pub(super) fn start(&self, engine: &Engine, request: &GenerationRequest) -> Option<Draft<'_>> {
+    pub(super) fn start(&self, engine: &Engine, request: &GenerationRequest, waited: &mut f64) -> Option<Draft<'_>> {
         // Need one token to feed, a guess to verify and a final token.
         if request.max_tokens < 3 || request.prompt.len().saturating_add(2) >= self.context {
             return None;
         }
         let mut sequence = {
-            let _step = engine.steps.lock();
+            let _step = engine.steps.lock_timed(waited);
             if request.cancelled() {
                 return None;
             }
@@ -93,7 +93,7 @@ impl DraftModel {
         };
         sequence.enable_drafts(false);
         for prompt in request.prompt.chunks(self.chunk) {
-            let _step = engine.steps.lock();
+            let _step = engine.steps.lock_timed(waited);
             if request.cancelled() {
                 return None;
             }

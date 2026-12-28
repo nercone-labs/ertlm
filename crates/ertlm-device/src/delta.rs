@@ -863,7 +863,7 @@ impl Device {
         const WHAT: &str = "ngram_mix";
         let channels = Size::product(&[shape.streams, shape.width], WHAT)?;
         let new = Size::product(&[n, channels], WHAT)?;
-        if new == 0 || shape.conv_kernel == 0 || shape.dilation == 0 {
+        if new == 0 || shape.conv_kernel == 0 || shape.conv_kernel > DeltaNetShape::MAX_TAPS || shape.dilation == 0 {
             return Err(DeviceError::argument("ngram_mix: sizes"));
         }
         let rows = Size::product(&[shape.conv_kernel - 1, shape.dilation], WHAT)?;

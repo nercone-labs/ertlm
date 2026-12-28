@@ -36,7 +36,7 @@ crates/
   ertlm-device/     kernels written with Mibri, device memory and queues, a safe interface
   ertlm-compute/    the operations of models on a device, and where weights lie
   ertlm/            the engine: architectures, sampler, Engine
-  ertlm-server/     the HTTP APIs
+  ertlm-server/     the HTTP APIs, and the web interface (ui/)
   ertlm-cli/        the ertlm command
 tools/              generators of the reference data the tests compare against
 .github/            workflows (callers of nercone-dev/workflows)

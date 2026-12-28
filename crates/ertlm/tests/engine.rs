@@ -10,7 +10,8 @@ use std::sync::{Arc, Mutex};
 
 use common::engine::Fixture;
 use ertlm::{
-    Engine, EngineConfig, EngineError, FinishReason, GenerationRequest, Model, ModelInfo, SamplerConfig, Sequence,
+    DeviceChoice, Engine, EngineConfig, EngineError, FinishReason, GenerationEvent, GenerationRequest, Model,
+    ModelInfo, SamplerConfig, Sequence,
 };
 
 const PROMPT: [u32; 23] =
@@ -130,6 +131,7 @@ fn external_proposals_only_commit_verified_tokens() {
     let expected = Fixture::run(&fresh, &PROMPT, 32);
     for width in [1, 2, 5, 12] {
         let mut cfg = EngineConfig::new(path.clone());
+        cfg.device = DeviceChoice::CPU;
         cfg.draft_tokens = width;
         cfg.device_options.threads = Some(2);
         cfg.prefix_cache = 2;
@@ -185,6 +187,7 @@ fn draft_vocabulary_is_checked_and_short_context_can_fall_back() {
     let err = target.with_draft_model(draft).err().expect("permuted vocabulary");
     assert!(err.to_string().contains("token 17"));
     let mut cfg = EngineConfig::new(path.clone());
+    cfg.device = DeviceChoice::CPU;
     cfg.context_length = Some(9);
     cfg.device_options.threads = Some(2);
     let target = Fixture::engine(&path, 0);
@@ -203,8 +206,9 @@ fn draft_vocabulary_is_checked_and_short_context_can_fall_back() {
 fn draft_and_history_lookups_can_share_a_request() {
     let path = Fixture::model();
     let mut cfg = EngineConfig::new(path.clone());
+    cfg.device = DeviceChoice::CPU;
     cfg.draft_tokens = 3;
-    cfg.lookup_draft_tokens = 5;
+    cfg.lookup_draft_tokens = Some(5);
     cfg.device_options.threads = Some(2);
     let fresh = Fixture::engine(&path, 0);
     let engine = Engine::load(&cfg).unwrap().with_draft_model(Fixture::engine(&path, 0)).unwrap();
@@ -421,10 +425,11 @@ impl Sequence for FaultySequence {
 impl Faulty {
     fn engine(prefix_cache: usize, chunk: usize, lookup: usize) -> (Engine, Arc<Mutex<Faults>>) {
         let mut config = EngineConfig::new(Fixture::model());
+        config.device = DeviceChoice::CPU;
         config.device_options.threads = Some(2);
         config.prefix_cache = prefix_cache;
         config.prefill_chunk = Some(chunk);
-        config.lookup_draft_tokens = lookup;
+        config.lookup_draft_tokens = Some(lookup);
         config.draft_tokens = 0;
         let faults = Arc::<Mutex<Faults>>::default();
         let shared = Arc::clone(&faults);
@@ -514,4 +519,111 @@ fn an_answer_that_is_complete_does_not_fail_afterwards() {
         }
     }
     assert!(inside > 0, "no answer ended after guesses were checked");
+}
+
+/// A prompt that finds no memory ends with an error also where the attempts
+/// themselves fill the prefix cache: with a checkpoint at the second message of
+/// a chat, and with the one before the last token of a short prompt.
+#[test]
+fn a_prompt_without_memory_ends_with_a_prefix_cache_too() {
+    let mut chat = Faulty::prompt(212);
+    (chat[0], chat[150]) = (257, 257);
+    for (prompt, room) in [(chat, 130usize), (Faulty::prompt(8), 7)] {
+        let (engine, faults) = Faulty::engine(4, 256, 0);
+        static ROOM: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        ROOM.store(room, std::sync::atomic::Ordering::Relaxed);
+        faults.lock().unwrap().memory =
+            Some(|_, length, tokens| length + tokens > ROOM.load(std::sync::atomic::Ordering::Relaxed));
+        let request = GenerationRequest::new(prompt, 1, SamplerConfig::greedy());
+        // (An endless loop would take the memory of the test with it: stop it.)
+        let cancel = Arc::clone(&request.cancel);
+        let done = std::sync::mpsc::channel::<()>();
+        let watch = std::thread::spawn(move || {
+            if done
+                .1
+                .recv_timeout(std::time::Duration::from_secs(20))
+                .is_err_and(|e| e == std::sync::mpsc::RecvTimeoutError::Timeout)
+            {
+                cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        });
+        let result = engine.generate(&request, &mut |_| true);
+        drop(done.0);
+        watch.join().unwrap();
+        assert!(matches!(result, Err(EngineError::OutOfMemory(_))), "{result:?}");
+        assert!(faults.lock().unwrap().passes.len() < 30);
+    }
+}
+
+/// Requests of one scope never find what those of another left.
+#[test]
+fn the_prefix_cache_keeps_scopes_apart() {
+    let path = Fixture::model();
+    let engine = Fixture::engine(&path, 16);
+    std::fs::remove_file(&path).unwrap();
+    let prompt: Vec<u32> = (0..60).map(|i| (i * 7) % 200).collect();
+    let cached = |scope: u64| {
+        let mut request = GenerationRequest::new(prompt.clone(), 2, SamplerConfig::greedy());
+        request.cache_scope = scope;
+        engine.generate(&request, &mut |_| true).unwrap().usage.cached_tokens
+    };
+    assert_eq!([cached(1), cached(2), cached(0)], [0, 0, 0]);
+    assert_eq!([cached(1), cached(2)], [60, 60]);
+}
+
+/// What a request is told of its prompt adds up, and so do its numbers.
+#[test]
+fn events_and_usage_describe_the_request() {
+    let path = Fixture::model();
+    let engine = Fixture::engine(&path, 4);
+    std::fs::remove_file(&path).unwrap();
+    let prompt: Vec<u32> = (0..48).map(|i| (i * 7) % 200).collect();
+    let mut request = GenerationRequest::new(prompt[..40].to_vec(), 6, SamplerConfig::greedy());
+    request.ignore_end = true;
+    for (length, cached) in [(40, 0), (48, 40)] {
+        request.prompt = prompt[..length].to_vec();
+        let (mut steps, mut counts, mut text) = (Vec::new(), Vec::new(), String::new());
+        let pause = std::time::Duration::from_millis(20);
+        let result = engine
+            .generate_events(&request, &mut |event| {
+                match event {
+                    GenerationEvent::Prompt { total, cached: reused, processed } => {
+                        assert_eq!((total, reused), (length, cached));
+                        steps.push(processed);
+                    }
+                    GenerationEvent::Text { text: piece, tokens } => {
+                        counts.push(tokens);
+                        text.push_str(piece);
+                    }
+                }
+                std::thread::sleep(pause);
+                true
+            })
+            .unwrap();
+        // Passes of five tokens.
+        assert_eq!(steps[0], cached);
+        assert!(steps.is_sorted_by(|a, b| a < b && b - a <= 5) && steps.last() == Some(&length), "{steps:?}");
+        assert!(counts.is_sorted() && counts.iter().all(|n| (1..=6).contains(n)), "{counts:?}");
+        let usage = &result.usage;
+        assert_eq!((usage.prompt_tokens, usage.cached_tokens, usage.completion_tokens), (length, cached, 6));
+        assert_eq!(usage.processed_tokens, length - cached);
+        assert_eq!(usage.cache_hit_rate(), cached as f64 / length as f64);
+        let told = pause.as_secs_f64() * (steps.len() + counts.len()) as f64;
+        assert!(usage.waiting_seconds >= told, "{usage:?}");
+        assert!(usage.first_token_seconds.unwrap() >= usage.prompt_seconds);
+        let speed = usage.generation_tokens_per_second().unwrap();
+        assert!((speed * usage.generation_seconds - 5.0).abs() < 1e-6);
+        assert_eq!(usage.draft_acceptance_rate(), None);
+    }
+    // Whoever is told of the prompt can stop the request there.
+    let mut told = 0;
+    let result =
+        engine.generate_events(&GenerationRequest::new(vec![9; 60], 6, SamplerConfig::greedy()), &mut |event| {
+            told += 1;
+            !matches!(event, GenerationEvent::Prompt { processed: 1.., .. })
+        });
+    // What was not reached does not count.
+    let result = result.unwrap();
+    assert_eq!((result.finish_reason, told), (FinishReason::Cancelled, 2));
+    assert_eq!((result.usage.prompt_tokens, result.usage.processed_tokens), (60, 5));
 }

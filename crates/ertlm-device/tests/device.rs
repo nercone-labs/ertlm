@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use common::Fixture;
-use ertlm_device::{Device, DeviceSettings};
+use ertlm_device::{Device, DeviceSettings, PagePool};
 
 /// The tests take turns: each counts what the hardware has.
 static ALONE: Mutex<()> = Mutex::new(());
@@ -118,5 +118,32 @@ fn threads_that_wait_together_give_memory_back_once() {
             device.synchronize().unwrap();
             assert!(device.available() + SIZE / 2 >= before);
         }
+    });
+}
+
+/// Pages that no cache uses give their memory back when asked, and those in
+/// use stay as they are.
+#[test]
+fn a_pool_gives_unused_chunks_back() {
+    let _alone = ALONE.lock().unwrap_or_else(PoisonError::into_inner);
+    Fixture::each(|device| {
+        const PAGE: usize = 8 << 20;
+        let settings = DeviceSettings { memory: Some(1 << 30), ..DeviceSettings::default() };
+        let device = Device::open(device.info(), settings).unwrap();
+        let before = device.available();
+        let pool = PagePool::new(&device, PAGE, 0).unwrap();
+        let mut pages: Vec<_> = (0..12).map(|_| pool.page().unwrap()).collect();
+        assert!(pages.iter().all(|page| page.on_device()));
+        assert!(device.available() + 12 * PAGE <= before);
+        assert_eq!(pool.trim(), 0);
+        // Of three chunks of four pages one stays, for its last page.
+        pages.truncate(1);
+        assert_eq!(pool.trim(), 8 * PAGE);
+        device.synchronize().unwrap();
+        assert!(device.available() + 5 * PAGE >= before);
+        drop(pages);
+        assert_eq!(pool.trim(), 4 * PAGE);
+        assert_eq!(pool.trim(), 0);
+        assert!(pool.page().unwrap().on_device());
     });
 }

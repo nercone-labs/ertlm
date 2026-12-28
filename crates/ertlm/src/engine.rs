@@ -19,11 +19,13 @@ pub use self::config::EngineConfig;
 use self::draft::DraftModel;
 use self::lookup::Lookup;
 use self::prefix::PrefixCache;
-pub use self::request::{FinishReason, GenerationRequest, GenerationResult, StopMatcher, Usage};
+pub use self::request::{FinishReason, GenerationEvent, GenerationRequest, GenerationResult, StopMatcher, Usage};
 use self::turns::FairLock;
 use crate::architectures::Architectures;
+use crate::architectures::qwen4exp::Qwen4ExpConfig;
 use crate::errors::EngineError;
 use crate::model::{Model, ModelInfo};
+use crate::sampler::SamplerConfig;
 use crate::weights::Weights;
 
 /// A loaded model with its tokenizer and chat format, ready to generate.
@@ -32,6 +34,7 @@ use crate::weights::Weights;
 /// a token) take turns in the order they are asked for.
 pub struct Engine {
     model: Arc<dyn Model>,
+    backend: Arc<Backend>,
     tokenizer: Tokenizer,
     chat: Option<ChatFormat>,
     context_length: usize,
@@ -50,11 +53,12 @@ pub struct Engine {
     draft_tokens: usize,
     lookup: Lookup,
     draft_model: Option<DraftModel>,
+    sampling: SamplerConfig,
 }
 
 impl Engine {
     pub fn load(config: &EngineConfig) -> Result<Engine, EngineError> {
-        if config.draft_tokens.max(config.lookup_draft_tokens) > EngineConfig::MAX_DRAFT_TOKENS {
+        if config.draft_tokens.max(config.lookup_draft_tokens.unwrap_or(0)) > EngineConfig::MAX_DRAFT_TOKENS {
             return Err(EngineError::Request(format!(
                 "at most {} draft tokens are allowed",
                 EngineConfig::MAX_DRAFT_TOKENS
@@ -92,15 +96,25 @@ impl Engine {
             prefill_chunk
         };
         let device = backend.name();
-        let model: Arc<dyn Model> = Architectures::load(&weights, backend)?;
+        let model: Arc<dyn Model> = Architectures::load(&weights, Arc::clone(&backend))?;
         let chat: Option<ChatFormat> = Engine::chat_format(&weights, &tokenizer, config.chat_template.as_deref())?;
         let context_length: usize =
             config.context_length.unwrap_or(model.info().context_length.min(EngineConfig::DEFAULT_CONTEXT));
         if context_length == 0 || prefill_chunk == 0 {
             return Err(EngineError::Request("context length and prefill chunk must be positive".into()));
         }
+        // What a model refuses of the context is refused here, not at every request.
+        drop(Arc::clone(&model).new_sequence(context_length)?);
+        let guesses = model.info().architecture == Qwen4ExpConfig::ARCHITECTURE && config.draft_tokens > 0;
+        let lookup = match config.lookup_draft_tokens {
+            Some(tokens) => Lookup::Fixed(tokens),
+            None if guesses => Lookup::Adaptive,
+            None => Lookup::Fixed(0),
+        };
+        let sampling = SamplerConfig::of_model(weights.split())?;
         Ok(Engine {
             model,
+            backend,
             tokenizer,
             chat,
             context_length,
@@ -112,7 +126,8 @@ impl Engine {
             caching: config.prefix_cache > 0,
             steps: FairLock::new(),
             draft_tokens: config.draft_tokens,
-            lookup: Lookup::Fixed(config.lookup_draft_tokens),
+            lookup,
+            sampling,
             draft_model: None,
         })
     }
@@ -164,18 +179,20 @@ impl Engine {
         Ok(self)
     }
 
-    /// Enable adaptive suffix drafts on Qwen4 for greedy generation.
-    /// Applies when model drafting is enabled and the configuration has no
-    /// fixed lookup window. Other models may require a full state snapshot
-    /// for each proposal, so they keep the configured policy.
-    pub fn with_adaptive_lookup(mut self) -> Self {
-        if self.draft_tokens > 0
-            && matches!(self.lookup, Lookup::Fixed(0))
-            && self.info().architecture == crate::architectures::qwen4exp::Qwen4ExpConfig::ARCHITECTURE
-        {
-            self.lookup = Lookup::Adaptive;
-        }
-        self
+    /// How to choose tokens if nobody says: as the model's makers recommend
+    /// in its file ([`SamplerConfig::of_model`]).
+    pub fn sampling(&self) -> &SamplerConfig {
+        &self.sampling
+    }
+
+    /// Better devices than [`Engine::device`] that did not open, and why.
+    pub fn skipped_devices(&self) -> &[String] {
+        self.backend.skipped()
+    }
+
+    /// Why the engine cannot answer any more, if its device failed.
+    pub fn failure(&self) -> Option<EngineError> {
+        self.backend.failure().map(EngineError::from)
     }
 
     /// The backend the model runs on, for messages.
@@ -198,6 +215,11 @@ impl Engine {
     /// Whether the model has a chat format (a template).
     pub fn has_chat(&self) -> bool {
         self.chat.is_some()
+    }
+
+    /// Whether the tool calls of the model are found in its output.
+    pub fn reads_tool_calls(&self) -> bool {
+        self.chat.as_ref().is_some_and(|chat| chat.syntax().reads_tool_calls())
     }
 
     /// Render a conversation to prompt tokens, with the parser for the reply.

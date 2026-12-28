@@ -4,12 +4,15 @@ use std::path::PathBuf;
 use clap::Args;
 use ertlm::{GenerationRequest, SamplerConfig, Usage};
 
-use crate::{Cli, Failure, ModelArgs};
+use crate::{Cli, Console, Failure, ModelArgs, SamplingArgs};
 
 #[derive(Args)]
 pub(crate) struct BenchArgs {
     #[command(flatten)]
     model: ModelArgs,
+    /// (The most likely tokens are taken unless a temperature is given.)
+    #[command(flatten)]
+    sampling: SamplingArgs,
     /// Length of the fixed synthetic prompt (default: 512).
     #[arg(long, conflicts_with_all = ["prompt_file", "tokens_file"])]
     prompt_tokens: Option<NonZeroUsize>,
@@ -37,6 +40,7 @@ impl BenchArgs {
     pub(crate) fn run(mut self) -> Result<(), Failure> {
         // Repetitions ordinarily measure a full prefill, even with the same prompt.
         self.model.prefix_cache.get_or_insert(0);
+        self.sampling.check()?;
         let engine = self.model.load()?;
         let vocabulary = engine.tokenizer().vocabulary_size();
         let generate = self.generate.get();
@@ -62,7 +66,10 @@ impl BenchArgs {
             (0..n).map(|i| (((i as u64 % modulus) * 7919 + 13) % modulus) as u32).collect()
         };
         Self::check_room(prompt.len(), generate, room)?;
-        let mut request = GenerationRequest::new(prompt, generate, SamplerConfig::greedy());
+        // (The most likely tokens whatever the model recommends, so that runs can be compared.)
+        let drawn = self.sampling.temperature.is_some();
+        let usual = if drawn { engine.sampling().clone() } else { SamplerConfig::greedy() };
+        let mut request = GenerationRequest::new(prompt, generate, self.sampling.config(&usual)?);
         request.ignore_end = true;
         for _ in 0..self.warmup {
             engine.generate(&request, &mut |_| true)?;
@@ -90,12 +97,12 @@ impl BenchArgs {
     }
 
     fn report(&self, run: usize, device: &str, usage: &Usage) {
-        let fresh = usage.prompt_tokens - usage.cached_tokens;
-        let prefill = fresh as f64 / usage.prompt_seconds.max(1e-9);
-        let decode = usage.completion_tokens.saturating_sub(1) as f64 / usage.generation_seconds.max(1e-9);
+        let fresh = usage.processed_tokens;
+        let prefill = usage.prompt_tokens_per_second().unwrap_or(0.0);
+        let decode = usage.generation_tokens_per_second().unwrap_or(0.0);
         if self.json {
-            println!(
-                "{}",
+            Console::show(&format!(
+                "{}\n",
                 serde_json::json!({
                     "run": run,
                     "device": device,
@@ -103,19 +110,19 @@ impl BenchArgs {
                     "prefill_tokens_per_second": prefill,
                     "decode_tokens_per_second": decode,
                 })
-            );
+            ));
         } else {
             if self.repetitions.get() > 1 {
-                println!("run {run}");
+                Console::show(&format!("run {run}\n"));
             }
-            println!("prompt: {fresh} tokens in {:.2}s ({prefill:.1} tok/s)", usage.prompt_seconds);
+            Console::show(&format!("prompt: {fresh} tokens in {:.2}s ({prefill:.1} tok/s)\n", usage.prompt_seconds));
             if usage.cached_tokens > 0 {
-                println!("cached: {} tokens", usage.cached_tokens);
+                Console::show(&format!("cached: {} tokens\n", usage.cached_tokens));
             }
-            println!(
-                "generate: {} tokens in {:.2}s ({decode:.2} tok/s)",
+            Console::show(&format!(
+                "generate: {} tokens in {:.2}s ({decode:.2} tok/s)\n",
                 usage.completion_tokens, usage.generation_seconds
-            );
+            ));
         }
     }
 }

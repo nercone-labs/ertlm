@@ -491,3 +491,53 @@ fn one_piece_of_many_tags_is_read_in_time_proportional_to_it() {
     assert_eq!(events.len(), 1);
     assert!(started.elapsed() < std::time::Duration::from_secs(30), "{:?}", started.elapsed());
 }
+
+/// Who offers no tools is told of no calls: what looks like one is the text it is.
+#[test]
+fn without_tools_a_call_is_text() {
+    use ertlm_chat::{ChatFormat, Conversation, JinjaFormat, Message, OutputSyntax, Role, Tool};
+    let specials: Vec<String> = ["<think>", "</think>"].map(String::from).to_vec();
+    let template = "{% for m in messages %}{{ m.content }}{% endfor %}";
+    let tool = Tool { name: "f".into(), description: None, parameters: serde_json::json!({"type": "object"}) };
+    for (syntax, output, call) in [
+        (
+            OutputSyntax::Qwen,
+            "<think>why</think>a <tool_call>\n{\"name\": \"f\", \"arguments\": {}}\n</tool_call>",
+            true,
+        ),
+        (OutputSyntax::Mistral, "[THINK]why[/THINK]a [TOOL_CALLS]f[ARGS]{}", true),
+        (
+            OutputSyntax::Thinking,
+            "<think>why</think>a <tool_call>{\"name\": \"f\", \"arguments\": {}}</tool_call>",
+            false,
+        ),
+    ] {
+        let format = ChatFormat::new(JinjaFormat::new(template, specials.clone(), "", "").unwrap(), syntax);
+        for tools in [vec![], vec![tool.clone()]] {
+            let offered = !tools.is_empty();
+            let conversation = Conversation { tools, ..Conversation::new(vec![Message::text(Role::User, "x")]) };
+            let prompt = format.render(&conversation).unwrap();
+            for size in [1, 3, 1000] {
+                let mut parser = format.parser(&prompt, &conversation, "id");
+                let (mut reasoning, mut content, mut calls) = (String::new(), String::new(), 0);
+                let characters: Vec<char> = output.chars().collect();
+                let mut events = Vec::new();
+                characters.chunks(size).for_each(|piece| events.extend(parser.push(&piece.iter().collect::<String>())));
+                events.extend(parser.finish());
+                for event in events {
+                    match event {
+                        ertlm_chat::ChatEvent::Reasoning(t) => reasoning += &t,
+                        ertlm_chat::ChatEvent::Content(t) => content += &t,
+                        ertlm_chat::ChatEvent::ToolCall(_) => calls += 1,
+                    }
+                }
+                assert_eq!(reasoning, "why", "{syntax:?}");
+                assert_eq!(calls, usize::from(call && offered), "{syntax:?}, tools {offered}: {content}");
+                if calls == 0 {
+                    assert!(output.ends_with(&content) && content.starts_with("a "), "{syntax:?}: {content}");
+                }
+            }
+        }
+        assert_eq!(syntax.reads_tool_calls(), call);
+    }
+}
