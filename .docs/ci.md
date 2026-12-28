@@ -25,7 +25,8 @@ x86_64 added. When it calls `test.yml` and `bench.yml`, theirs is skipped
 
 The Build has every feature, the shared default. The kernels of
 `ertlm-device` are Rust and compile for a GPU when the program runs, so no job
-needs a GPU SDK.
+needs a GPU SDK. Those for the processor are compiled with the program (`ertlm-kernels`), which
+adds about two minutes of processor time to each build that starts from nothing.
 
 ## `test.yml`
 

@@ -15,7 +15,9 @@ sight and a rejected alternative is worth knowing, it is written down.
 
 ## Getting a working tree
 
-Requirements: Rust 1.98+ (edition 2024). The GPU kernels need no SDK.
+Requirements: Rust 1.98+ (edition 2024). The GPU kernels need no SDK. `ertlm-kernels` takes about a
+minute to compile, once; `ERTLM_KERNEL_TYPES=f32,q8_0` makes that a few seconds, and
+`-p ertlm-cli --no-default-features` leaves it out.
 
 ```bash
 cargo build
@@ -34,6 +36,7 @@ crates/
   ertlm-tokenizer/  byte-level BPE tokenizers from GGUF or tokenizer.json
   ertlm-chat/       chat templates (Jinja), messages, output parsers
   ertlm-device/     kernels written with Mibri, device memory and queues, a safe interface
+  ertlm-kernels/    those kernels, compiled together with the program
   ertlm-compute/    the operations of models on a device, and where weights lie
   ertlm/            the engine: architectures, sampler, Engine
   ertlm-server/     the HTTP APIs, and the web interface (ui/)

@@ -1,10 +1,9 @@
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
-use mibri::prelude::*;
 use mibri::{
-    BackendKind, Buffer, Commands, DeviceInfo, DeviceKind, DeviceOptions, DeviceQueue, Dispatch, Engine, Engines,
-    Fence, FileCache, Invocation, QueueKind,
+    BackendKind, Buffer, Commands, DeviceInfo, DeviceKind, DeviceOptions, DeviceQueue, Dispatch, Engines, Fence,
+    FileCache, Invocation, Precompiled, QueueKind,
 };
 
 use crate::error::DeviceError;
@@ -65,6 +64,12 @@ pub struct DeviceSettings {
     /// Threads of the processor, if it is the device (`None`: as many as it runs
     /// at once).
     pub threads: Option<usize>,
+    /// Kernels that were compiled with the program (`ertlm-kernels` has them).
+    /// Others are compiled when they are first used, or on a processor gone through
+    /// step by step where the system lets programs make no code: a hundred times slower.
+    pub precompiled: Vec<&'static Precompiled>,
+    /// Which of these ways are allowed: all if nobody says.
+    pub engines: Engines,
 }
 
 /// Operations not handed to the device yet, and the last that were.
@@ -113,19 +118,6 @@ impl Device {
         Device::list_of(BackendKind::CPU).into_iter().next()
     }
 
-    /// Whether Mibri makes machine code for this processor. Where a system lets
-    /// programs make none, it goes through kernels step by step.
-    fn compiles_for_processor() -> bool {
-        #[kernel]
-        fn probe(values: &mut [f32]) {
-            values[Global::id().x] = 0.0;
-        }
-        let options =
-            DeviceOptions { engines: Engines::only(Engine::JIT), threads: Some(1), ..DeviceOptions::default() };
-        let opened = Device::processor().and_then(|info| mibri::Device::open(&info, options).ok());
-        opened.is_some_and(|device| device.buffer::<f32>(1).is_ok_and(|values| device.prepare(&probe(&values)).is_ok()))
-    }
-
     /// The threads that the processor computes with if nobody says: one for each
     /// core.
     pub fn usual_threads() -> usize {
@@ -136,23 +128,27 @@ impl Device {
     /// [`Device::memory`]): drivers would not refuse, but move some of it to the
     /// host.
     pub fn open(info: &DeviceInfo, settings: DeviceSettings) -> Result<Arc<Device>, DeviceError> {
-        let program_cache = settings.cache.map(FileCache::open).transpose()?;
         let options = DeviceOptions {
             threads: settings.threads,
             memory_block: Device::BLOCK as u64,
-            program_cache,
+            program_cache: settings.cache.as_ref().map(FileCache::open).transpose()?,
             // (An interpreted subgroup would have 32 lanes, more than share a run.)
             cpu_subgroup_size: Some(Device::PROCESSOR_LANES),
+            precompiled: settings.precompiled.clone(),
+            engines: settings.engines,
             ..DeviceOptions::default()
         };
-        // The interpreter only reads words at whole words, where the codes
-        // of blocks do not lie.
-        let exact = settings.exact || (info.backend == BackendKind::CPU && !Device::compiles_for_processor());
-        let driver = mibri::Device::open(info, options)?;
+        Device::with_driver(mibri::Device::open(info, options)?, &settings)
+    }
+
+    /// A device of Mibri's that is open already, such as one that only notes which
+    /// kernels it is asked for. Of the settings `memory` and `exact` matter.
+    pub fn with_driver(driver: mibri::Device, settings: &DeviceSettings) -> Result<Arc<Device>, DeviceError> {
+        let info = driver.info().clone();
         let copies = driver.queue(QueueKind::Copy)?;
         let memory = usize::try_from(info.memory).unwrap_or(usize::MAX);
         Ok(Arc::new(Device {
-            plan: ProductPlan::new(&driver, exact),
+            plan: ProductPlan::new(&driver, settings.exact),
             driver,
             copies,
             copying: Mutex::default(),
@@ -168,7 +164,7 @@ impl Device {
             reclaim: Mutex::default(),
             failure: Mutex::default(),
             waiting: Mutex::default(),
-            account: Arc::new(Account::new(info)),
+            account: Arc::new(Account::new(&info)),
             limit: settings.memory.unwrap_or(memory).min(memory),
         }))
     }

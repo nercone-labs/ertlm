@@ -1,0 +1,27 @@
+[package]
+name = "ertlm-kernels"
+description = "ErtLM's kernels, compiled together with the program"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+keywords = ["gpu","simd","kernels","llm"]
+categories = ["hardware-support","science"]
+# (The tests share the fixtures of ertlm-device, which are not in the package.)
+exclude = ["tests"]
+
+[dependencies]
+mibri.workspace = true
+
+# The build script goes through the operations on a device that runs nothing, to
+# find the kernels. It needs no driver; HIP's compiler is looked for if it is asked for.
+[build-dependencies]
+ertlm-device.workspace = true
+ertlm-quant.workspace = true
+mibri = { workspace = true, features = ["hip"] }
+
+[dev-dependencies]
+ertlm-device = { workspace = true, features = ["hip", "metal"] }
+ertlm-quant.workspace = true

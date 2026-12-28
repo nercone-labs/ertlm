@@ -116,11 +116,21 @@ The next window shrinks if the recent acceptance rate is low. Try
 
 ## On the CPU
 
-The CPU runs the same kernels as GPUs, compiled for it when the program starts, on
-x86-64 with SSE4.2 or later (much faster with AVX2 and FMA) and on AArch64. Products of up to
-four tokens round their inputs to 8 bits, as llama.cpp does, which can change close decisions;
-`--exact` turns that off. Where the system lets programs make no code while they run, kernels are gone
-through step by step, which is many times slower.
+The CPU runs the same kernels as GPUs. For AArch64 and for x86-64 with AVX2 most of them were compiled together
+with ErtLM. What is missing, and everything for older x86-64 processors with SSE4.2, is compiled when it is first used. Products of up to
+four tokens round their inputs to 8 bits, as llama.cpp does, which can change close decisions (not with plain floats and IQ4);
+`--exact` turns that off.
+
+Some systems let programs make no code while they run: macOS for programs with the hardened runtime
+and without the entitlement `com.apple.security.cs.allow-jit`, systemd with `MemoryDenyWriteExecute=yes`, and SELinux and
+other sandboxes that are set up so. ErtLM runs there at about full speed with the kernels it was compiled with. A
+kernel that is missing gives the same results, but is gone through step by step, about a hundred times
+slower. Above all these are missing:
+
+- weights of other types than F32, F16, BF16, Q8_0, Q4_0, Q4_1, Q2_K to Q6_K, IQ4_NL and IQ4_XS,
+- `--exact`, Mistral 5 (`nemochonk`), and `--kv-cache f16` with DeepSeek's models,
+- x86-64 processors without AVX2,
+- builds without the feature `precompiled`.
 
 ## Choosing a device
 
@@ -140,7 +150,8 @@ those that are.
 
 Kernels are compiled for the GPU when they first run. Through Vulkan and
 Metal that is hardly noticed. HIP takes a second or so for each kernel, so the
-first answers of each start are slow, unless `--gpu-cache DIR` keeps them. On the
+first answers of each start are slow, unless `--gpu-cache DIR` keeps them or ErtLM was
+[built with the kernels for the card](README.md#kernels-that-are-compiled-with-the-program). On the
 AMD card we measure with, Vulkan was the faster one for prompts, and `gpu` prefers it.
 When part of a dense model runs on the CPU, answers came about a quarter faster
 through HIP (`--device hip --gpu-cache DIR`), prompts a third slower.

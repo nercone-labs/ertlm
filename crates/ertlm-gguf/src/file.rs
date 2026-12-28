@@ -318,8 +318,9 @@ impl GGUFHeader {
     pub(crate) fn checked_alignment(value: Option<&GGUFValue>) -> Result<u64, GGUFError> {
         match value {
             None => Ok(GGUFHeader::DEFAULT_ALIGNMENT),
-            Some(GGUFValue::U32(a)) if a.is_power_of_two() => Ok(u64::from(*a)),
-            Some(_) => Err(GGUFError::Invalid("general.alignment must be a power-of-two uint32".into())),
+            // (The specification asks for a multiple of 8, and ggml for a power of two.)
+            Some(GGUFValue::U32(a)) if a.is_power_of_two() && *a >= 8 => Ok(u64::from(*a)),
+            Some(_) => Err(GGUFError::Invalid("general.alignment must be a uint32, a power of two from 8 on".into())),
         }
     }
 

@@ -16,7 +16,8 @@ running big open-weight models on consumer hardware.
 - Runs on the CPU and on GPUs, through Vulkan, CUDA, HIP (ROCm) or Metal. The
   kernels are one source for all of them, written in Rust with
   [Mibri](https://github.com/nercone-dev/mibri); one binary serves every
-  device and needs no SDK to build. The device is chosen at load time.
+  device and needs no SDK to build. The device is chosen at load time. Those for
+  the CPU are compiled with the program, so that it is fast where a system lets programs make no code.
 - Reads every ggml quantization type, decoding them bit for bit like ggml.
   Kernels decode every format as they run.
 - A [separate draft model](docs/cli.md#using-a-smaller-draft-model) can
@@ -82,7 +83,7 @@ GPU support is included and looks for drivers when the program runs. For a
 build without it:
 
 ```bash
-cargo install ertlm-cli --no-default-features
+cargo install ertlm-cli --no-default-features --features precompiled
 ```
 
 The best GPU is used if there is one, and the processor otherwise. See

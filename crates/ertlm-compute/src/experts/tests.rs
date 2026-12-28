@@ -187,9 +187,15 @@ fn a_layer_copied_ahead_keeps_its_experts() {
     for info in Fixture::devices() {
         let b = Backend::open_device(&info, Fixture::options()).unwrap();
         let experts = b.experts(Fixture::layers(2)).unwrap();
+        if !b.device.is_processor() && experts.iter().all(|layer| layer.on_device() == 0) {
+            eprintln!("other programs take the card's memory: skipping");
+            continue;
+        }
         let n = Backend::PREFETCH_TOKENS;
         assert!(b.prepare_experts(&experts[1], n, true).unwrap());
         let held = experts[1].on_device();
+        // (Experts that are still copied are not given up either.)
+        b.expert_caches.wait_for_moves(&b.device).unwrap();
         assert!(b.expert_caches.give_up(1 << 40) > 0);
         assert_eq!((experts[0].on_device(), experts[1].on_device()), (0, held));
         assert!(b.prepare_experts(&experts[1], n, false).unwrap());

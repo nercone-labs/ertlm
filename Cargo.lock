@@ -453,6 +453,7 @@ version = "0.1.0"
 dependencies = [
  "ertlm-device",
  "ertlm-gguf",
+ "ertlm-kernels",
  "ertlm-quant",
 ]
 
@@ -472,6 +473,15 @@ version = "0.1.0"
 dependencies = [
  "ertlm-quant",
  "memmap2",
+]
+
+[[package]]
+name = "ertlm-kernels"
+version = "0.1.0"
+dependencies = [
+ "ertlm-device",
+ "ertlm-quant",
+ "mibri",
 ]
 
 [[package]]
@@ -646,9 +656,9 @@ dependencies = [
 
 [[package]]
 name = "mibri"
-version = "1.0.0"
+version = "1.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f12bdc076d2a1a2a1935bc265ecf84d700f4ac0d93bcd627b3ea8e41d8501354"
+checksum = "fd1c862d16e8c10be569b8ad012a4a886dbbb0a2f745d3c63edf237c49b8655f"
 dependencies = [
  "ash",
  "block2",
@@ -668,9 +678,9 @@ dependencies = [
 
 [[package]]
 name = "mibri-macros"
-version = "1.0.0"
+version = "1.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1827fba6b49f98375f3ed078672fa69b0ddf36d9e33d3bf08f9fb9ae85b0623c"
+checksum = "280296eb18f914f65d3e729f804d44ceb8595cdc749869834338fa85bb28a35f"
 dependencies = [
  "proc-macro2",
  "quote",

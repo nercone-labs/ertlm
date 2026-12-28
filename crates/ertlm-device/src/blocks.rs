@@ -233,7 +233,7 @@ impl Bytes {
         self.skip(offset).view::<u8>(1).at(0u32).get().cast::<u32>()
     }
 
-    /// `length` elements, which start at a multiple of their size.
+    /// `length` elements. They start at a multiple of their size, but on processors anywhere.
     fn view<T: Number>(self, length: u32) -> View<T> {
         // SAFETY: the caller of `at` vouches for the bytes.
         unsafe { PointerValue::<T>::from_address(self.address).view(length) }

@@ -52,6 +52,27 @@ impl Fixture {
         out
     }
 
+    /// A matrix of its blocks that have finite values only, and those values. `None` if there
+    /// are no such blocks or they do not fill rows.
+    pub fn matrix(&self, rows: usize, columns: usize) -> Option<(Vec<u8>, Vec<f32>)> {
+        let layout = self.element_type.layout();
+        let mut blocks: Vec<(&[u8], Vec<f32>)> = Vec::new();
+        for bytes in self.blocks.chunks_exact(layout.bytes) {
+            let mut values = vec![0.0; layout.elements];
+            self.element_type.dequantize(bytes, &mut values).unwrap();
+            if values.iter().all(|value| value.is_finite() && value.abs() < 1e4) {
+                blocks.push((bytes, values));
+            }
+        }
+        if blocks.is_empty() || !columns.is_multiple_of(layout.elements) {
+            return None;
+        }
+        // (In another order in each row.)
+        let count = rows * columns / layout.elements;
+        let chosen = || (0..count).map(|i| &blocks[(i * 7 + i / 5) % blocks.len()]);
+        Some((chosen().flat_map(|b| b.0.to_vec()).collect(), chosen().flat_map(|b| b.1.clone()).collect()))
+    }
+
     /// Run `test` on every device.
     pub fn each(test: impl Fn(&Arc<Device>)) {
         Fixture::each_with(&[DeviceSettings::default()], test);

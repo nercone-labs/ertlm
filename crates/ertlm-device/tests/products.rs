@@ -269,6 +269,41 @@ fn products_of_broken_inputs_are_not_finite() {
     });
 }
 
+/// Processors read plain floats at any address, too.
+#[test]
+fn processors_read_floats_at_any_address() {
+    let (rows, columns) = (3usize, 64usize);
+    Fixture::each(|device| {
+        if !device.is_processor() {
+            return;
+        }
+        for element_type in [GGMLType::F32, GGMLType::F16, GGMLType::BF16] {
+            let row_bytes = columns * element_type.layout().bytes;
+            let mut matrix = vec![0u8; rows * row_bytes];
+            element_type.quantize(&Fixture::random(rows * columns, 3), &mut matrix).unwrap();
+            for (offset, stride) in [(1, row_bytes), (3, row_bytes + 1), (0, row_bytes + 5)] {
+                let mut bytes = vec![0xffu8; offset + rows * stride];
+                for (row, values) in matrix.chunks(row_bytes).enumerate() {
+                    bytes[offset + row * stride..][..row_bytes].copy_from_slice(values);
+                }
+                let (aligned, anywhere) = (device.upload(&matrix).unwrap(), device.upload(&bytes).unwrap());
+                for n in [1usize, 3, 20] {
+                    let x = device.upload_f32(&Fixture::random(n * columns, 4)).unwrap();
+                    let results =
+                        [(&aligned, 0, row_bytes), (&anywhere, offset, stride)].map(|(weights, at, stride)| {
+                            let mut out = device.alloc(4 * n * rows).unwrap();
+                            device
+                                .matmul_at(element_type, weights, at, rows, columns, stride, &x, n, &mut out)
+                                .unwrap();
+                            out.download_f32(n * rows).unwrap()
+                        });
+                    assert_eq!(results[0], results[1], "{element_type} at {offset} with rows of {stride}, {n} tokens");
+                }
+            }
+        }
+    });
+}
+
 /// Odd byte offsets and odd numbers of padding bytes are valid matrix
 /// views. All values here are exact integers so a misplaced byte is visible.
 #[test]

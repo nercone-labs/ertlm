@@ -29,7 +29,7 @@ pub use experts::{DeviceRoutes, ExpertJob, ExpertLists, ExpertRouting, ExpertSha
 pub use index::{BlockSelection, KeyGroups, KeyQuery, PagedIndexer, PagedKeys};
 pub use kv::{KVType, Page, PagePool, PagedKV};
 pub use memory::{DeviceBuffer, DeviceEvent, PinnedBuffer, PinnedSource, Reclaim, Registration, SharedBuffer};
-pub use mibri::{BackendKind, DeviceInfo, DeviceKind, MemoryStatus};
+pub use mibri::{BackendKind, DeviceInfo, DeviceKind, Engine, Engines, MemoryStatus, Precompiled};
 pub use products::Product;
 pub use shapes::{
     Activation, AttentionShape, DeltaNetShape, ExpertGate, GateActivation, Gating, HeadLayout, NgramShape,

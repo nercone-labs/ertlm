@@ -71,6 +71,7 @@ crates/
   ertlm-tokenizer/   byte-level BPE tokenizers
   ertlm-chat/        chat messages: prompt formats and output parsers
   ertlm-device/      kernels written with Mibri, and the memory and queues of a device
+  ertlm-kernels/     those kernels, compiled together with the program
   ertlm-compute/     the arithmetic of models on a device: `Backend`, and where every weight lies
   ertlm/             the engine: model files, architectures, sampling, generation
   ertlm-server/      HTTP API: ErtLM REST, OpenAI-compatible, Anthropic-compatible
@@ -88,6 +89,7 @@ The layers from the bottom, each of which knows only those before it:
    nothing of model files. The shapes that describe an operation
    (`AttentionShape`, `DeltaNetShape`, `HeadLayout`, `Gating`, ...) are defined
    here once, and every implementation takes the same ones.
+   `ertlm-kernels` compiles these kernels ahead: a table of code for a device to look into, nothing else.
 3. `ertlm-compute` has `Backend`, the operations that models are made of, on one
    device of `ertlm-device`. Everything that decides where a weight lies and
    who computes what is here.
@@ -415,7 +417,7 @@ work (`ProductPlan`). On the processor:
   is one load. This alone was a factor of five to ten.
 - **No barriers.** A workgroup is one subgroup. Barriers cut a kernel into pieces that
   Mibri runs one after the other for all subgroups, with everything in between in memory.
-- **Few tokens multiply integers** (`Share::Words`). Inputs are rounded to signed bytes
+- **Few tokens multiply integers** (`Share::Words`), except for plain floats, IQ4 and FP4. Inputs are rounded to signed bytes
   (`CodedInputs`, a unit for each 32 values) and multiplied with the codes of the
   weights by `dot4_signed`. `DeviceOptions::exact` (`--exact`) turns that off. A
   NaN or an infinity among the inputs becomes the unit of its run, and so reaches every result.
@@ -443,13 +445,6 @@ Set aside:
   from 64 on, for a second layout that everything that reads them must know.
 - Unpacked weights kept for the next call: they are eight times as large as the
   weights, and RAM is what models lack.
-- Kernels compiled together with the program (`mibri::Precompiler`), which Mibri 1.0 recommends for processors.
-  Tried with the products of Q8_0 and Q4_K (4096 x 2048, the build script going through the operations of
-  `ertlm-device` on Mibri's recording device). On a Ryzen 9 5900XT they were as fast as those of the JIT, whatever
-  the number of tokens: tiles and byte products are Mibri's own code either way, and memory is the limit. On an M5 one
-  token of Q4_K took 110 instead of 174 us, two 151 instead of 285, and all else was the same. Every type, number of
-  tokens and shape is a kernel of its own, for two kinds of x86-64: the 20 (M5) and 30 (x86-64) kernels of the trial took
-  up to a minute to build, and some hundreds would be needed. That is much for one case on processors whose GPU is faster.
 - A second backend beside this one, for processors. It would be 15 to 40% faster on Apple's
   processors, whose GPU is faster than both, and hardly on x86-64.
 
@@ -490,10 +485,64 @@ bounds. Kernels that read much run without Mibri's own bounds checks
 must be limited in the kernel, and rows, tokens or heads that do not exist
 must not be read, not even to throw the value away.
 
-Where a system lets programs make no code (hardened programs on macOS, some sandboxes), Mibri goes through
-kernels step by step. `Device::open` asks for subgroups of eight lanes there as elsewhere, because the 32
-that Mibri would take do not fit the runs of the block formats, and turns the products of bytes off: they
-read words at addresses that are no multiples of four, which only machine code may.
+#### Kernels compiled with the program
+
+`ertlm-kernels` compiles the kernels for processors ahead. Its build script goes through the operations of
+`ertlm-device` on a device of Mibri's that computes nothing and notes the kernels it is asked for (`rehearsal.rs`), and
+Mibri writes them as Rust, or as what the driver of a GPU takes.
+
+The reason is systems that let programs make no code: programs with the hardened runtime on macOS, `MemoryDenyWriteExecute` of
+systemd, SELinux. Mibri goes through kernels step by step there. The results were right, so this
+was taken for a matter of rare systems for a while, without a measurement of the speed. A synthetic model of 8 layers (`benches/model.rs`, Q8_0),
+prompt and generation in tok/s, code forbidden by the system itself:
+
+| | Compiled ahead | M5: Q8_0 | Q4_0 | Ryzen 9 5900XT: Q8_0 | Q4_0 |
+|---|---|---|---|---|---|
+| Code allowed | no | 2852, 518 | 2856, 256 | 1917, 285 | 2454, 241 |
+| Code allowed | yes | 2918, 565 | 2926, 557 | 1860, 310 | 2250, 510 |
+| No code | no | 162, 4 | | 218, 5.6 | |
+| No code | yes | 2914, 552 | 2923, 551 | 2032, 312 | 1936, 509 |
+
+- **Rust's compiler makes better products of bytes** than Cranelift, which writes code while the program runs. A product of a 4096 x 2048
+  matrix with one token took 47 instead of 89 us for Q8_0 on the Ryzen, 66 instead of 199 for Q4_0. With few tokens
+  bytes beat floats for every type then (`examples/engines.rs` of `ertlm-kernels` compares them). With Cranelift alone, as in builds without
+  the feature `precompiled`, floats would be twice as fast for Q4_0 and Q4_1. That was not worth a rule of its own.
+- **Codes lie at any address.** Products of bytes read them as words, which start at multiples of four only by chance. Before Mibri 1.0.1 only
+  Cranelift made code that may do so. Mibri's interpreter and what it wrote as Rust took them for aligned words: undefined behaviour, although the results were
+  right. Keep to 1.0.1 or newer.
+- **Not every kernel.** Each type, number of tokens and size of heads is a kernel of its own. All of them for 18 types were 735, a million lines of
+  Rust. There are about 400 now: those for the types of nearly all published files, experts with up to 128
+  tokens each on average, and the heads, experts and indexers that the `config.json` of the supported models name. A guess is not enough there: the
+  first list had indexers of 16 heads, where the models have 4, 32 and 64, and nothing says so but the time it
+  takes. `nemochonk` is missing: its streams, attention and experts take kernels of their own.
+  Constants of kernels that only depend on the model, and gain nothing, are better arguments (`heads` of `normalize_queries_and_keys` was one).
+- They take 40 seconds of the build on an M5, with 16 `codegen-units`. (Mibri 1.0.0 put all of them into one file and one value, which took
+  more than ten minutes. Since 1.0.1 each has a file, and `precompiled!(static KERNELS)` a module for each.)
+- **Only AVX2 on x86-64.** Older processors would double the time of the build for everybody.
+- Without optimization the kernels are slower than interpreted ones, and for size (`s`, `z`) 15 times slower than those
+  of the compiler at run time, so the build script makes them for `opt-level` 2 and 3 only, and the workspace
+  sets 3 for this crate in every profile. A program that depends on ErtLM should do the same for its own debug builds.
+- The crate is apart from `ertlm-device` because its build script needs that one, and because its profile is another one.
+
+Kernels for GPUs compute equally fast either way, so they are compiled ahead only if the build is told to
+(`ERTLM_KERNEL_DEVICES`). The first prompt of the same model and eight tokens took:
+
+| | When it is needed | Ahead |
+|---|---|---|
+| HIP (RX 9060 XT), each start | 6.0 s | 0.03 s |
+| Metal (M5), only the first start: macOS keeps the result | 1.7 to 3.7 s | 0.9 s |
+| Vulkan (RADV), without and with the driver's own cache | 0.22 s, 0.03 s | |
+
+- HIP is not compiled ahead by itself because the code is for one architecture (11 MB for all types), and needs ROCm and four more minutes at the build.
+  `--gpu-cache` does as much from the second start on, for every card. Metal's libraries are 15 MB, for a gain at one start.
+- Set aside: Vulkan and CUDA. What could be made ahead is SPIR-V and PTX, which the driver compiles as before. Mibri
+  writes them in some milliseconds. A profile for Vulkan also has to be read from a real device of each kind.
+- Set aside: leaving the compiler at run time out (Mibri without `jit`): every kernel that is not in the table would be interpreted.
+- Set aside: fewer sizes of tiles for processors (1, 4 and 16 instead of 1, 2, 4, 8 and 16), for fewer kernels: prompts of 40 tokens
+  took a third longer, and those of 130 to 256 tokens 15%.
+
+`Device::open` asks for subgroups of eight lanes for interpreted kernels too, because the 32
+that Mibri would take do not fit the runs of the block formats.
 
 #### Fusing small kernels
 

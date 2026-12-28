@@ -6,6 +6,7 @@ members = [
     "crates/ertlm-tokenizer",
     "crates/ertlm-chat",
     "crates/ertlm-device",
+    "crates/ertlm-kernels",
     "crates/ertlm-compute",
     "crates/ertlm",
     "crates/ertlm-server",
@@ -28,6 +29,7 @@ ertlm-chat = { path = "crates/ertlm-chat", version = "0.1.0" }
 ertlm = { path = "crates/ertlm", version = "0.1.0", default-features = false }
 ertlm-server = { path = "crates/ertlm-server", version = "0.1.0" }
 ertlm-compute = { path = "crates/ertlm-compute", version = "0.1.0", default-features = false }
+ertlm-kernels = { path = "crates/ertlm-kernels", version = "0.1.0" }
 ertlm-device = { path = "crates/ertlm-device", version = "0.1.0", default-features = false }
 clap = { version = "4.6", features = ["derive"] }
 fancy-regex = "0.22"
@@ -37,7 +39,7 @@ minijinja = { version = "3.1", features = ["builtins", "fuel", "json", "loop_con
 minijinja-contrib = { version = "3.1", features = ["pycompat"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = { version = "1.0", features = ["float_roundtrip", "preserve_order"] }
-mibri = { version = "1.0.0", default-features = false, features = ["cpu", "jit"] }
+mibri = { version = "1.0.1", default-features = false, features = ["cpu", "jit"] }
 soyokaze = { version = "2.0", default-features = false }
 tokio = { version = "1.53", features = ["rt-multi-thread", "macros", "sync", "time", "signal"] }
 unicode-normalization = "0.1"
@@ -52,3 +54,12 @@ debug = "line-tables-only"
 opt-level = 2
 [profile.dev]
 opt-level = 1
+
+# The kernels that are compiled with the program: many functions that have nothing to do with
+# each other, which are slower than interpreted ones without optimization.
+[profile.release.package.ertlm-kernels]
+codegen-units = 16
+debug = false
+[profile.dev.package.ertlm-kernels]
+opt-level = 3
+debug = false

@@ -141,7 +141,15 @@ impl Backend {
     }
 
     fn settings(options: &DeviceOptions, memory: Option<usize>) -> DeviceSettings {
-        DeviceSettings { memory, cache: options.cache.clone(), exact: options.exact, threads: options.threads }
+        DeviceSettings {
+            memory,
+            cache: options.cache.clone(),
+            exact: options.exact,
+            threads: options.threads,
+            #[cfg(feature = "precompiled")]
+            precompiled: vec![&ertlm_kernels::KERNELS],
+            ..DeviceSettings::default()
+        }
     }
 
     pub fn device(&self) -> &Arc<Device> {

@@ -23,7 +23,9 @@ ertlm-gguf.workspace = true
 ertlm-quant.workspace = true
 
 [features]
-default = ["vulkan", "cuda", "hip", "metal"]
+default = ["precompiled", "vulkan", "cuda", "hip", "metal"]
+# Kernels for processors are compiled with the program (see ertlm-kernels).
+precompiled = ["ertlm-compute/precompiled"]
 # What GPUs are reached through. Each looks for its driver when the program
 # runs. None needs an SDK to build.
 vulkan = ["ertlm-compute/vulkan"]

@@ -91,7 +91,7 @@ fn writer_requires_valid_tensor_shapes_and_unique_names() {
 fn writer_validates_metadata_before_writing() {
     let mut writer: GGUFWriter = GGUFWriter::new();
     let mut bytes: Vec<u8> = Vec::new();
-    for alignment in [GGUFValue::U32(0), GGUFValue::U32(3), GGUFValue::U64(64)] {
+    for alignment in [GGUFValue::U32(0), GGUFValue::U32(3), GGUFValue::U32(4), GGUFValue::U32(24), GGUFValue::U64(64)] {
         writer.set("general.alignment", alignment);
         assert!(matches!(writer.write_to(&mut bytes), Err(GGUFError::Invalid(_))));
         assert!(bytes.is_empty());
@@ -101,6 +101,24 @@ fn writer_validates_metadata_before_writing() {
     writer.set("test.nested", GGUFValue::Array(array));
     assert!(matches!(writer.write_to(&mut bytes), Err(GGUFError::Invalid(_))));
     assert!(bytes.is_empty());
+}
+
+/// The specification asks for a multiple of 8.
+#[test]
+fn reader_refuses_small_alignments() {
+    let mut writer = Sample::writer();
+    writer.set("general.alignment", GGUFValue::U32(64));
+    let mut bytes: Vec<u8> = Vec::new();
+    writer.write_to(&mut bytes).unwrap();
+    let key = b"general.alignment";
+    // (After the key comes the kind of the value, in four bytes.)
+    let at = bytes.windows(key.len()).position(|window| window == key).unwrap() + key.len() + 4;
+    let len = bytes.len() as u64;
+    for (alignment, fits) in [(64u32, true), (0, false), (1, false), (4, false), (24, false)] {
+        bytes[at..at + 4].copy_from_slice(&alignment.to_le_bytes());
+        let parsed = GGUFHeader::parse(&bytes, len, GGUFLimits::default());
+        assert_eq!(parsed.is_ok(), fits, "alignment {alignment}");
+    }
 }
 
 #[test]

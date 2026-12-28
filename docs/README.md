@@ -52,12 +52,41 @@ that Vulkan 1.3, CUDA, HIP (ROCm) or Metal reaches. See
 To leave interfaces out, name the ones to keep:
 
 ```bash
-cargo build --release -p ertlm-cli --no-default-features --features vulkan
+cargo build --release -p ertlm-cli --no-default-features --features precompiled,vulkan
+```
+
+### Kernels that are compiled with the program
+
+The kernels for the CPU are compiled together with ErtLM (feature `precompiled`, on by default). This takes about a
+minute of the build. They are up to twice as fast as those that are compiled when the program runs, and
+the only fast ones [where a system lets programs make no code](cli.md#on-the-cpu).
+
+GPUs run kernels equally fast either way, but start sooner with those of the program. Which are compiled is
+said by two variables when ErtLM is built:
+
+| Variable | Default | |
+|---|---|---|
+| `ERTLM_KERNEL_DEVICES` | `cpu` | a list of `cpu`, `metal` and `hip:ARCHITECTURE`, such as `cpu,hip:gfx1200` |
+| `ERTLM_KERNEL_TYPES` | F32, F16, BF16, Q8_0, Q4_0, Q4_1, Q2_K to Q6_K, IQ4_NL, IQ4_XS | a list of weight types, such as `f32,q8_0,q4_k` |
+
+- `hip:ARCHITECTURE` needs ROCm where ErtLM is built, but no card. (Without it the kernels are compiled at run time as
+  before. `cargo build` warns then, `cargo install` does not.) The code runs on cards of that architecture only
+  (`rocminfo` names it). The first answer of a small model came at once instead of after 6 seconds, at each start. The code is
+  about 11 MB large, and takes some minutes to build.
+- `metal` needs Xcode's Metal Toolchain. The first answer came after 0.9 instead of 1.7 to 3.7 seconds, but only once: macOS
+  keeps what it compiled. The code is 15 MB large.
+- Vulkan and CUDA are not on the list: their drivers compile all kernels themselves, and keep them.
+
+What is not compiled with the program is compiled when it is needed. A list of the types that you use
+makes the build faster and the program smaller:
+
+```bash
+ERTLM_KERNEL_DEVICES=cpu,hip:gfx1200 ERTLM_KERNEL_TYPES=f32,q8_0,q4_k cargo build --release
 ```
 
 Every weight type runs on every device. CUDA has been tested on an AMD card through ZLUDA, not
 yet on NVIDIA hardware. On FreeBSD and Android (Vulkan) only the build is
 checked.
 
-On the CPU, products of a few tokens are computed with activations rounded to 8 bits (as
+On the CPU, products of a few tokens are computed with activations rounded to 8 bits for most types (as
 llama.cpp does); `--exact` uses f32 activations instead.

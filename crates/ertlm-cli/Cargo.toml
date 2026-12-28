@@ -17,7 +17,9 @@ path = "src/main.rs"
 doc = false
 
 [features]
-default = ["vulkan", "cuda", "hip", "metal"]
+default = ["precompiled", "vulkan", "cuda", "hip", "metal"]
+# Kernels for processors are compiled with the program (see ertlm-kernels).
+precompiled = ["ertlm/precompiled"]
 # What GPUs are reached through (see the ertlm crate).
 vulkan = ["ertlm/vulkan"]
 cuda = ["ertlm/cuda"]

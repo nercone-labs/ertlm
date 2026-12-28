@@ -11,7 +11,9 @@ keywords = ["llm","inference","gpu","simd","moe"]
 categories = ["science","hardware-support"]
 
 [features]
-default = ["vulkan", "cuda", "hip", "metal"]
+default = ["precompiled", "vulkan", "cuda", "hip", "metal"]
+# Kernels for processors are compiled with the program (see ertlm-kernels).
+precompiled = ["dep:ertlm-kernels"]
 # Each looks for its driver when the program runs. None needs an SDK to build.
 vulkan = ["ertlm-device/vulkan"]
 cuda = ["ertlm-device/cuda"]
@@ -20,5 +22,6 @@ metal = ["ertlm-device/metal"]
 
 [dependencies]
 ertlm-device.workspace = true
+ertlm-kernels = { workspace = true, optional = true }
 ertlm-gguf.workspace = true
 ertlm-quant.workspace = true

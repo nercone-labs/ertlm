@@ -38,6 +38,8 @@ program nor the network.
 | `ertlm-device` | `delta.rs`: Gated DeltaNet in chunks equals token by token; Gated DeltaProduct with several updates; the state after the first of two tokens | the recurrence |
 | `ertlm-device` | `tensors.rs`: elementwise operations, norms, heads, streams, the n-gram embedding and greedy choices | the definitions in f64 |
 | `ertlm-device` | `device.rs`: a memory limit counts what is in use, holds for threads that allocate together, and is given back once; chunks of pages that no cache uses go back when asked | the interface's documentation |
+| `ertlm-device` | `engines.rs`: products of every type by each way of running kernels alone | f64 sums |
+| `ertlm-kernels` | `coverage.rs`: a real device finds every kernel that the build script went through; products of every compiled type; without the compiler at run time other types are right too | f64 sums |
 | `ertlm-device` | `memory.rs`: bad sizes and buffers of another device refused; copies beside the main queue keep their order, fill what they should and never write memory given to another buffer; files read in place | the interface's documentation |
 | `ertlm-server` | `api.rs`: status codes, shapes, stream framing and errors of the three APIs; the fields a 401 and a 405 must carry; 501 for unknown methods; `HEAD` answered as `GET` without content; requests a page could have caused refused without keys (hosts, origins, every field of either, over a connection too) and taken with them; the bound on JSON values, those inside tool calls' argument strings included; a place taken before a body is read, given back by a body that does not arrive (408), and kept by an answer until it is sent; a refusal read by a client that is still sending; an answer over HTTP/1.0 whole; a stream that ends with its last event or an error, when the server begins to close at the end and when the generation panics; unsupported OpenAI parameters refused; model ids percent-encoded; timings that fit the usage in whole answers and streams of every API, and their sums; progress events; prompts of one API key unknown to another; the files of the web interface, their policies and `--no-ui`; a body that is too large answered over a connection to a client that is still sending; HTTP/2 not spoken; answers that end after their first tool call; answers and streams of a closing server, including an unread response that must release the generation slot and report a short body; options that could never work refused | the OpenAI and Anthropic API references, RFC 9110, RFC 9112, RFC 3986, RFC 6454 |
 | `ertlm-server` | `bodies.rs`: the bodies of responses that wait, on a paused clock: a comment at each heartbeat and only between events, white space only before the JSON, a failure ends the body in an error, dropping a body cancels. The writer tests in `runner.rs` use a one-byte pipe and a paused clock to verify the shared shutdown deadline and exact bytes after a partial write | the HTML standard's server-sent events, RFC 8259 |
@@ -68,8 +70,19 @@ directory in `LD_LIBRARY_PATH`. Run one program at a time through HIP and CUDA o
 The programs of the tests do not depend on each other. Building once (`cargo test --no-run`) and running them side by
 side takes a third of the time of `cargo test --workspace`, except for `device.rs`, which has to run alone.
 
-Where a system lets programs make no code, kernels are interpreted. To test that, open the device with
-`Engines::only(Engine::Interpreter)` in `Device::open`. All tests of the kernels were run so on an M5 (2026-12-28).
+`DeviceSettings::engines` limits how kernels may run. With `Engines::only(Engine::Precompiled)` a kernel that
+is not compiled with the program is an error that names it. To see a system that lets programs make no code, forbid it to a real
+process, because then nothing can be missed:
+
+```bash
+systemd-run --user --wait --pipe -p MemoryDenyWriteExecute=yes target/release/ertlm bench MODEL.gguf --device cpu
+```
+
+On macOS sign a copy of the program with the hardened runtime (`codesign -f -s - -o runtime COPY`).
+
+The tests of `ertlm-kernels` run on the devices that `ERTLM_KERNEL_DEVICES` named when they were built, so
+`ERTLM_KERNEL_DEVICES=cpu,metal cargo test -p ertlm-kernels` tests the code for Apple's GPUs, and `cpu,hip:gfx1200` that for a card.
+CI tests the processor's.
 
 The web interface has no tests of its own in this repository, which would need a browser. It was checked by hand in one: chats
 that are edited, answered again, stopped and deleted while they are answered, two pages with the same chat, dark

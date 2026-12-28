@@ -96,13 +96,7 @@ fn update_history(
 /// one workgroup for each of the `heads` heads of a token, the first of which
 /// are the queries.
 #[kernel(workgroup = threads)]
-fn normalize_queries_and_keys(
-    x: &mut [f32],
-    sizes: DeltaSizes,
-    key_dim: u32,
-    #[constant] heads: u32,
-    #[constant] threads: u32,
-) {
+fn normalize_queries_and_keys(x: &mut [f32], sizes: DeltaSizes, key_dim: u32, heads: u32, #[constant] threads: u32) {
     let me = Local::index();
     let (token, head) = (Group::id().x / heads, Group::id().x % heads);
     let start = token * sizes.channels + head * key_dim;
