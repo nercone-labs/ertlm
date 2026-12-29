@@ -102,7 +102,13 @@ fn paged_attention_equals_the_exact_softmax() {
                         let rows = |from: usize, to: usize, v: &[f32]| {
                             device.upload_f32(&v[from * width..to * width]).unwrap()
                         };
-                        cache.append(&rows(0, cached, &keys), &rows(0, cached, &values), cached).unwrap();
+                        let appended = cache.append(&rows(0, cached, &keys), &rows(0, cached, &values), cached);
+                        if host_pages && device.info().unified_memory {
+                            // There is no memory but the device's own, which the floor keeps.
+                            assert!(appended.is_err_and(|error| error.is_out_of_memory()));
+                            continue;
+                        }
+                        appended.unwrap();
                         cache.append(&rows(cached, positions, &keys), &rows(cached, positions, &values), n).unwrap();
                         assert_eq!(cache.pages().1 > 0, host_pages);
                         let qb: DeviceBuffer = device.upload_f32(&query_gate).unwrap();
@@ -518,6 +524,55 @@ fn a_cache_does_not_hide_nan() {
             let out = out.download_f32(width).unwrap();
             assert!(out[5].is_nan(), "{kv_type:?}: {}", out[5]);
             assert!(out[40].is_finite());
+        }
+    });
+}
+
+/// Attention that would keep a device busy for too long at once is divided, which nobody sees:
+/// a token gets what it gets among fewer tokens. Over every position, and over many chosen blocks.
+#[test]
+fn attention_over_long_contexts_equals_that_of_fewer_tokens() {
+    Fixture::each(|device| {
+        let (heads, head_dim, n, block): (usize, usize, usize, usize) = (48, 64, 512, 16);
+        for (positions, listed) in [(49152usize, 0usize), (196608, 2900)] {
+            if device.is_processor() && listed == 0 {
+                continue; // (Which takes it seconds, and does the same with chosen blocks.)
+            }
+            let pool = PagePool::new(device, KVType::Q8.page_bytes(head_dim, false).unwrap(), 0).unwrap();
+            let mut cache = PagedKV::new(&pool, KVType::Q8, head_dim, false).unwrap();
+            for seed in 0..positions as u64 / 16384 {
+                let rows = [1, 2].map(|half| Fixture::random(16384 * head_dim, 100 * half + seed));
+                let [keys, values] = rows.map(|rows| device.upload_f32(&rows).unwrap());
+                cache.append(&keys, &values, 16384).unwrap();
+            }
+            let queries = Fixture::random(n * heads * 2 * head_dim, 7);
+            let start = positions - n;
+            let run = |first: usize, count: usize| -> Vec<f32> {
+                let mut cache = cache.fork();
+                cache.truncate(start + first + count).unwrap();
+                // Tokens far from each other have other blocks.
+                let blocks = |t: usize| (0..listed).map(move |i| (i * 4 + (first + t) / 100 % 4) as u32);
+                let lists: Vec<u32> = (0..count).flat_map(blocks).collect();
+                let chosen = (listed > 0).then(|| {
+                    BlockSelection::upload(device, &vec![listed; count], &lists, listed, block, start + first).unwrap()
+                });
+                let line = heads * 2 * head_dim;
+                let queries = device.upload_f32(&queries[first * line..(first + count) * line]).unwrap();
+                let mut out = device.alloc(count * heads * head_dim * 4).unwrap();
+                let shape = AttentionShape { n: count, start: start + first, heads, kv_heads: 1, head_dim };
+                cache.attention(&queries, shape, chosen.as_ref(), &mut out).unwrap();
+                out.download_f32(count * heads * head_dim).unwrap()
+            };
+            let whole = run(0, n);
+            // (The first tokens, and the last, which other dispatches take.)
+            for (first, count) in [(0, 8), (n - 64, 64)] {
+                let (among, alone) =
+                    (&whole[first * heads * head_dim..][..count * heads * head_dim], run(first, count));
+                let most = alone.iter().fold(0.0f32, |most, value| most.max(value.abs()));
+                let apart = among.iter().zip(&alone).fold(0.0f32, |most, (a, b)| most.max((a - b).abs()));
+                // (Sums over so many positions are made of more or fewer parts.)
+                assert!(most > 1e-3 && apart <= 2e-3 * most, "{positions} positions, from {first}: {apart} of {most}");
+            }
         }
     });
 }

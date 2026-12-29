@@ -24,15 +24,18 @@ pub enum TokenKind {
 }
 
 impl TokenKind {
-    pub fn from_gguf(t: i64) -> TokenKind {
-        match t {
+    /// The kind GGUF numbers `t`, or `None` for a number that is not one
+    /// (0, ggml's "undefined", is taken as llama.cpp takes it: as normal).
+    pub fn from_gguf(t: i64) -> Option<TokenKind> {
+        Some(match t {
+            0 | 1 => TokenKind::Normal,
             2 => TokenKind::Unknown,
             3 => TokenKind::Control,
             4 => TokenKind::UserDefined,
             5 => TokenKind::Unused,
             6 => TokenKind::Byte,
-            _ => TokenKind::Normal,
-        }
+            _ => return None,
+        })
     }
 
     /// Whether the token's text is written literally (not byte-level encoded).

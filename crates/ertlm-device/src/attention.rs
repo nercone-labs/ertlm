@@ -4,6 +4,7 @@
 //! `log2(e) / sqrt(head_dim)` and probabilities are powers of two of the
 //! scores.
 
+use std::ops::Range;
 use std::sync::Arc;
 
 use mibri::ir::TileShape;
@@ -30,6 +31,9 @@ struct Sizes {
     start: u32,
     heads: u32,
     kv_heads: u32,
+    /// Tokens of the selection, and those of them before the first.
+    chosen: u32,
+    first_chosen: u32,
     /// Blocks listed for each token at most, and the positions of a block.
     listed: u32,
     block: u32,
@@ -184,14 +188,15 @@ fn attend_few(
         } else {
             complete
         };
-        let chosen = if plan.selects { selection[token] * sizes.block } else { 0u32.constant() };
+        let own_choice = sizes.first_chosen + token;
+        let chosen = if plan.selects { selection[own_choice] * sizes.block } else { 0u32.constant() };
         let items = chosen + (complete - tail);
         let per = items.div_ceil(sizes.own_splits);
         let (begin, end) = ((split * per).min(items), (split * per + per).min(items));
         for item in (begin + subgroup..end).step_by(subgroups) {
             let place = if plan.selects {
                 let listed =
-                    selection[sizes.tokens + token * sizes.listed + (item / sizes.block).min(sizes.listed - 1)];
+                    selection[sizes.chosen + own_choice * sizes.listed + (item / sizes.block).min(sizes.listed - 1)];
                 if item < chosen { listed * sizes.block + item % sizes.block } else { tail + (item - chosen) }
             } else {
                 tail + item
@@ -385,8 +390,9 @@ fn mark_blocks(selection: &[u32], sizes: Sizes, mask: &mut [u32]) {
         mask[token * sizes.words + i] = 0;
     }
     Group::barrier();
-    for i in (me..selection[token]).step_by(64) {
-        let block = selection[sizes.tokens + token * sizes.listed + i];
+    let own_choice = sizes.first_chosen + token;
+    for i in (me..selection[own_choice]).step_by(64) {
+        let block = selection[sizes.chosen + own_choice * sizes.listed + i];
         mask[token * sizes.words + block / 32].atomic_or(1u32 << (block % 32));
     }
 }
@@ -467,6 +473,11 @@ impl ManyPlan {
     /// How far above the first the highest score of a row may rise before
     /// its sums are put away: 2^12 leaves `f16` room for the powers.
     const RISE: f32 = 12.0;
+
+    /// Tokens of a workgroup.
+    fn tokens(&self, s: AttentionShape) -> usize {
+        self.rows as usize / (s.heads / s.kv_heads)
+    }
 
     /// Dimensions of a head that a subgroup takes.
     fn dimensions(&self) -> u32 {
@@ -839,6 +850,8 @@ impl<'a> AttentionSource<'a> {
 /// How the rows of a source are read.
 struct SourcePlan {
     splits: usize,
+    /// The rows that a token's scores are computed of, about.
+    covered: usize,
     /// On matrix units.
     many: Option<ManyPlan>,
 }
@@ -901,17 +914,40 @@ impl Device {
         for source in sources.iter() {
             source.check(self, s, end)?;
         }
+        let plans = self.source_plans(gated, s, sources);
+        let covered: usize = plans.iter().map(|plan| plan.covered).sum();
+        let step = plans.iter().filter_map(|plan| plan.many).map(|many| many.tokens(s)).max().unwrap_or(1);
+        for tokens in Device::portions(s.n, step, &[2, s.heads, s.head_dim, covered]) {
+            self.spend(&[tokens.len(), 2, s.heads, s.head_dim, covered])?;
+            self.attention_of(tokens, queries, gated, sinks, s, sources, out)?;
+        }
+        Ok(())
+    }
+
+    /// [`Device::attention`] of some of its tokens, checked: every source in parts, which are
+    /// joined together.
+    #[allow(clippy::too_many_arguments)]
+    fn attention_of(
+        self: &Arc<Device>,
+        tokens: Range<usize>,
+        queries: &DeviceBuffer,
+        gated: bool,
+        sinks: Option<&DeviceBuffer>,
+        whole: AttentionShape,
+        sources: &mut [AttentionSource<'_>],
+        out: &mut DeviceBuffer,
+    ) -> Result<(), DeviceError> {
+        const WHAT: &str = "attention";
+        let s = AttentionShape { n: tokens.len(), start: whole.start + tokens.start, ..whole };
+        let end = s.start + s.n;
         let index = |value: usize| Size::index(value, WHAT);
-        // Every source in parts, which are joined together.
-        self.spend(&[results, 2, end]);
-        let plans: Vec<SourcePlan> = sources
-            .iter()
-            .map(|source| {
-                let whole = gated && source.is_whole();
-                let plan = if whole { self.many_queries(s, source) } else { None };
-                self.source_plan(s, source, plan)
-            })
-            .collect();
+        // Those tokens' values, `line` for each head.
+        let of_tokens = |buffer: &DeviceBuffer, line: usize| -> Result<Buffer<f32>, DeviceError> {
+            let line = s.heads * line;
+            Ok(buffer.typed(whole.n * line)?.slice(tokens.start * line..tokens.end * line))
+        };
+        let queries = of_tokens(queries, if gated { 2 * s.head_dim } else { s.head_dim })?;
+        let plans = self.source_plans(gated, s, sources);
         let splits: usize = plans.iter().map(|plan| plan.splits).sum();
         let parts = self.attention_parts(s, splits)?;
         let mut first_split = 0;
@@ -922,6 +958,8 @@ impl Device {
                 start: index(s.start)?,
                 heads: index(s.heads)?,
                 kv_heads: index(s.kv_heads)?,
+                chosen: index(whole.n)?,
+                first_chosen: index(tokens.start)?,
                 listed: index(listed)?,
                 block: index(block)?,
                 splits: index(splits)?,
@@ -933,8 +971,8 @@ impl Device {
                 stride: 1,
             };
             match plan.many {
-                Some(many) => self.attend_many(queries, source, s, &mut sizes, many, &parts)?,
-                None => self.attend_few(queries, gated, source, s, &sizes, &parts)?,
+                Some(many) => self.attend_many(&queries, source, s, &mut sizes, many, &parts)?,
+                None => self.attend_few(&queries, gated, source, s, &sizes, &parts)?,
             }
             first_split += plan.splits;
         }
@@ -942,9 +980,9 @@ impl Device {
         let sinks = sinks.map(|sinks| sinks.typed::<f32>(s.heads)).transpose()?;
         let kernel = join_splits(
             &parts.floats()?,
-            &queries.typed(given)?,
+            &queries,
             sinks.as_ref().unwrap_or(&unused),
-            &out.typed(results)?,
+            &of_tokens(out, s.head_dim)?,
             index(splits)?,
             index(s.heads)?,
             index(s.head_dim)?,
@@ -954,22 +992,31 @@ impl Device {
         self.run(kernel, [index(s.head_dim)?, index(s.n * s.heads)?].into())
     }
 
+    fn source_plans(&self, gated: bool, s: AttentionShape, sources: &[AttentionSource<'_>]) -> Vec<SourcePlan> {
+        let plan = |source: &AttentionSource<'_>| {
+            let whole = gated && source.is_whole();
+            let plan = if whole { self.many_queries(s, source) } else { None };
+            self.source_plan(s, source, plan)
+        };
+        sources.iter().map(plan).collect()
+    }
+
     /// How many parts the rows of a source are divided into.
     fn source_plan(&self, s: AttentionShape, source: &AttentionSource<'_>, many: Option<ManyPlan>) -> SourcePlan {
         let end = s.start + s.n;
         if let Some(plan) = many {
-            let queries = plan.rows as usize / (s.heads / s.kv_heads);
+            let queries = plan.tokens(s);
             let covered = if plan.lists { source.list_stride(queries, end) * source.block() } else { end };
             let groups = s.n.div_ceil(queries) * s.kv_heads;
             let splits = Splits::count(groups, covered.div_ceil(16 * ManyPlan::POSITIONS as usize)).min(64);
-            return SourcePlan { splits, many };
+            return SourcePlan { splits, covered, many };
         }
         let rows = end / source.per_row;
         let items = source.selection.map_or(rows.min(source.window), |chosen| {
             (chosen.width() * chosen.block() + chosen.block()).min(rows + chosen.block())
         });
         let groups = (s.heads / s.kv_heads).div_ceil(FewPlan::group(s.head_dim)) * s.kv_heads * s.n;
-        SourcePlan { splits: Splits::count(groups, items.div_ceil(256)), many }
+        SourcePlan { splits: Splits::count(groups, items.div_ceil(256)), covered: items, many }
     }
 
     /// Whether, and how, the matrix units take an attention.
@@ -1015,7 +1062,7 @@ impl Device {
 
     fn attend_few(
         self: &Arc<Device>,
-        queries: &DeviceBuffer,
+        queries: &Buffer<f32>,
         gated: bool,
         source: &mut AttentionSource<'_>,
         s: AttentionShape,
@@ -1040,7 +1087,7 @@ impl Device {
         let unused = self.unused()?.cast()?;
         let chosen: Option<Buffer<u32>> = source.selection.map(BlockSelection::words).transpose()?;
         let chosen = chosen.as_ref().unwrap_or(&unused);
-        let mut kernel = attend_few(&queries.floats()?, &table, chosen, *sizes, &parts.floats()?, plan);
+        let mut kernel = attend_few(queries, &table, chosen, *sizes, &parts.floats()?, plan);
         pages.name_to(&mut kernel, 0, Access::Read);
         let groups = [sizes.own_splits, Size::index(s.kv_heads * chunks, "heads")?, sizes.tokens];
         self.run(kernel, Dispatch::Groups(groups))
@@ -1049,14 +1096,14 @@ impl Device {
     /// The parts of a gated attention over every position.
     fn attend_many(
         self: &Arc<Device>,
-        query_gate: &DeviceBuffer,
+        query_gate: &Buffer<f32>,
         source: &mut AttentionSource<'_>,
         s: AttentionShape,
         sizes: &mut Sizes,
         plan: ManyPlan,
         parts: &DeviceBuffer,
     ) -> Result<(), DeviceError> {
-        let queries = plan.rows as usize / (s.heads / s.kv_heads);
+        let queries = plan.tokens(s);
         let tokens = s.n.div_ceil(queries);
         let unused: Buffer<u32> = self.unused()?.cast()?;
         let index = |value: usize| Size::index(value, "attention");
@@ -1089,17 +1136,16 @@ impl Device {
         let values = Size::product(&[rows, s.head_dim], "queries")?;
         let halves = self.plan.takes_halves();
         let packed = self.alloc(Size::product(&[values, if halves { 2 } else { 4 }], "queries")?)?;
-        let from = query_gate.floats()?;
         let pages = &mut source.cache.pages;
         let table = pages.table()?;
         let (pack, mut kernel) = if halves {
             let packed = packed.typed::<half::f16>(values)?;
             let kernel = attend_many(&packed, &table, &marks, &entries, *sizes, &parts.floats()?, plan);
-            (pack_queries(&from, *sizes, &packed, plan.head_dim), kernel)
+            (pack_queries(query_gate, *sizes, &packed, plan.head_dim), kernel)
         } else {
             let packed = packed.typed::<f32>(values)?;
             let kernel = attend_many(&packed, &table, &marks, &entries, *sizes, &parts.floats()?, plan);
-            (pack_queries(&from, *sizes, &packed, plan.head_dim), kernel)
+            (pack_queries(query_gate, *sizes, &packed, plan.head_dim), kernel)
         };
         self.run(pack, [plan.head_dim, index(rows)?].into())?;
         pages.name_to(&mut kernel, 0, Access::Read);
@@ -1122,6 +1168,8 @@ mod tests {
             start: 0,
             heads,
             kv_heads: heads,
+            chosen: tokens,
+            first_chosen: 0,
             listed: 1,
             block: 1,
             splits: 1,

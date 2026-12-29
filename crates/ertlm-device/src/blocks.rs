@@ -206,6 +206,8 @@ pub(crate) struct Bytes {
     address: Expr<u64>,
     /// Where the [`Grids`] are, for the types that need them.
     grids: Expr<u64>,
+    /// Whether words may be loaded from any address, as on processors.
+    anywhere: bool,
 }
 
 impl Bytes {
@@ -215,7 +217,13 @@ impl Bytes {
     /// `grids` be the address of the [`Grids`] if blocks are decoded that need
     /// them.
     pub unsafe fn at(address: Expr<u64>, grids: Expr<u64>) -> Bytes {
-        Bytes { address, grids }
+        Bytes { address, grids, anywhere: false }
+    }
+
+    /// The same for lanes that divide runs by `share`. (Only processors multiply
+    /// words of codes.)
+    fn shared(self, share: Share) -> Bytes {
+        Bytes { anywhere: share == Share::Words, ..self }
     }
 
     pub fn skip(self, bytes: impl IntoValue<u32>) -> Bytes {
@@ -245,6 +253,10 @@ impl Bytes {
     /// in memory the device cannot read.
     fn words(self, offset: impl IntoValue<u32>, bytes: u32) -> Vec<Expr<u32>> {
         let count = bytes.div_ceil(4);
+        if self.anywhere && bytes.is_multiple_of(4) {
+            let words = self.skip(offset).view::<u32>(count);
+            return (0..count).map(|i| words.at(i).get()).collect();
+        }
         let start = self.address + offset.into_value().cast::<u64>();
         let within = (start & 3u64).cast::<u32>();
         // SAFETY: the caller of `at` vouches for the bytes; a word that holds
@@ -269,6 +281,9 @@ impl Bytes {
 
     /// The two bytes from `offset`, which may be the last of the buffer.
     fn word_of_half(self, offset: impl IntoValue<u32>) -> Expr<u32> {
+        if self.anywhere {
+            return self.skip(offset).view::<u16>(1).at(0u32).get().cast::<u32>();
+        }
         let bytes = self.skip(offset).view::<u8>(2);
         bytes.at(0u32).get().cast::<u32>() | (bytes.at(1u32).get().cast::<u32>() << 8u32)
     }
@@ -376,6 +391,23 @@ impl Codes {
         (bytes ^ (ones * 255u32)) + ones
     }
 
+    /// The entries of `table`, as signed bytes, that codes of four bits stand for.
+    fn entries(&self, table: [i8; 16]) -> Codes {
+        let word = |four: &[i8; 4]| u32::from_le_bytes(four.map(i8::cast_unsigned));
+        let words: Vec<u32> = table.as_chunks::<4>().0.iter().map(word).collect();
+        let entry = |code: Expr<u32>| {
+            let low = Language::lt(code, 4u32).select::<u32>(words[0], words[1]);
+            let high = Language::lt(code, 12u32).select::<u32>(words[2], words[3]);
+            (Language::lt(code, 8u32).select::<u32>(low, high) >> ((code & 3u32) << 3u32)) & 0xFFu32
+        };
+        // (Lanes that share the values have one code in each word.)
+        let count = if matches!(self.share, Share::Values(_)) { 1 } else { 4 };
+        self.map(|word| {
+            let of = |i: u32| entry((word >> (8 * i)) & 15u32) << (8 * i);
+            (1..count).fold(of(0), |entries, i| entries | of(i))
+        })
+    }
+
     fn at(&self, at: Position) -> Expr<u32> {
         match self.share {
             Share::Values(lanes) => self.parts[at.first / lanes as usize],
@@ -435,14 +467,18 @@ pub(crate) struct CodedRuns {
     scales: RunScales,
 }
 
-/// What the codes of eight runs are multiplied by, and the minimum taken away then.
+/// What the codes of eight runs are multiplied by, and the minimum taken away then:
+/// each lane has those of one run.
 enum RunScales {
-    /// Those of the lane's run.
-    Whole { scale: Expr<f32>, minimum: Option<Expr<f32>> },
-    /// Those of both halves of the lane's run; the minimum is `offset` scales.
-    Halves { scales: Halves, offset: f32 },
-    /// Of every run, both halves', the same in all lanes.
-    Each(Vec<(Halves, Option<Halves>)>),
+    Whole {
+        scale: Expr<f32>,
+        minimum: Option<Expr<f32>>,
+    },
+    /// Those of both halves of the run.
+    Halves {
+        scales: Halves,
+        minimums: Option<Halves>,
+    },
 }
 
 impl CodedRuns {
@@ -458,11 +494,10 @@ impl CodedRuns {
                 let minimum = minimum.map(|minimum| [of_run(minimum, i); 2]);
                 run.scaled([of_run(*scale, i); 2], minimum)
             }
-            RunScales::Halves { scales, offset } => {
-                let scales = scales.map(|scale| of_run(scale, i));
-                run.scaled(scales, Some(scales.map(|scale| scale * *offset)))
+            RunScales::Halves { scales, minimums } => {
+                let minimums = minimums.map(|minimums| minimums.map(|minimum| of_run(minimum, i)));
+                run.scaled(scales.map(|scale| of_run(scale, i)), minimums)
             }
-            RunScales::Each(_) => run.values(),
         });
         values.collect()
     }
@@ -470,12 +505,8 @@ impl CodedRuns {
     /// Adds this lane's part of the product with an input to `sum`.
     pub fn add_dot(&self, sum: Expr<f32>, input: &CodedInputs) -> Expr<f32> {
         let of_run = |value: Expr<f32>, run: u32| Subgroup::shuffle(value, run);
-        let of_half = |[first, second]: Halves| {
-            if first.id() == second.id() {
-                return first;
-            }
-            Language::lt(Subgroup::lane(), Share::WORDS / 2).select::<f32>(first, second)
-        };
+        let of_half =
+            |[first, second]: Halves| Language::lt(Subgroup::lane(), Share::WORDS / 2).select::<f32>(first, second);
         let products =
             (0u32..).zip(&self.runs).map(|(run, own)| (run, own.codes.parts[0].dot4_signed(input.codes(run))));
         let add = |sum: Expr<f32>, factor: &dyn Fn(u32) -> Expr<f32>| {
@@ -488,20 +519,13 @@ impl CodedRuns {
                 let sum = minimum.map_or(sum, |minimum| sum - minimum * input.sums());
                 add(sum, &|run| of_run(factors, run))
             }
-            RunScales::Halves { scales, offset } => {
+            RunScales::Halves { scales, minimums } => {
                 let factors = scales.map(|scale| scale * units);
-                let [first, second] = input.half_sums();
-                let sum = sum - (scales[0] * first + scales[1] * second) * *offset;
-                add(sum, &|run| of_half(factors.map(|factor| of_run(factor, run))))
-            }
-            RunScales::Each(scales) => {
-                let halves = input.half_sums();
-                let sum = (0u32..).zip(scales).fold(sum, |sum, (run, (_, minimums))| {
-                    let Some(minimums) = minimums else { return sum };
-                    // (Each of the four lanes of a half takes a part.)
-                    sum - of_half(*minimums) * of_half(halves.map(|sums| of_run(sums, run))) * 0.25
+                let sum = minimums.map_or(sum, |minimums| {
+                    let [first, second] = input.half_sums();
+                    sum - (minimums[0] * first + minimums[1] * second)
                 });
-                add(sum, &|run| of_half(scales[run as usize].0) * of_run(units, run))
+                add(sum, &|run| of_half(factors.map(|factor| of_run(factor, run))))
             }
         }
     }
@@ -636,6 +660,13 @@ impl Decoder {
         (part(0, last & 15u32), part(4, last >> 4u32))
     }
 
+    /// The scale of run `run` of an IQ4_XS block.
+    fn iq4_scale(block: Bytes, run: Expr<u32>) -> Expr<f32> {
+        let low = (block.word(4u32) >> (run << 2u32)) & 15u32;
+        let high = (block.word_of_half(2u32) >> (run << 1u32)) & 3u32;
+        block.half(0u32) * ((low | (high << 4u32)).cast::<f32>() - 32.0)
+    }
+
     /// The 6-bit scale (minus 32) of group `group` of 16 values of a Q3_K block.
     fn q3_scale(words: &[Expr<u32>], group: Expr<u32>) -> Expr<f32> {
         let quarter = group >> 2u32;
@@ -658,13 +689,14 @@ impl BlockFormat {
         matches!(self.0, GGMLType::IQ4_NL | GGMLType::IQ4_XS | GGMLType::MXFP4 | GGMLType::NVFP4)
     }
 
-    /// Whether the type's runs are [`CodedRun`]s.
+    /// Whether processors take the type's runs as [`CodedRun`]s.
     pub(crate) fn is_coded(self) -> bool {
-        self.elements() > 1 && !self.is_listed()
+        self.elements() > 1 && !matches!(self.0, GGMLType::MXFP4 | GGMLType::NVFP4)
     }
 
     /// Values `run * 32 ..` of the row that starts at `row`.
     pub(crate) fn decode(self, row: Bytes, run: Expr<u32>, share: Share) -> RunValues {
+        let row = row.shared(share);
         if self.elements() == 1 {
             return self.floats(row.skip(run * (Run::LENGTH * self.bytes()) as u32), share);
         }
@@ -720,12 +752,7 @@ impl BlockFormat {
         };
         match self.0 {
             GGMLType::IQ4_NL => of(block.nibbles(2u32, share), IQ4, [block.half(0u32); 2]),
-            GGMLType::IQ4_XS => {
-                let low = (block.word(4u32) >> (run << 2u32)) & 15u32;
-                let high = (block.word_of_half(2u32) >> (run << 1u32)) & 3u32;
-                let scale = block.half(0u32) * ((low | (high << 4u32)).cast::<f32>() - 32.0);
-                of(block.nibbles(run * 16 + 8, share), IQ4, [scale; 2])
-            }
+            GGMLType::IQ4_XS => of(block.nibbles(run * 16 + 8, share), IQ4, [Decoder::iq4_scale(block, run); 2]),
             GGMLType::NVFP4 => {
                 // A scale (three bits of mantissa, four of exponent) for sixteen
                 // values: the low halves of eight bytes, then the high ones.
@@ -778,6 +805,13 @@ impl BlockFormat {
             GGMLType::Q5_1 => {
                 let high = Codes::single_bits(block.word(4u32), share);
                 CodedRun::new(block.nibbles(8u32, share).below(&high, 4), block.half(0u32), -block.half(2u32))
+            }
+            GGMLType::IQ4_NL => {
+                CodedRun::signed(block.nibbles(2u32, share).entries(Tables::KVALUES_IQ4NL), [block.half(0u32); 2])
+            }
+            GGMLType::IQ4_XS => {
+                let codes = block.nibbles(run * 16 + 8, share).entries(Tables::KVALUES_IQ4NL);
+                CodedRun::signed(codes, [Decoder::iq4_scale(block, run); 2])
             }
             GGMLType::Q1_0 => {
                 let scale = block.half(0u32);
@@ -953,6 +987,7 @@ impl BlockFormat {
     /// for eight lanes. Runs after its end repeat the last.
     pub(crate) fn eight_runs(self, row: Bytes, eight: Expr<u32>, columns: Expr<u32>, share: Share) -> CodedRuns {
         let blocks = 8 / self.runs();
+        let row = row.shared(share);
         let block = |i: Expr<u32>| {
             let index = eight * blocks + i;
             // (The row has a whole number of blocks.)
@@ -969,24 +1004,17 @@ impl BlockFormat {
                 let (scale, minimum) = (block.half(0u32) * scale, block.half(2u32) * minimum);
                 RunScales::Whole { scale, minimum: Some(minimum) }
             }
-            GGMLType::Q6_K => {
-                let block = block(0u32.constant());
-                // (Two signed bytes a run.)
-                let both = block.skip(192u32).view::<u16>(8).at(Subgroup::lane()).get().cast::<u32>();
-                let scale = block.half(208u32);
-                let scales =
-                    [both << 24u32, both << 16u32].map(|bits| scale * (bits.bitcast::<i32>() >> 24i32).cast::<f32>());
-                RunScales::Halves { scales, offset: 32.0 }
+            // (Of the lane's run only the scales are used.)
+            _ => {
+                let lane = Subgroup::lane();
+                let CodedRun { scales, minimums, .. } =
+                    self.coded(block(lane / self.runs()), lane % self.runs(), share);
+                if scales[0].id() == scales[1].id() {
+                    RunScales::Whole { scale: scales[0], minimum: minimums.map(|[minimum, _]| minimum) }
+                } else {
+                    RunScales::Halves { scales, minimums }
+                }
             }
-            GGMLType::Q8_0 => {
-                let block = block(Subgroup::lane());
-                RunScales::Whole { scale: block.view::<f16>(1).at(0u32).get().cast::<f32>(), minimum: None }
-            }
-            GGMLType::Q4_0 => {
-                let scale = block(Subgroup::lane()).half(0u32);
-                RunScales::Whole { scale, minimum: Some(scale * 8.0) }
-            }
-            _ => RunScales::Each(runs.iter().map(|run| (run.scales, run.minimums)).collect()),
         };
         CodedRuns { runs, scales }
     }

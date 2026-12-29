@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 
 use ertlm_chat::{ChatFormat, Conversation, JinjaFormat, OutputParser, OutputSyntax, Prompt};
 use ertlm_compute::{Backend, DeviceOptions};
-use ertlm_gguf::{GGUFLimits, GGUFSplit, GGUFValue};
+use ertlm_gguf::{GGUFError, GGUFLimits, GGUFSplit, GGUFValue};
 use ertlm_tokenizer::Tokenizer;
 
 pub use self::config::EngineConfig;
@@ -34,13 +34,14 @@ use crate::weights::Weights;
 /// a token) take turns in the order they are asked for.
 pub struct Engine {
     model: Arc<dyn Model>,
+    files: Arc<GGUFSplit>,
     backend: Arc<Backend>,
     tokenizer: Tokenizer,
     chat: Option<ChatFormat>,
     context_length: usize,
     prefill_chunk: usize,
     /// Whether the configuration set the chunk (else the model may run
-    /// longer passes: Sequence::pass_tokens).
+    /// longer passes while nobody else waits: Sequence::pass_tokens).
     chunk_set: bool,
     /// The tokens a prompt's passes have at most to begin with: fewer after
     /// one ran out of memory (see Engine::prefill).
@@ -50,10 +51,14 @@ pub struct Engine {
     /// Whether the prefix cache keeps anything.
     caching: bool,
     steps: FairLock,
+    /// Requests being answered.
+    running: AtomicUsize,
     draft_tokens: usize,
     lookup: Lookup,
     draft_model: Option<DraftModel>,
     sampling: SamplerConfig,
+    /// See [`Engine::exceeded_context`].
+    trained_context: usize,
 }
 
 impl Engine {
@@ -75,6 +80,11 @@ impl Engine {
         };
         let weights: Weights = Weights::new(Arc::new(split))?.with_overrides(&config.metadata_overrides)?;
         let tokenizer: Tokenizer = Tokenizer::from_gguf(weights.split())?;
+        // The model would choose tokens that have no text, or not know some of a prompt's.
+        let (known, rows) = (tokenizer.vocabulary_size(), weights.split().tensor("token_embd.weight"));
+        if let Some(rows) = rows.map(|t| t.info.rows()).filter(|rows| *rows != known as u64) {
+            return Err(EngineError::Invalid(format!("a tokenizer of {known} tokens for a model of {rows}")));
+        }
         let dense: bool = weights.get("expert_count").and_then(GGUFValue::as_u64).is_none_or(|experts| experts == 0);
         let default =
             if dense { EngineConfig::DEFAULT_PREFILL_CHUNK_DENSE } else { EngineConfig::DEFAULT_PREFILL_CHUNK_GPU };
@@ -112,8 +122,12 @@ impl Engine {
             None => Lookup::Fixed(0),
         };
         let sampling = SamplerConfig::of_model(weights.split())?;
+        // (A scaling that cannot be read is none that this architecture uses.)
+        let scaled = weights.yarn().ok().flatten().map_or(0, |y| (y.original_context as f64 * y.factor) as usize);
+        let trained_context = model.info().context_length.max(scaled);
         Ok(Engine {
             model,
+            files: Arc::clone(weights.split()),
             backend,
             tokenizer,
             chat,
@@ -125,17 +139,31 @@ impl Engine {
             cache: Mutex::new(PrefixCache::new(config.prefix_cache)),
             caching: config.prefix_cache > 0,
             steps: FairLock::new(),
+            running: AtomicUsize::new(0),
             draft_tokens: config.draft_tokens,
             lookup,
             sampling,
+            trained_context,
             draft_model: None,
         })
     }
 
     fn chat_format(w: &Weights, t: &Tokenizer, template: Option<&str>) -> Result<Option<ChatFormat>, EngineError> {
-        let template: Option<&str> =
-            template.or_else(|| w.split().get("tokenizer.chat_template").and_then(GGUFValue::as_str));
-        let Some(template) = template else { return Ok(None) };
+        let of_file = w.split().get("tokenizer.chat_template");
+        let template: &str = match (template, of_file) {
+            (Some(template), _) => template,
+            (None, Some(value)) => {
+                value.as_str().ok_or_else(|| EngineError::Invalid("tokenizer.chat_template is not a string".into()))?
+            }
+            (None, None) => return Ok(None),
+        };
+        // (Of a file with a template of its own the tokenizer asks for them.)
+        if w.split().get(Tokenizer::KINDS_KEY).is_none() {
+            return Err(EngineError::Invalid(format!(
+                "a chat template needs {}, which is missing",
+                Tokenizer::KINDS_KEY
+            )));
+        }
         let pre: &str = w.split().get("tokenizer.ggml.pre").and_then(GGUFValue::as_str).unwrap_or("");
         let text = |token: Option<u32>| -> String {
             token.map(|id| String::from_utf8_lossy(t.token_bytes(id)).into_owned()).unwrap_or_default()
@@ -190,9 +218,26 @@ impl Engine {
         self.backend.skipped()
     }
 
-    /// Why the engine cannot answer any more, if its device failed.
+    /// The longest context the model was trained for, or that its rope scaling
+    /// makes of it, if [`Engine::context_length`] is longer: answers get worse
+    /// beyond it.
+    pub fn exceeded_context(&self) -> Option<usize> {
+        (self.context_length > self.trained_context).then_some(self.trained_context)
+    }
+
+    /// Why the engine cannot answer any more, if its device failed or its model file was written to.
     pub fn failure(&self) -> Option<EngineError> {
-        self.backend.failure().map(EngineError::from)
+        self.backend.failure().map(EngineError::from).or_else(|| self.check_files().err())
+    }
+
+    /// Weights are read from the file while the model runs. One that was written to holds
+    /// others, and is no model any more.
+    fn check_files(&self) -> Result<(), EngineError> {
+        match self.files.check_unchanged() {
+            Err(error @ GGUFError::Changed(_)) => Err(error.into()),
+            // (A path that cannot be looked at says nothing of the open file.)
+            _ => Ok(()),
+        }
     }
 
     /// The backend the model runs on, for messages.

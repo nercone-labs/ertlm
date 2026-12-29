@@ -67,7 +67,7 @@ said by two variables when ErtLM is built:
 | Variable | Default | |
 |---|---|---|
 | `ERTLM_KERNEL_DEVICES` | `cpu` | a list of `cpu`, `metal` and `hip:ARCHITECTURE`, such as `cpu,hip:gfx1200` |
-| `ERTLM_KERNEL_TYPES` | F32, F16, BF16, Q8_0, Q4_0, Q4_1, Q2_K to Q6_K, IQ4_NL, IQ4_XS | a list of weight types, such as `f32,q8_0,q4_k` |
+| `ERTLM_KERNEL_TYPES` | F32, F16, BF16, Q8_0, Q4_0, Q4_1, Q2_K to Q6_K, IQ1_S to IQ4_XS | a list of weight types, such as `f32,q8_0,q4_k` |
 
 - `hip:ARCHITECTURE` needs ROCm where ErtLM is built, but no card. (Without it the kernels are compiled at run time as
   before. `cargo build` warns then, `cargo install` does not.) The code runs on cards of that architecture only

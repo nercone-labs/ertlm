@@ -680,8 +680,20 @@ impl GGMLType {
         }
     }
 
+    /// The largest magnitude in `x`; NaN if one of them is.
+    ///
+    /// (Compared as integers, in whose order NaN comes after infinity: a
+    /// maximum of floats passes over it.)
+    fn magnitude(x: &[f32]) -> f32 {
+        f32::from_bits(x.iter().fold(0, |most: u32, v: &f32| most.max(v.abs().to_bits())))
+    }
+
     /// Encode `src` into `dst` (whole blocks). Supported: F32, F16, BF16, Q8_0,
     /// Q8_1, Q8_K and Q4_0, each exactly as ggml's reference quantizer.
+    ///
+    /// The codes have no NaN: a block of values with one gets NaN for its
+    /// scale, so that its values are read back as NaN and not as numbers.
+    /// (An infinite one makes the scale infinite, which shows as well.)
     pub fn quantize(self, src: &[f32], dst: &mut [u8]) -> Result<(), CodecError> {
         let layout: BlockLayout = self.check(src.len(), dst.len())?;
         let blocks = src.chunks_exact(layout.elements).zip(dst.chunks_exact_mut(layout.bytes));
@@ -692,7 +704,7 @@ impl GGMLType {
             GGMLType::Q8_0 | GGMLType::Q8_1 => {
                 let with_sum: bool = self == GGMLType::Q8_1;
                 for (x, out) in blocks {
-                    let amax: f32 = x.iter().fold(0.0f32, |m: f32, v: &f32| m.max(v.abs()));
+                    let amax: f32 = Self::magnitude(x);
                     let d: f32 = amax / 127.0;
                     let id: f32 = if d != 0.0 { 1.0 / d } else { 0.0 };
                     let start: usize = if with_sum { 4 } else { 2 };
@@ -700,7 +712,7 @@ impl GGMLType {
                     for j in 0..32 {
                         // The reciprocal of a subnormal scale is infinite
                         // (undefined in ggml's C): divide instead, within
-                        // the codes' range.
+                        // the codes' range. (With NaN every code is 0.)
                         let scaled: f32 = if id.is_finite() { x[j] * id } else { (x[j] / d).clamp(-127.0, 127.0) };
                         let q: i32 = scaled.round() as i32;
                         sum += q;
@@ -714,6 +726,11 @@ impl GGMLType {
             }
             GGMLType::Q8_K => {
                 for (x, out) in blocks {
+                    if Self::magnitude(x).is_nan() {
+                        out.fill(0);
+                        out[0..4].copy_from_slice(&f32::NAN.to_le_bytes());
+                        continue;
+                    }
                     let (mut max, mut amax): (f32, f32) = (0.0, 0.0);
                     for v in x {
                         if v.abs() > amax {
@@ -745,7 +762,7 @@ impl GGMLType {
                             max = *v;
                         }
                     }
-                    let d: f32 = max / -8.0;
+                    let d: f32 = if Self::magnitude(x).is_nan() { f32::NAN } else { max / -8.0 };
                     let id: f32 = if d != 0.0 { 1.0 / d } else { 0.0 };
                     out[0..2].copy_from_slice(&f16::from_f32(d).to_le_bytes());
                     for j in 0..16 {

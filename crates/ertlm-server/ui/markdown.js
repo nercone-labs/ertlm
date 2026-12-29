@@ -11,14 +11,16 @@ export function h(tag, properties = {}, ...children) {
     else if (name in element && name !== "list") element[name] = value;
     else element.setAttribute(name, value === true ? "" : value);
   }
-  element.append(...children.flat().filter((child) => child !== null && child !== undefined && child !== false));
+  // (One by one: a call takes only so many arguments.)
+  for (const child of children.flat()) if (child !== null && child !== undefined && child !== false) element.append(child);
   return element;
 }
 
-const FENCE = /^( {0,3})(`{3,}|~{3,})\s*([^`]*)$/;
+// (None of these tries two ways to read the same white space: a line can be all of it.)
+const FENCE = /^( {0,3})(`{3,}|~{3,})([^`]*)$/;
 const HEADING = /^ {0,3}(#{1,6})(?:\s(.*))?$/;
 const RULE = /^ {0,3}([-*_])(?:\s*\1){2,}\s*$/;
-const ITEM = /^(\s*)([-*+]|\d{1,9}[.)])(?:\s+(.*)|)$/;
+const ITEM = /^(\s*)([-*+]|\d{1,9}[.)])(?:\s+([^\n]*)|)$/;
 const QUOTE = /^ {0,3}> ?(.*)$/;
 
 /** The line below the head of a table. */
@@ -40,6 +42,13 @@ function blocks(text) {
     while (end < lines.length && test(lines[end], end)) end++;
     found.push({ type, lines: lines.slice(first, end), ...more });
     i = end;
+  };
+  let solid = 0;
+  /** The first line from `at` on that is not empty. Asked for lines in their order, it looks at each once. */
+  const nextSolid = (at) => {
+    solid = Math.max(solid, at);
+    while (solid < lines.length && !lines[solid].trim()) solid++;
+    return solid;
   };
   while (i < lines.length) {
     const line = lines[i];
@@ -90,14 +99,14 @@ function blocks(text) {
       const inCode = (l) => {
         const fence = FENCE.exec(l.trimStart().replace(/^(?:[-*+]|\d{1,9}[.)])\s+/, ""));
         if (fenced) {
-          if (fence && fence[2].startsWith(fenced) && !fence[3]) fenced = null;
+          if (fence && fence[2].startsWith(fenced) && !fence[3].trim()) fenced = null;
           return true;
         }
         fenced = fence?.[2] ?? null;
         return false;
       };
-      const after = (at) => {
-        while (at < lines.length && !lines[at].trim()) at++;
+      const after = (from) => {
+        const at = nextSolid(from);
         return at < lines.length && (/^\s{2,}\S|^\t/.test(lines[at]) || (ITEM.test(lines[at]) && !other(lines[at])));
       };
       until("list", i, (l, at) => inCode(l) || at === i || !other(l) && (ITEM.test(l) || /^\s{2,}\S|^\t/.test(l) || (!l.trim() && after(at))
@@ -115,19 +124,37 @@ function blocks(text) {
 const link = (address, children) => /^(https?:\/\/|mailto:)/i.test(address)
   ? h("a", { href: address, target: "_blank", rel: "noopener noreferrer" }, children) : children;
 
+const ADDRESS = /^\(\s*<?([^\s()<>]{1,2000}(?:\([^\s()]{0,200}\)[^\s()<>]{0,2000})?)>?(?:\s+"[^"\n]{0,500}")?\s*\)/;
+
 /** Elements of a line of text. A link holds no other. */
 function inline(text, depth = 0, links = true) {
   const out = [];
   let plain = "";
   const flush = () => { if (plain) out.push(plain); plain = ""; };
   const push = (node) => { flush(); out.push(...[node].flat()); };
-  // What was looked for and not found is not looked for again from further on.
-  const missing = new Set();
+  // What was found, or was not, is not looked for again until it is passed.
+  const known = new Map();
   const find = (mark, from) => {
-    if (missing.has(mark)) return -1;
+    const last = known.get(mark);
+    if (last && from >= last.from && (last.at < 0 || from <= last.at)) return last.at;
     const at = text.indexOf(mark, from);
-    if (at < 0) missing.add(mark);
+    known.set(mark, { from, at });
     return at;
+  };
+  // Where the first run of an odd number of `mark` ends: a single mark is not one of two.
+  const findSingle = (mark, from) => {
+    const last = known.get(`single ${mark}`);
+    if (last && from >= last.from && (last.at < 0 || from <= last.at)) return last.at;
+    let at = text.indexOf(mark, from);
+    while (at >= 0 && text[at + 1] === mark) at = text.indexOf(mark, at + 2);
+    known.set(`single ${mark}`, { from, at });
+    return at;
+  };
+  // The address behind the last `](` that was looked at: many brackets may be open before it.
+  let address = { at: -1, found: null };
+  const addressAt = (at) => {
+    if (address.at !== at) address = { at, found: ADDRESS.exec(text.slice(at, at + 5000)) };
+    return address.found;
   };
   const inner = (part, linked = links) => (depth < 8 ? inline(part, depth + 1, linked) : [part]);
   let i = 0;
@@ -145,7 +172,7 @@ function inline(text, depth = 0, links = true) {
       const end = find(mark, i + run);
       if (end > 0) {
         const code = text.slice(i + run, end);
-        push(h("code", {}, /^ .*\S.* $/.test(code) ? code.slice(1, -1) : code));
+        push(h("code", {}, code.startsWith(" ") && code.endsWith(" ") && code.trim() ? code.slice(1, -1) : code));
         i = end + run;
       } else {
         plain += mark;
@@ -163,9 +190,8 @@ function inline(text, depth = 0, links = true) {
       const triple = double && c !== "~" && text[i + 2] === c && /[^\s*_]/.test(text[i + 3] ?? "");
       const mark = triple ? c + c + c : double ? c + c : c;
       const opens = /\S/.test(text[i + mark.length] ?? "") && !(c === "_" && /\w/.test(text[i - 1] ?? ""));
-      let end = opens && (c !== "~" || double) ? find(mark, i + mark.length + 1) : -1;
-      // (A single mark is not the first of two.)
-      while (end > 0 && !double && text[end + 1] === c) end = find(mark, end + 2);
+      const search = double ? find : findSingle;
+      const end = opens && (c !== "~" || double) ? search(mark, i + mark.length + 1) : -1;
       if (end > 0 && /\S/.test(text[end - 1]) && !(c === "_" && /\w/.test(text[end + mark.length] ?? ""))) {
         const part = inner(text.slice(i + mark.length, end));
         push(triple ? h("strong", {}, h("em", {}, part)) : h(c === "~" ? "del" : double ? "strong" : "em", {}, part));
@@ -177,11 +203,16 @@ function inline(text, depth = 0, links = true) {
       continue;
     }
     if (c === "[" || (c === "!" && text[i + 1] === "[")) {
-      const found = /^!?\[([^\]\n]{0,1000})\]\(\s*<?([^\s()<>]{1,2000}(?:\([^\s()]{0,200}\)[^\s()<>]{0,2000})?)>?(?:\s+"[^"\n]{0,500}")?\s*\)/.exec(text.slice(i, i + 6000));
+      const start = i + (c === "!" ? 2 : 1);
+      const end = find("]", start);
+      const line = find("\n", start);
+      const near = end >= 0 && end - start <= 1000 && (line < 0 || line > end) && text[end + 1] === "(";
+      const found = near ? addressAt(end + 1) : null;
       if (found) {
-        const name = c === "!" ? [found[1] || found[2]] : inner(found[1], false);
-        push(links ? link(found[2], name) : name);
-        i += found[0].length;
+        const name = text.slice(start, end);
+        const shown = c === "!" ? [name || found[1]] : inner(name, false);
+        push(links ? link(found[1], shown) : shown);
+        i = end + 1 + found[0].length;
         continue;
       }
     }
@@ -268,12 +299,12 @@ function list(lines, hooks, depth) {
     const fence = FENCE.exec((item ? item[3] ?? "" : line).trimStart());
     if (item && !fenced && indentation(item[1]) <= base + 1) items.push([item[3] ?? ""]);
     else items.at(-1).push(line.replace(/^\t+/, (tabs) => "    ".repeat(tabs.length)));
-    if (fence) fenced = fenced ? (fence[2].startsWith(fenced) && !fence[3] ? null : fenced) : fence[2];
+    if (fence) fenced = fenced ? (fence[2].startsWith(fenced) && !fence[3].trim() ? null : fenced) : fence[2];
   }
   return h(ordered ? "ol" : "ul", { start: ordered ? parseInt(first[2], 10) : undefined }, items.map((item) => {
     const task = /^\[([ xX])\]\s+/.exec(item[0]);
     if (task) item[0] = item[0].slice(task[0].length);
-    const indent = Math.min(...item.slice(1).filter((l) => l.trim()).map((l) => /^\s*/.exec(l)[0].length), 8);
+    const indent = item.slice(1).reduce((least, l) => (l.trim() ? Math.min(least, /^\s*/.exec(l)[0].length) : least), 8);
     const body = [item[0], ...item.slice(1).map((l) => l.slice(Math.min(indent, /^\s*/.exec(l)[0].length)))].join("\n");
     const parts = blocks(body).map((block) => element(block, hooks, depth + 1));
     // A paragraph alone in its item needs no space around it.
@@ -290,20 +321,15 @@ function table(lines) {
   };
   const align = cells(lines[1]).map((c) => (c.endsWith(":") ? (c.startsWith(":") ? "center" : "right") : "left"));
   const head = cells(lines[0]);
-  const row = (tag, line) => h("tr", {}, head.map((_, i) =>
-    h(tag, { className: `align-${align[i] ?? "left"}` }, inline(line[i] ?? ""))));
+  // (Cells that a line leaves out are one: thousands of columns may stand above short lines.)
+  const row = (tag, line) => h("tr", {}, line.slice(0, head.length).map((cell, i) =>
+    h(tag, { className: `align-${align[i] ?? "left"}` }, inline(cell))), line.length < head.length && h(tag, { colSpan: head.length - line.length }));
   return h("div", { className: "table" }, h("table", {},
     h("thead", {}, row("th", head)), h("tbody", {}, lines.slice(2).map((line) => row("td", cells(line))))));
 }
 
 /** Coloured once it is whole: while it is written it is made anew many times. */
-function codeOf(text, block) {
-  const code = h("code");
-  const parts = block.open ? [text] : highlight(text, block.language);
-  // (A call takes only so many arguments.)
-  for (let i = 0; i < parts.length; i += 1000) code.append(...parts.slice(i, i + 1000));
-  return code;
-}
+const codeOf = (text, block) => h("code", {}, block.open ? [text] : highlight(text, block.language));
 
 function element(block, hooks, depth = 0) {
   const text = block.lines.join("\n");
@@ -340,7 +366,7 @@ export class MarkdownView {
     const keys = next.map((block) => JSON.stringify(block));
     while (same < keys.length && same < this.shown.length && this.shown[same] === keys[same]) same++;
     while (this.target.childNodes.length > same) this.target.lastChild.remove();
-    this.target.append(...next.slice(same).map((block) => element(block, this.hooks)));
+    for (const block of next.slice(same)) this.target.append(element(block, this.hooks));
     this.shown = keys;
   }
 }

@@ -18,8 +18,8 @@ pub struct APIError {
     pub status: u16,
     pub kind: APIErrorKind,
     pub message: String,
-    /// For a 405: the methods the path does take (its `Allow` field).
-    pub allow: Option<&'static str>,
+    /// The field that its status asks for beside the body, name and value.
+    pub field: Option<(&'static str, &'static str)>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -95,7 +95,7 @@ impl APIErrorKind {
 
 impl APIError {
     fn new(status: u16, kind: APIErrorKind, message: impl Into<String>) -> APIError {
-        APIError { status, kind, message: message.into(), allow: None }
+        APIError { status, kind, message: message.into(), field: None }
     }
 
     pub fn invalid(message: impl Into<String>) -> APIError {
@@ -106,9 +106,15 @@ impl APIError {
         APIError::new(404, APIErrorKind::NotFound, message)
     }
 
-    /// 405 for a path that takes `allow` (`"GET, HEAD"`, `"POST"`).
+    /// The same error with `name: value` among the fields of its answer.
+    fn with_field(self, name: &'static str, value: &'static str) -> APIError {
+        APIError { field: Some((name, value)), ..self }
+    }
+
+    /// 405 for a path that takes `allow` (`"GET, HEAD"`, `"POST"`), which
+    /// the answer says (RFC 9110 section 15.5.6).
     pub fn method_not_allowed(allow: &'static str) -> APIError {
-        APIError { allow: Some(allow), ..APIError::new(405, APIErrorKind::MethodNotAllowed, "method not allowed") }
+        APIError::new(405, APIErrorKind::MethodNotAllowed, "method not allowed").with_field("allow", allow)
     }
 
     /// 501 for a method no path of the server takes and HTTP itself does not
@@ -117,8 +123,14 @@ impl APIError {
         APIError::new(501, APIErrorKind::NotImplemented, format!("this server does not know the method {method}"))
     }
 
-    pub fn unauthorized() -> APIError {
+    /// 401, which says how to authenticate (RFC 9110 section 15.5.2).
+    /// `rejected`: a bearer token was sent, and is none of the keys; a client
+    /// that sent none is told of no error (RFC 6750 section 3.1).
+    pub fn unauthorized(rejected: bool) -> APIError {
+        let challenge: &str =
+            if rejected { "Bearer realm=\"ertlm\", error=\"invalid_token\"" } else { "Bearer realm=\"ertlm\"" };
         APIError::new(401, APIErrorKind::Authentication, "a valid API key is required")
+            .with_field("www-authenticate", challenge)
     }
 
     /// 403: a request a server without API keys does not answer, because a
@@ -127,9 +139,11 @@ impl APIError {
         APIError::new(403, APIErrorKind::Forbidden, message)
     }
 
-    /// 408: the request's body did not arrive within `seconds`.
-    pub fn timeout(seconds: f64) -> APIError {
-        APIError::new(408, APIErrorKind::Timeout, format!("the request body did not arrive within {seconds} seconds"))
+    /// 408: the request's body did not arrive in the time it has. The
+    /// connection closes after it, and the answer says so (RFC 9112 section 9.6).
+    pub fn timeout() -> APIError {
+        APIError::new(408, APIErrorKind::Timeout, "the request body did not arrive in time")
+            .with_field("connection", "close")
     }
 
     pub fn too_large(limit: usize) -> APIError {
@@ -177,13 +191,8 @@ impl APIError {
             (APIErrorKind::Overloaded, Dialect::Anthropic) => 529,
             _ => self.status,
         };
-        // RFC 9110 requires both: how to authenticate with a 401 (section
-        // 15.5.2), and what the resource takes with a 405 (section 15.5.6).
-        if self.status == 401 {
-            response = response.with_header("www-authenticate", "Bearer");
-        }
-        if let Some(allow) = self.allow {
-            response = response.with_header("allow", allow);
+        if let Some((name, value)) = self.field {
+            response = response.with_header(name, value);
         }
         response
     }
@@ -196,6 +205,8 @@ impl From<EngineError> for APIError {
             EngineError::Chat(e) => APIError::invalid(e.to_string()),
             // It may fit once other requests are done.
             EngineError::OutOfMemory(m) => APIError::new(503, APIErrorKind::Unavailable, m),
+            // (Where the file lies is nothing to tell a client.)
+            EngineError::GGUF(_) => APIError::internal("the model file was written to while it was in use"),
             other => APIError::internal(other.to_string()),
         }
     }

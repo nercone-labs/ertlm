@@ -25,10 +25,6 @@ impl Lookup {
 }
 
 impl Proposer {
-    pub(super) fn enabled(&self) -> bool {
-        self.limit > 0
-    }
-
     /// The beginning of the window is the token just sampled. Search only
     /// a bounded suffix, favouring longer matches and breaking ties by recency.
     pub(super) fn window(&self, tokens: &[u32], next: u32, room: usize) -> Option<Vec<u32>> {

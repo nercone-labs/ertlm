@@ -312,6 +312,37 @@ fn routed_experts_equal_the_exact_swiglu() {
     });
 }
 
+/// Experts that would keep a device busy for too long at once are divided, which nobody
+/// sees: a token gets what it gets among fewer tokens.
+#[test]
+fn experts_of_many_tokens_equal_those_of_fewer() {
+    Fixture::each(|device| {
+        // (Each of the two dispatches is more than one may be, not only the first.)
+        let (n, hidden, ff): (usize, usize, usize) = (9216, 4096, 4096);
+        let shape = ExpertShape { hidden, ff, gate_type: GGMLType::Q8_0, down_type: GGMLType::Q8_0 };
+        let block =
+            |i: usize| (0x1C00u16).to_le_bytes().into_iter().chain((0..32).map(move |j| (i * 37 + j * 101) as u8));
+        let matrices: Vec<u8> = (0..3 * ff * hidden / 32).flat_map(|i| block(i + i / 4099)).collect();
+        let bytes = matrices.len() / 3;
+        let matrices = device.upload(&matrices).unwrap();
+        let weights = ExpertWeights { gate: &matrices, up: &matrices, down: &matrices, offsets: [0, bytes, 2 * bytes] };
+        let x = device.upload_f32(&Fixture::random(n * hidden, 3)).unwrap();
+        let run = |bounds: &[usize]| -> Vec<f32> {
+            let mut out = device.alloc(n * hidden * 4).unwrap();
+            for part in bounds.windows(2) {
+                let rows: Vec<usize> = (part[0]..part[1]).collect();
+                let job = ExpertJob { weights, rows: &rows, targets: &rows };
+                device.moe_experts(shape, &[job], &x, n, ExpertGate::SwiGLU { limit: None }, &mut out, n).unwrap();
+            }
+            out.download_f32(n * hidden).unwrap()
+        };
+        let (whole, parts) = (run(&[0, n]), run(&[0, n / 2, n]));
+        let most = whole.iter().fold(0.0f32, |most, value| most.max(value.abs()));
+        let apart = whole.iter().zip(&parts).fold(0.0f32, |most, (a, b)| most.max((a - b).abs()));
+        assert!(most > 1e-3 && apart <= 1e-5 * most, "{apart} apart of {most}");
+    });
+}
+
 #[test]
 fn mixed_expert_rows_keep_route_order_and_reject_short_tables() {
     Fixture::each(|device| {

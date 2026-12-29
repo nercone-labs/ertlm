@@ -1,5 +1,6 @@
-use std::collections::HashMap;
-use std::sync::Arc;
+use std::collections::{HashMap, HashSet};
+use std::ops::Range;
+use std::sync::{Arc, Mutex};
 
 use ertlm_compute::{ExpertMatrices, Matrix, Yarn};
 use ertlm_gguf::{GGUFSplit, GGUFTensor, GGUFValue};
@@ -14,11 +15,15 @@ use crate::errors::EngineError;
 /// (`<architecture>.block_count`), and a missing key is an error rather than a
 /// guessed default.
 /// Metadata values given in [`Weights::with_overrides`] replace the file's.
+/// The tensors that were read are remembered, so that none is left out
+/// unnoticed ([`Weights::check_unread`]).
 #[derive(Clone)]
 pub struct Weights {
     split: Arc<GGUFSplit>,
     architecture: String,
     overrides: Arc<HashMap<String, GGUFValue>>,
+    /// The names of the tensors handed out so far.
+    read: Arc<Mutex<HashSet<String>>>,
 }
 
 /// A metadata value that replaces, or adds to, the model file's: written
@@ -68,7 +73,7 @@ impl Weights {
             .and_then(GGUFValue::as_str)
             .ok_or_else(|| EngineError::Invalid("missing general.architecture".into()))?
             .to_string();
-        Ok(Weights { split, architecture, overrides: Arc::new(HashMap::new()) })
+        Ok(Weights { split, architecture, overrides: Arc::default(), read: Arc::default() })
     }
 
     /// These weights with `overrides` in place of the file's values (a later
@@ -122,15 +127,21 @@ impl Weights {
     }
 
     /// `<architecture>.<key>` as a finite float above 0 (or 0 too, with
-    /// `zero`): what a norm's epsilon or a rope's base must be for the
-    /// arithmetic to give numbers at all.
+    /// `zero`), as an `f32` too: what a norm's epsilon or a rope's base must
+    /// be for the arithmetic to give numbers at all.
     pub fn positive(&self, key: &str, zero: bool) -> Result<f64, EngineError> {
+        let value: f64 = self.finite(key)?;
+        if value as f32 > 0.0 || (zero && value >= 0.0) { Ok(value) } else { Err(self.out_of_range(key, value)) }
+    }
+
+    /// `<architecture>.<key>` as a float that is finite as an `f32` too.
+    pub fn finite(&self, key: &str) -> Result<f64, EngineError> {
         let value: f64 = self.f64(key)?;
-        if value.is_finite() && (value > 0.0 || (zero && value == 0.0)) {
-            Ok(value)
-        } else {
-            Err(EngineError::Invalid(format!("{}.{key} = {value} is out of range", self.architecture)))
-        }
+        if (value as f32).is_finite() { Ok(value) } else { Err(self.out_of_range(key, value)) }
+    }
+
+    fn out_of_range(&self, key: &str, value: f64) -> EngineError {
+        EngineError::Invalid(format!("{}.{key} = {value} is out of range", self.architecture))
     }
 
     /// `<architecture>.<key>` as a list of integers, if present.
@@ -150,9 +161,9 @@ impl Weights {
         values.into_iter().map(|v| u64::try_from(v).map_err(|_| missing())).collect()
     }
 
-    /// `<architecture>.<key>` as a float for each of `layers` layers: one value
-    /// for all, or a list with an entry per layer (or more).
-    pub fn per_layer_f64(&self, key: &str, layers: usize) -> Result<Vec<f64>, EngineError> {
+    /// `<architecture>.<key>` as a finite `f32` for each of `layers` layers: one
+    /// value for all, or a list with an entry per layer (or more).
+    pub fn per_layer_f32(&self, key: &str, layers: usize) -> Result<Vec<f32>, EngineError> {
         if let Some(GGUFValue::Array(a)) = self.get(key) {
             let list: Vec<f64> = a
                 .to_f64s()
@@ -164,9 +175,13 @@ impl Weights {
                     list.len()
                 )));
             }
-            return Ok(list[..layers].to_vec());
+            let list: Vec<f32> = list[..layers].iter().map(|v| *v as f32).collect();
+            return match list.iter().find(|v| !v.is_finite()) {
+                Some(bad) => Err(self.out_of_range(key, *bad as f64)),
+                None => Ok(list),
+            };
         }
-        Ok(vec![self.f64(key)?; layers])
+        Ok(vec![self.finite(key)? as f32; layers])
     }
 
     /// The integer tensor `name` of shape `[columns, rows]`, as `i64`s.
@@ -209,7 +224,43 @@ impl Weights {
     }
 
     fn tensor(&self, name: &str) -> Result<GGUFTensor<'_>, EngineError> {
-        self.split.tensor(name).ok_or_else(|| EngineError::Invalid(format!("missing tensor {name}")))
+        let tensor = self.split.tensor(name);
+        let tensor = tensor.ok_or_else(|| EngineError::Invalid(format!("missing tensor {name}")))?;
+        self.read.lock().unwrap_or_else(|e| e.into_inner()).insert(name.to_string());
+        Ok(tensor)
+    }
+
+    /// An error that names the tensors of the file nobody read: a model computed
+    /// without some of its weights answers, and answers wrongly. Those of the
+    /// blocks `prediction` may be left out, which only guess what the model then
+    /// checks, and those of which `unused` knows, given their block, that they
+    /// change no answer.
+    pub fn check_unread(
+        &self,
+        prediction: Range<usize>,
+        unused: impl Fn(usize, &str) -> bool,
+    ) -> Result<(), EngineError> {
+        /// Tensors that the message names.
+        const NAMED: usize = 5;
+        let read = self.read.lock().unwrap_or_else(|e| e.into_inner());
+        let left_out = |name: &str| Weights::block_of(name).is_some_and(|i| prediction.contains(&i) || unused(i, name));
+        let names = self.split.tensors().map(|t| t.info.name.as_str());
+        let unread: Vec<&str> = names.filter(|name| !read.contains(*name) && !left_out(name)).collect();
+        if unread.is_empty() {
+            return Ok(());
+        }
+        let more = if unread.len() > NAMED { ", …" } else { "" };
+        Err(EngineError::Unsupported(format!(
+            "{} tensors of the file that {} does not use: {}{more}",
+            unread.len(),
+            self.architecture,
+            unread[..unread.len().min(NAMED)].join(", ")
+        )))
+    }
+
+    /// The block that the tensor `name` belongs to (`blk.<block>.…`).
+    pub fn block_of(name: &str) -> Option<usize> {
+        name.strip_prefix("blk.")?.split_once('.')?.0.parse().ok()
     }
 
     pub fn has(&self, name: &str) -> bool {
@@ -345,10 +396,12 @@ impl Weights {
             },
         };
         let y: &Yarn = &yarn;
-        if !(y.factor > 0.0 && y.factor.is_finite())
+        // As f32, in which the frequencies and what they rotate are computed.
+        let positive = |value: f64| value as f32 > 0.0 && (value as f32).is_finite();
+        if !(positive(y.factor) && positive(1.0 / y.factor))
             || y.original_context == 0
-            || !(y.ext_factor >= 0.0 && y.ext_factor.is_finite())
-            || !(y.magnitude > 0.0 && y.magnitude.is_finite())
+            || !(y.ext_factor == 0.0 || positive(y.ext_factor))
+            || !positive(y.magnitude)
             || !y.beta_fast.is_finite()
             || !y.beta_slow.is_finite()
         {

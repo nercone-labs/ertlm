@@ -1,16 +1,39 @@
 //! Resource accounting for the custom JSON filter and the final render.
 //! MiniJinja charges a filter's result, but the filter must bound the
 //! temporary values it creates before returning.
-use super::{ErrorKind, JinjaError, JinjaValue, Map, Value};
+use super::{ChatError, ErrorKind, JinjaError, JinjaValue, Map, Value};
 use minijinja::State;
 use minijinja::value::ValueKind;
 use std::{fmt, io};
 
-pub(super) const FUEL: u64 = 1 << 22;
+pub(super) const FUEL: u64 = 1 << 21;
 pub(super) const OUTPUT: usize = 64 << 20;
-pub(super) const SOURCE: usize = 4 << 20;
+pub(super) const SOURCE: usize = 256 << 10;
 pub(super) const SEGMENTS: usize = 1 << 20;
 pub(super) const DEPTH: usize = 128;
+
+/// The stack a template is compiled and rendered on.
+///
+/// MiniJinja walks nested values and nested expressions by recursion and
+/// bounds neither depth: only the fuel bounds what a template can nest (a
+/// level costs 1.5 at least) and the source what it can write nested (a
+/// byte a level). A level takes at most 300 bytes of stack for each fuel
+/// it cost, or 440 for each byte of source, so this holds both. It is
+/// address space: only what is touched takes memory.
+pub(super) const STACK: usize = 768 << 20;
+
+/// Run `work` on a thread with [`STACK`]. What it makes of nested values
+/// must be gone when it returns: dropping them needs the stack too.
+pub(super) fn on_deep_stack<T: Send>(work: impl FnOnce() -> T + Send) -> Result<T, ChatError> {
+    std::thread::scope(|scope| {
+        let thread = std::thread::Builder::new()
+            .name("chat-template".into())
+            .stack_size(STACK)
+            .spawn_scoped(scope, work)
+            .map_err(|e| ChatError::OutOfMemory(format!("no memory to run the chat template in: {e}")))?;
+        thread.join().map_err(|panic| std::panic::resume_unwind(panic))
+    })
+}
 
 pub(super) struct Buffer {
     bytes: Vec<u8>,

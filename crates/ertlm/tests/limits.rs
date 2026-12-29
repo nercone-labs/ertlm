@@ -27,6 +27,7 @@ fn a_prompt_goes_on_in_shorter_passes_when_memory_runs_out() {
             config.draft_tokens = 0;
             // (With every weight left to the host, the limit is the passes' alone.)
             config.device_options.reserve = Some(usize::MAX);
+            config.device_options.kv_floor = 0;
             config.device_options.memory = Some(memory);
             config
         };
@@ -65,4 +66,5 @@ fn a_prompt_goes_on_in_shorter_passes_when_memory_runs_out() {
         }
         assert!(shortened > 0, "{}: no limit was too small for the whole prompt alone", info.name);
     }
+    std::fs::remove_file(path).unwrap();
 }

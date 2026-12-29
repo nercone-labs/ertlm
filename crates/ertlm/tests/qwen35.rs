@@ -13,6 +13,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use common::Devices;
+use common::files::ModelFile;
+use common::sequences::Sequences;
 use ertlm::{Architectures, Backend, DeviceOptions, MetadataOverride, Model, Sequence, Weights};
 use ertlm_gguf::{GGUFArray, GGUFLimits, GGUFSplit, GGUFValue, GGUFWriter};
 use ertlm_quant::GGMLType;
@@ -967,4 +969,34 @@ fn a_recurrent_layer_takes_only_shapes_it_can_hold() {
     assert!(shape(1, usize::MAX, usize::MAX, usize::MAX, 4).check().is_err());
     assert!(shape(16, 16, 128, 128, DeltaNetShape::MAX_STATE_VALUES).check().is_err());
     assert!(shape(16, 16, 128, 128, usize::MAX).check().is_err());
+}
+
+#[test]
+fn a_changed_file_is_refused_or_runs() {
+    ModelFile::is_refused_or_runs(&HFModel::random(8).to_gguf(GGMLType::F32));
+}
+
+/// A model without its biases, without its last layers or with a prediction layer
+/// as a layer of its own would answer something else.
+#[test]
+fn a_model_with_weights_nothing_reads_is_refused() {
+    let bytes: Vec<u8> = HFModel::random(8).to_gguf(GGMLType::F32);
+    ModelFile::takes_only(&bytes, &[], &["blk.0.ffn_gate.bias", "blk.3.attn_q.bias", "blk.4.attn_norm.weight", "x"]);
+    let blocks = |count: usize| Some(GGUFValue::U32(count as u32));
+    let fewer: ModelFile = ModelFile::read(&bytes).with("qwen35.block_count", blocks(Shape::LAYERS - 1));
+    assert!(matches!(fewer.runs(&Devices::cpu(false)), Err(ertlm::EngineError::Unsupported(_))));
+    // What the file calls prediction layers only guesses.
+    let predicting: Vec<u8> = ModelFile::read(&bytes)
+        .with("qwen35.block_count", blocks(Shape::LAYERS + 1))
+        .with("qwen35.nextn_predict_layers", blocks(1))
+        .bytes();
+    ModelFile::takes_only(&predicting, &["blk.4.nextn.eh_proj.weight", "blk.4.ffn_gate.weight"], &["blk.5.x"]);
+}
+
+#[test]
+fn sequences_used_in_any_order_equal_new_ones() {
+    let bytes: Vec<u8> = HFModel::random(5).to_gguf(GGMLType::F32);
+    Devices::each(&DeviceOptions::default(), |_, device| {
+        Sequences::equal_new_ones(&Loaded::model_on(&bytes, "orders", device), 0..4);
+    });
 }

@@ -34,3 +34,8 @@ clap.workspace = true
 tokio.workspace = true
 soyokaze.workspace = true
 serde_json.workspace = true
+
+[dev-dependencies]
+ertlm-gguf.workspace = true
+ertlm-quant.workspace = true
+ertlm-tokenizer.workspace = true

@@ -1,3 +1,4 @@
+use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
@@ -89,10 +90,11 @@ impl Device {
     const BATCH: usize = 48;
     /// As many go at once when the device has nothing to do.
     const EAGER: usize = 6;
-    /// Multiplications handed over together at about most. Systems end work of a card that
+    /// Multiplications handed over together at about most, and those of one dispatch
+    /// ([`Device::portions`]). Systems end work of a card that
     /// takes some seconds, and the device is lost then: on one of 1 TFLOPS
     /// this is a quarter of a second, and on a fast one still more than handing over costs.
-    const HEAVY: u64 = 1 << 37;
+    pub(crate) const HEAVY: u64 = 1 << 37;
     /// Lanes that the kernels for processors are made for.
     const PROCESSOR_LANES: u32 = 8;
 
@@ -211,11 +213,29 @@ impl Device {
     }
 
     /// Say how many multiplications the operations queued next take, so that not too
-    /// much is handed over at once.
-    pub(crate) fn spend(&self, factors: &[usize]) {
-        let load = factors.iter().fold(1u64, |load, factor| load.saturating_mul(*factor as u64));
+    /// much is handed over at once: what is collected goes first if both would be too much.
+    pub(crate) fn spend(&self, factors: &[usize]) -> Result<(), DeviceError> {
+        let load = Device::load(factors);
         let mut work = Device::lock(&self.work);
+        if work.load > 0 && work.load.saturating_add(load) > Device::HEAVY {
+            self.submit(&mut work)?;
+        }
         work.load = work.load.saturating_add(load);
+        Ok(())
+    }
+
+    fn load(factors: &[usize]) -> u64 {
+        factors.iter().fold(1u64, |load, factor| load.saturating_mul(*factor as u64))
+    }
+
+    /// `count` rows or tokens that each take the product of `factors` multiplications,
+    /// divided for dispatches of about [`Device::HEAVY`] at most, but not within `step` of them (those that
+    /// a workgroup takes). All together where that is not too much.
+    pub(crate) fn portions(count: usize, step: usize, factors: &[usize]) -> impl Iterator<Item = Range<usize>> + use<> {
+        let load = Device::load(factors).saturating_mul(count as u64);
+        let parts = usize::try_from(load.div_ceil(Device::HEAVY)).unwrap_or(usize::MAX).max(1);
+        let size = count.div_ceil(parts).next_multiple_of(step.max(1)).max(1);
+        (0..count).step_by(size).map(move |first| first..count.min(first + size))
     }
 
     /// The failure that ended the work of this device, if one did: nothing
@@ -345,5 +365,27 @@ impl Drop for Device {
         // the work is over. Nobody is left to tell of a failure.
         let _ = self.copies.wait();
         let _ = self.synchronize();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn portions_are_whole_steps_and_none_is_much_too_heavy() {
+        let heavy = usize::try_from(Device::HEAVY).unwrap();
+        for (count, step, each) in
+            [(1, 1, 1), (1000, 64, heavy / 1000), (1001, 64, heavy / 1000), (4096, 128, heavy / 100)]
+        {
+            let portions: Vec<_> = Device::portions(count, step, &[each]).collect();
+            assert_eq!(portions.iter().cloned().flatten().collect::<Vec<_>>(), (0..count).collect::<Vec<_>>());
+            assert!(portions.iter().all(|portion| portion.start.is_multiple_of(step)));
+            assert!(portions.iter().all(|portion| portion.len() * each <= heavy + step * each));
+            assert_eq!(portions.len() == 1, count * each <= heavy);
+        }
+        // What cannot be divided goes alone, however much it is.
+        assert_eq!(Device::portions(3, 1, &[usize::MAX, 2]).collect::<Vec<_>>(), [0..1, 1..2, 2..3]);
+        assert_eq!(Device::portions(0, 1, &[1]).count(), 0);
     }
 }

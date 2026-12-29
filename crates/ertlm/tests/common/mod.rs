@@ -3,6 +3,8 @@
 #![allow(dead_code)]
 
 pub mod engine;
+pub mod files;
+pub mod sequences;
 
 use std::sync::Arc;
 

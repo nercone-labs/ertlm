@@ -8,13 +8,31 @@ impl Tokenizer {
     /// A tokenizer from a Hugging Face `tokenizer.json` of the byte-level BPE
     /// kind: an optional NFC normaliser, a sequence of `Split` (Isolated)
     /// pre-tokenizers followed by `ByteLevel` without its own regex, and a
-    /// `BPE` model. Anything else is refused.
+    /// `BPE` model. Anything else that would change the tokens is refused:
+    /// options of the model or of an added token, truncation and padding.
+    ///
+    /// The post-processor is not read: it adds tokens around a text for who
+    /// asks for them (`add_special_tokens`), which here is a matter of
+    /// [`TokenizerOptions::add_bos`].
     pub fn from_tokenizer_json(json: &str) -> Result<Tokenizer, TokenizerError> {
         let root: Value = serde_json::from_str(json).map_err(|e| TokenizerError::Invalid(e.to_string()))?;
         let invalid = |s: &str| TokenizerError::Invalid(s.to_string());
         let model: &Value = &root["model"];
         if model["type"] != "BPE" {
             return Err(TokenizerError::Unsupported(format!("model type {}", model["type"])));
+        }
+        // (The options a tokenizer has none of may be missing, null or neutral.)
+        let unset = |v: &Value| v.is_null() || v == false || v == "" || v.as_f64() == Some(0.0);
+        let refuse = |what: &str, v: &Value| Err(TokenizerError::Unsupported(format!("{what} {v}")));
+        for key in ["dropout", "continuing_subword_prefix", "end_of_word_suffix"] {
+            if !unset(&model[key]) {
+                return refuse(key, &model[key]);
+            }
+        }
+        for key in ["truncation", "padding"] {
+            if !root[key].is_null() {
+                return refuse(key, &root[key]);
+            }
         }
         let vocab = model["vocab"].as_object().ok_or_else(|| invalid("model.vocab"))?;
         let mut size: usize = vocab.len();
@@ -29,6 +47,11 @@ impl Tokenizer {
                 .filter(|id| *id < most)
                 .ok_or_else(|| invalid("added token id out of range"))?;
             size = size.max(id + 1);
+            for key in ["lstrip", "rstrip", "single_word"] {
+                if !unset(&a[key]) {
+                    return refuse(&format!("added token with {key}:"), a);
+                }
+            }
         }
         let mut texts: Vec<String> = vec![String::new(); size];
         let mut kinds: Vec<TokenKind> = vec![TokenKind::Unused; size];
@@ -64,6 +87,11 @@ impl Tokenizer {
             n if n["type"] == "Sequence" && n["normalizers"].as_array().is_some_and(Vec::is_empty) => false,
             other => return Err(TokenizerError::Unsupported(format!("normalizer {other}"))),
         };
+        // Added tokens are found in the text as it was given: the same as in
+        // the normalized text only where nothing normalizes it.
+        if nfc && let Some(token) = added.iter().find(|a| !unset(&a["normalized"])) {
+            return refuse("added token looked for in normalized text:", token);
+        }
         let mut patterns: Vec<String> = Vec::new();
         let steps: Vec<&Value> = match &root["pre_tokenizer"] {
             p if p["type"] == "Sequence" => {
@@ -77,7 +105,7 @@ impl Tokenizer {
                     let pattern: &str = step["pattern"]["Regex"].as_str().ok_or_else(|| invalid("split pattern"))?;
                     patterns.push(pattern.to_string());
                 }
-                Some("ByteLevel") if step["use_regex"] == false => {}
+                Some("ByteLevel") if step["use_regex"] == false && unset(&step["add_prefix_space"]) => {}
                 _ => return Err(TokenizerError::Unsupported(format!("pre-tokenizer step {step}"))),
             }
         }

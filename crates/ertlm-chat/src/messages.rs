@@ -62,14 +62,65 @@ impl Tool {
         self.parameters.get("properties")?.get(name)?.get("type")?.as_str()
     }
 
-    /// The schema types of argument `name`: the one the schema gives, or
-    /// each of a list of them (`["string", "null"]`); none if it gives
-    /// none this way.
+    /// The schemas [`Tool::argument_types`] reads for one argument at most.
+    pub const MAX_SCHEMAS: usize = 256;
+
+    /// The schema types of argument `name`: the one its schema gives, or
+    /// each of a list of them (`["string", "null"]`). A schema without a
+    /// type may take one from the values it lists (`enum`, `const`), from
+    /// the schemas it is made of (`anyOf`, `oneOf`, `allOf`) and from the
+    /// one it refers to in the same document (`$ref`). None if there is no
+    /// type to be found this way, or too far away.
     pub fn argument_types(&self, name: &str) -> Vec<&str> {
-        match self.parameters.get("properties").and_then(|p| p.get(name)).and_then(|p| p.get("type")) {
-            Some(Value::String(one)) => vec![one.as_str()],
-            Some(Value::Array(several)) => several.iter().filter_map(Value::as_str).collect(),
-            _ => Vec::new(),
+        let mut types: Vec<&str> = Vec::new();
+        let mut add = |name| {
+            if !types.contains(&name) {
+                types.push(name);
+            }
+        };
+        // Schemas can refer to each other in circles: each is read once.
+        let mut schemas: Vec<&Value> =
+            self.parameters.get("properties").and_then(|p| p.get(name)).into_iter().collect();
+        let mut read: usize = 0;
+        while let Some(&schema) = schemas.get(read) {
+            read += 1;
+            if read > Tool::MAX_SCHEMAS {
+                return Vec::new();
+            }
+            match schema.get("type") {
+                Some(Value::String(one)) => {
+                    add(one);
+                    continue;
+                }
+                Some(Value::Array(several)) => {
+                    several.iter().filter_map(Value::as_str).for_each(&mut add);
+                    continue;
+                }
+                _ => {}
+            }
+            let values = schema.get("enum").and_then(Value::as_array).into_iter().flatten();
+            values.chain(schema.get("const")).for_each(|value| add(Tool::type_of(value)));
+            let parts = ["anyOf", "oneOf", "allOf"].iter().filter_map(|key| schema.get(key)?.as_array()).flatten();
+            let target = schema.get("$ref").and_then(Value::as_str).and_then(|r| r.strip_prefix('#'));
+            for part in parts.chain(target.and_then(|pointer| self.parameters.pointer(pointer))) {
+                if schemas.len() <= Tool::MAX_SCHEMAS && !schemas.iter().any(|known| std::ptr::eq(*known, part)) {
+                    schemas.push(part);
+                }
+            }
+        }
+        types
+    }
+
+    /// The JSON Schema type of `value`.
+    pub fn type_of(value: &Value) -> &'static str {
+        match value {
+            Value::Null => "null",
+            Value::Bool(_) => "boolean",
+            Value::Number(n) if n.is_f64() => "number",
+            Value::Number(_) => "integer",
+            Value::String(_) => "string",
+            Value::Array(_) => "array",
+            Value::Object(_) => "object",
         }
     }
 

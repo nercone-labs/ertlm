@@ -5,14 +5,17 @@
 
 mod common;
 
+use std::io::Write;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use common::engine::Fixture;
+use common::files::ModelFile;
 use ertlm::{
-    DeviceChoice, Engine, EngineConfig, EngineError, FinishReason, GenerationEvent, GenerationRequest, Model,
-    ModelInfo, SamplerConfig, Sequence,
+    DeviceChoice, Engine, EngineConfig, EngineError, FinishReason, GenerationEvent, GenerationRequest,
+    MetadataOverride, Model, ModelInfo, SamplerConfig, Sequence,
 };
+use ertlm_gguf::{GGUFArray, GGUFValue};
 
 const PROMPT: [u32; 23] =
     [72, 101, 108, 108, 111, 44, 32, 119, 111, 114, 108, 100, 33, 32, 84, 104, 105, 115, 32, 105, 115, 32, 97];
@@ -351,6 +354,11 @@ struct Faults {
     /// `forward` fails once guesses were checked.
     replay: bool,
     checked: bool,
+    /// Whether the model's own guesses fail, and how often it was asked for some.
+    guess: bool,
+    guesses: usize,
+    /// The passes the model asks for where it may.
+    long: Option<usize>,
     /// The tokens of every pass.
     passes: Vec<usize>,
 }
@@ -416,6 +424,16 @@ impl Sequence for FaultySequence {
         self.sequence.forward_all(tokens)
     }
 
+    fn pass_tokens(&self, chunk: usize) -> usize {
+        self.faults.lock().unwrap().long.unwrap_or(chunk)
+    }
+
+    fn draft(&mut self, _: u32, _: usize) -> Result<Vec<u32>, EngineError> {
+        let mut faults = self.faults.lock().unwrap();
+        faults.guesses += 1;
+        if faults.guess { Err(EngineError::Device("injected".into())) } else { Ok(Vec::new()) }
+    }
+
     fn snapshot(&self) -> Result<Box<dyn Sequence>, EngineError> {
         let sequence = self.sequence.snapshot()?;
         Ok(Box::new(FaultySequence { sequence, faults: Arc::clone(&self.faults) }))
@@ -424,16 +442,24 @@ impl Sequence for FaultySequence {
 
 impl Faulty {
     fn engine(prefix_cache: usize, chunk: usize, lookup: usize) -> (Engine, Arc<Mutex<Faults>>) {
-        let mut config = EngineConfig::new(Fixture::model());
+        Faulty::with(|config| {
+            config.prefix_cache = prefix_cache;
+            config.prefill_chunk = Some(chunk);
+            config.lookup_draft_tokens = Some(lookup);
+            config.draft_tokens = 0;
+        })
+    }
+
+    fn with(set: impl FnOnce(&mut EngineConfig)) -> (Engine, Arc<Mutex<Faults>>) {
+        let path = Fixture::model();
+        let mut config = EngineConfig::new(path.clone());
         config.device = DeviceChoice::CPU;
         config.device_options.threads = Some(2);
-        config.prefix_cache = prefix_cache;
-        config.prefill_chunk = Some(chunk);
-        config.lookup_draft_tokens = Some(lookup);
-        config.draft_tokens = 0;
+        set(&mut config);
         let faults = Arc::<Mutex<Faults>>::default();
         let shared = Arc::clone(&faults);
         let engine = Engine::load(&config).unwrap();
+        std::fs::remove_file(path).unwrap();
         (engine.with_model(|model| Arc::new(Faulty { model, faults: shared })).unwrap(), faults)
     }
 
@@ -626,4 +652,243 @@ fn events_and_usage_describe_the_request() {
     let result = result.unwrap();
     assert_eq!((result.finish_reason, told), (FinishReason::Cancelled, 2));
     assert_eq!((result.usage.prompt_tokens, result.usage.processed_tokens), (60, 5));
+}
+
+/// A shortage of memory while an answer is written costs time and no text, whether it meets a token or guesses.
+#[test]
+fn an_answer_goes_on_after_a_shortage_of_memory() {
+    let prompt = [1u32, 2, 3, 4].repeat(20);
+    let answer = |engine: &Engine, temperature: f32| {
+        let sampler = SamplerConfig { temperature, frequency_penalty: 0.2, seed: Some(5), ..SamplerConfig::default() };
+        let sampler = if temperature == 0.0 { SamplerConfig::greedy() } else { sampler };
+        let mut request = GenerationRequest::new(prompt.clone(), 60, sampler);
+        request.ignore_end = true;
+        let mut text = String::new();
+        let result = engine.generate(&request, &mut |piece| {
+            text.push_str(piece);
+            true
+        });
+        result.map(|result| (text, result.usage.completion_tokens))
+    };
+    for (temperature, lookup) in [(0.0, 0), (0.0, 7), (0.8, 0), (0.8, 7)] {
+        let expected = answer(&Faulty::engine(0, 64, lookup).0, temperature).unwrap();
+        assert_eq!(expected.1, 60);
+        // At a token, and over every guess after the prompt.
+        let at_token = |_: usize, length: usize, _: usize| length == 100;
+        let at_guesses = |_: usize, length: usize, tokens: usize| length > 80 && (2..=8).contains(&tokens);
+        for fails in [at_token as fn(usize, usize, usize) -> bool, at_guesses] {
+            let (engine, faults) = Faulty::engine(4, 64, lookup);
+            Fixture::run(&engine, &prompt[..40], 3);
+            faults.lock().unwrap().memory = Some(fails);
+            let got = answer(&engine, temperature).unwrap();
+            assert_eq!(got, expected, "temperature {temperature}, lookup {lookup}");
+        }
+        // Memory that never comes back ends the request, and soon.
+        let (engine, faults) = Faulty::engine(4, 64, lookup);
+        faults.lock().unwrap().memory = Some(|_, length, _| length >= 100);
+        assert!(matches!(answer(&engine, temperature), Err(EngineError::OutOfMemory(_))));
+        assert!(faults.lock().unwrap().passes.len() < 100);
+    }
+}
+
+/// Guessing is given up for an answer when it fails, and the answer is the same.
+#[test]
+fn guesses_that_fail_are_not_asked_for_again() {
+    let (engine, faults) = Faulty::with(|config| (config.prefix_cache, config.draft_tokens) = (0, 2));
+    let prompt = Faulty::prompt(20);
+    let (expected, _) = Fixture::run(&engine, &prompt, 30);
+    assert!(std::mem::take(&mut faults.lock().unwrap().guesses) > 20);
+    faults.lock().unwrap().guess = true;
+    assert_eq!(Fixture::run(&engine, &prompt, 30).0, expected);
+    assert_eq!(faults.lock().unwrap().guesses, 1);
+}
+
+/// A model may ask for long passes, but not while others wait for their next token.
+#[test]
+fn a_prompt_runs_in_long_passes_only_while_it_is_alone() {
+    let (engine, faults) = Faulty::with(|config| (config.context_length, config.prefix_cache) = (Some(4000), 0));
+    faults.lock().unwrap().long = Some(2048);
+    let long = Faulty::prompt(3000);
+    let passes = || std::mem::take(&mut faults.lock().unwrap().passes);
+    let (expected, _) = Fixture::run(&engine, &long, 1);
+    assert_eq!(passes(), [2048, 952]);
+    let mut during = None;
+    let request = GenerationRequest::new(Faulty::prompt(10), 2, SamplerConfig::greedy());
+    let answered = engine.generate_events(&request, &mut |event| {
+        // (The first request is being answered as long as this has not returned.)
+        if matches!(event, GenerationEvent::Prompt { processed: 10, .. }) {
+            passes();
+            during = Some((Fixture::run(&engine, &long, 1).0, passes()));
+        }
+        true
+    });
+    answered.unwrap();
+    let (text, short) = during.unwrap();
+    assert_eq!(text, expected);
+    assert!(short.iter().all(|tokens| *tokens <= EngineConfig::DEFAULT_PREFILL_CHUNK_UNIFIED), "{short:?}");
+    passes();
+    Fixture::run(&engine, &long, 1);
+    assert_eq!(passes(), [2048, 952]);
+}
+
+/// Templates of reasoning models open the reasoning at the end of a prompt, and leave it out of the
+/// earlier answers: the next prompt of a chat repeats the last one only up to
+/// where its last message begins. All before that is there already.
+#[test]
+fn a_chat_continues_from_where_the_last_answer_began() {
+    let engine = |prefix_cache: usize| {
+        Faulty::with(|config| (config.context_length, config.prefix_cache) = (Some(4000), prefix_cache)).0
+    };
+    let fresh = engine(0);
+    let start = fresh.tokenizer().special("<|im_start|>").unwrap();
+    let text = |seed: u32, length: u32| (0..length).map(move |i| (i * 31 + seed * 17) % 256);
+    for (cache, system) in [(3, 0), (3, 200), (4, 0), (4, 200)] {
+        let cached = engine(cache);
+        let mut chat: Vec<u32> = Vec::new();
+        if system > 0 {
+            chat.push(start);
+            chat.extend(text(99, system));
+        }
+        let mut before = 0;
+        for turn in 0..5 {
+            chat.push(start);
+            chat.extend(text(turn, 600));
+            let header = chat.len();
+            let prompt: Vec<u32> = chat.iter().copied().chain([start, 9, 10, 11]).collect();
+            let (answer, result) = Fixture::run(&cached, &prompt, 5);
+            let reused = result.usage.cached_tokens;
+            // (To a multiple of 64. The second prompt shows what the template leaves out.)
+            if turn != 1 {
+                assert!(reused <= before && reused + 64 > before, "cache {cache}, turn {turn}: {reused} of {before}");
+            }
+            assert_eq!(answer, Fixture::run(&fresh, &prompt, 5).0);
+            before = header;
+            chat.extend([start, 9]);
+            chat.extend(text(turn + 50, 100));
+        }
+        // Another chat with the same system message finds that one still.
+        let other: Vec<u32> = chat[..system as usize + usize::from(system > 0)]
+            .iter()
+            .copied()
+            .chain([start])
+            .chain(text(7, 300))
+            .collect();
+        let reused = Fixture::run(&cached, &other, 1).1.usage.cached_tokens;
+        assert_eq!(reused, system as usize / 64 * 64, "cache {cache}");
+    }
+}
+
+/// Where a template repeats all of the last prompt, its state goes on, and no pass is spent on another.
+#[test]
+fn a_chat_that_repeats_its_prompts_continues_from_their_ends() {
+    let (engine, faults) = Faulty::with(|config| config.context_length = Some(4000));
+    let start = engine.tokenizer().special("<|im_start|>").unwrap();
+    let (mut chat, mut end) = (Vec::new(), 0);
+    for turn in 0..4u32 {
+        chat.push(start);
+        chat.extend((0..600).map(|i| (i * 31 + turn * 17) % 256));
+        chat.extend([start, 9, 10, 11]);
+        faults.lock().unwrap().passes.clear();
+        let reused = Fixture::run(&engine, &chat, 1).1.usage.cached_tokens;
+        assert_eq!(reused, end, "turn {turn}");
+        if turn > 0 {
+            assert_eq!(faults.lock().unwrap().passes.iter().sum::<usize>(), chat.len() - end);
+        }
+        end = chat.len();
+        chat.extend((0..100).map(|i| (i * 7 + turn) % 256));
+    }
+}
+
+/// A prompt whose last message is long, as a client may write one itself, is not read again when it is repeated.
+#[test]
+fn a_long_last_message_is_reused_when_it_comes_again() {
+    let (engine, _) = Faulty::with(|config| config.context_length = Some(4000));
+    let mut prompt = Faulty::prompt(1200);
+    (prompt[0], prompt[700]) = (257, 257);
+    Fixture::run(&engine, &prompt, 1);
+    assert_eq!(Fixture::run(&engine, &prompt, 1).1.usage.cached_tokens, prompt.len());
+}
+
+/// The tokens a model chooses must be those that the tokenizer has a text for.
+#[test]
+fn a_tokenizer_of_another_vocabulary_is_refused() {
+    let path = Fixture::model();
+    let file = ModelFile::read(&std::fs::read(&path).unwrap());
+    let texts = |key: &str| file.metadata.iter().find(|(k, _)| k == key).unwrap().1.clone();
+    let config = EngineConfig { device: DeviceChoice::CPU, ..EngineConfig::new(path.clone()) };
+    for tokens in [257, 259, 260] {
+        let GGUFValue::Array(GGUFArray::String(mut list)) = texts("tokenizer.ggml.tokens") else { panic!() };
+        let GGUFValue::Array(GGUFArray::I32(mut kinds)) = texts("tokenizer.ggml.token_type") else { panic!() };
+        list.resize(tokens, "<|more|>".into());
+        kinds.resize(tokens, 3);
+        let changed = file
+            .with("tokenizer.ggml.tokens", Some(GGUFValue::Array(GGUFArray::String(list))))
+            .with("tokenizer.ggml.token_type", Some(GGUFValue::Array(GGUFArray::I32(kinds))));
+        std::fs::write(&path, changed.bytes()).unwrap();
+        let loaded = Engine::load(&config);
+        assert_eq!(loaded.is_ok(), tokens == 259, "{tokens} tokens: {:?}", loaded.err());
+    }
+    std::fs::remove_file(path).unwrap();
+}
+
+/// Weights are read from the file while the model runs: one that is written to is another model.
+#[test]
+fn a_model_file_that_is_written_to_ends_the_answers() {
+    let path = Fixture::model();
+    let (engine, moved) = (Fixture::engine(&path, 0), path.with_extension("moved"));
+    let request = GenerationRequest::new(vec![5, 6, 7], 2, SamplerConfig::default());
+    let answer = || engine.generate(&request, &mut |_| true);
+    assert!(answer().is_ok() && engine.failure().is_none());
+    // Another file in its place leaves the open one as it was.
+    std::fs::rename(&path, &moved).unwrap();
+    std::fs::write(&path, b"another model").unwrap();
+    assert!(answer().is_ok() && engine.failure().is_none());
+    std::fs::rename(&moved, &path).unwrap();
+    std::fs::OpenOptions::new().append(true).open(&path).unwrap().write_all(b"more").unwrap();
+    assert!(matches!(answer(), Err(EngineError::GGUF(_))));
+    assert!(engine.failure().is_some());
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn a_context_beyond_the_trained_one_is_told() {
+    let path = Fixture::model();
+    // (The model was trained for 512.)
+    let exceeded = |context: Option<usize>, overrides: &[&str]| {
+        let mut config = EngineConfig { device: DeviceChoice::CPU, ..EngineConfig::new(path.clone()) };
+        config.context_length = context;
+        config.metadata_overrides = overrides.iter().map(|o| MetadataOverride::parse(o).unwrap()).collect();
+        Engine::load(&config).unwrap().exceeded_context()
+    };
+    assert_eq!(exceeded(None, &[]), None);
+    assert_eq!(exceeded(Some(512), &[]), None);
+    assert_eq!(exceeded(Some(513), &[]), Some(512));
+    let yarn = [
+        "qwen35.rope.scaling.type=str:yarn",
+        "qwen35.rope.scaling.factor=float:4",
+        "qwen35.rope.scaling.original_context_length=int:512",
+    ];
+    assert_eq!(exceeded(Some(2048), &yarn), None);
+    assert_eq!(exceeded(Some(2049), &yarn), Some(2048));
+    std::fs::remove_file(path).unwrap();
+}
+
+/// What is told of a prompt while it runs is what its usage says in the end, also where a later
+/// attempt finds what an earlier one of the same request computed.
+#[test]
+fn a_prompt_that_starts_again_does_not_count_as_reused() {
+    let (engine, faults) = Faulty::engine(4, 256, 0);
+    faults.lock().unwrap().memory = Some(|_, length, tokens| length > 0 && tokens > 64);
+    let mut chat = Faulty::prompt(212);
+    (chat[0], chat[130]) = (257, 257);
+    let mut told = Vec::new();
+    let result = engine.generate_events(&GenerationRequest::new(chat, 1, SamplerConfig::greedy()), &mut |event| {
+        if let GenerationEvent::Prompt { cached, processed, .. } = event {
+            told.push((cached, processed));
+        }
+        true
+    });
+    assert_eq!(result.unwrap().usage.cached_tokens, 0);
+    assert!(told.iter().filter(|(_, processed)| *processed == 128).count() > 1, "{told:?}");
+    assert!(told.iter().all(|(cached, _)| *cached == 0), "{told:?}");
 }

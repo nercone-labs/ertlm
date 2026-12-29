@@ -598,7 +598,7 @@ impl PagedKeys {
         q: &KeyQuery<'_>,
         groups: KeyGroups<'_>,
     ) -> Result<(BlockSelection, Option<BlockSelection>), DeviceError> {
-        /// Scores held at a time.
+        /// Scores held at a time at most.
         const SCORES: usize = 16 << 20;
         const WHAT: &str = "indexer";
         let device = Arc::clone(self.pages.pool().device());
@@ -643,7 +643,11 @@ impl PagedKeys {
                 (size, None, Some(groups))
             }
         };
-        let per = (SCORES / stride).clamp(1, n);
+        let tile = ScorePlan::TILE as usize;
+        // (As many as a dispatch may compute, of the heads that it takes together.)
+        let heavy = Device::HEAVY / (tile.min(heads) * dim) as u64;
+        let scores = usize::try_from(heavy).unwrap_or(SCORES).min(SCORES);
+        let per = (scores / stride).clamp(1, n);
         let table = self.pages.table()?;
         let unused = device.unused()?;
         let weights = q.weights.map(|weights| weights.typed::<f32>(n * heads)).transpose()?;
@@ -656,7 +660,6 @@ impl PagedKeys {
             let mut row_scores = scores.typed::<f32>(count * stride)?;
             let needs_scores = visible > q.top || !matches!(groups, KeyGroups::None);
             if visible > 0 && needs_scores {
-                let tile = ScorePlan::TILE as usize;
                 for first_head in (0..heads).step_by(tile) {
                     let some = tile.min(heads - first_head);
                     let mut kernel = score_blocks(
@@ -678,6 +681,7 @@ impl PagedKeys {
                     );
                     self.pages.name_to(&mut kernel, 0, Access::Read);
                     let groups = [index(visible.div_ceil(tile))?, index(count.div_ceil(tile / some))?, 1];
+                    device.spend(&[count, visible, some, dim])?;
                     device.run(kernel, Dispatch::Groups(groups))?;
                 }
             }

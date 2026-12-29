@@ -522,7 +522,8 @@ impl PythonJSON {
 }
 
 impl JinjaFormat {
-    /// Maximum number of UTF-8 bytes in a template, before parsing.
+    /// Maximum number of UTF-8 bytes in a template, before parsing (real
+    /// ones have some ten thousand).
     pub const MAX_SOURCE_BYTES: usize = limits::SOURCE;
 
     /// Compile `template`. `specials` are the texts of the tokenizer's special
@@ -596,7 +597,9 @@ impl JinjaFormat {
             },
         );
         let source: String = JinjaFormat::neutral_generation_tags(template);
-        environment.add_template_owned(TEMPLATE_NAME, source).map_err(|e| ChatError::Template(e.to_string()))?;
+        limits::on_deep_stack(|| {
+            environment.add_template_owned(TEMPLATE_NAME, source).map_err(|e| ChatError::Template(e.to_string()))
+        })??;
         Ok(JinjaFormat {
             environment,
             specials: trie,
@@ -730,12 +733,16 @@ impl JinjaFormat {
         if let Some(p) = conversation.preserve_thinking {
             context.insert("preserve_thinking".into(), Value::Bool(p));
         }
-        let template = self.environment.get_template(TEMPLATE_NAME).map_err(|e| ChatError::Template(e.to_string()))?;
-        let mut output = limits::Buffer::new(limits::OUTPUT);
-        template
-            .render_captured_to(JinjaValue::from(minijinja::value::Serde(Value::Object(context))), &mut output)
-            .map_err(|e| ChatError::Template(escapes.plain(&JinjaFormat::describe(&e))))?;
-        let rendered = output.finish().map_err(|e| ChatError::Template(e.to_string()))?;
+        let rendered: String = limits::on_deep_stack(|| {
+            let fail = |e: JinjaError| ChatError::Template(escapes.plain(&JinjaFormat::describe(&e)));
+            let mut output = limits::Buffer::new(limits::OUTPUT);
+            self.environment
+                .get_template(TEMPLATE_NAME)
+                .map_err(fail)?
+                .render_captured_to(JinjaValue::from(minijinja::value::Serde(Value::Object(context))), &mut output)
+                .map_err(fail)?;
+            output.finish().map_err(fail)
+        })??;
         escapes.segments(&rendered)
     }
 
@@ -802,6 +809,77 @@ mod budget_tests {
         for opts in ["separators=[]", "separators=[',',':','!']", "separators=[0,1]"] {
             let fmt = format(&format!("{{{{ [1,2] | tojson({opts}) }}}}"));
             assert!(fmt.render(&Conversation::default()).is_err());
+        }
+    }
+
+    /// An overflow of the stack ends the process, so no walk over what a
+    /// template nests may reach the end of it: here as deep as the fuel
+    /// allows (a list costs least of all values), and a quarter deeper, to
+    /// show that there is room left.
+    #[test]
+    fn values_nested_as_deep_as_the_fuel_allows_fit_the_stack() {
+        const LISTS: u64 = 40;
+        const FUEL: u64 = limits::FUEL + limits::FUEL / 4;
+        let render = |names: &[&str], rounds: u64, work: &str| {
+            let (open, close) = ("[".repeat(LISTS as usize), "]".repeat(LISTS as usize));
+            let nest: String =
+                names.iter().map(|name| format!("{{% set ns.{name} = {open}ns.{name}{close} %}}")).collect();
+            let mut fmt = format(&format!(
+                "{{% set ns = namespace(a=[], b=[]) %}}{{% for i in range({rounds}) %}}{nest}{{% endfor %}}{work}"
+            ));
+            fmt.environment.set_fuel(Some(FUEL));
+            fmt.render(&Conversation::default())
+        };
+        let (one, two): (&[&str], &[&str]) = (&["a"], &["a", "b"]);
+        std::thread::scope(|scope| {
+            for (names, work) in [
+                (one, &["{{ ns.a }}", "{{ (ns.a ~ '')|length }}", "{% set key = {ns.a: 1} %}"][..]),
+                (two, &["{{ ns.a == ns.b }}", "{{ ns.a < ns.b }}"][..]),
+            ] {
+                scope.spawn(move || {
+                    // The most rounds the fuel pays for.
+                    let (mut paid, mut unpaid) = (0, 1 << 17);
+                    while unpaid - paid > 32 {
+                        let rounds = (paid + unpaid) / 2;
+                        if render(names, rounds, "").is_ok() { paid = rounds } else { unpaid = rounds }
+                    }
+                    let levels = paid * LISTS * names.len() as u64;
+                    assert!(levels * 7 > FUEL * 4, "{levels} levels for {FUEL} fuel");
+                    for work in work {
+                        // (The fuel may end after the walk, which it does not count.)
+                        let _ = render(names, paid, work);
+                    }
+                });
+            }
+        });
+    }
+
+    #[test]
+    fn expressions_nested_as_deep_as_the_source_allows_fit_the_stack() {
+        // What the parser nests without a limit of its own, each link as
+        // short as it can be written: a part of the longest source, on as
+        // small a part of the stack.
+        const PART: usize = 16;
+        for (before, link, after) in [
+            ("{{ ", "-", "x }}"),
+            ("{{ ", "not ", "x }}"),
+            ("{{ x", "~x", " }}"),
+            ("{{ x", ".a", " }}"),
+            ("{{ x", "()", " }}"),
+            ("{{ x", "|e", " }}"),
+            ("{{ x", "[1]", " }}"),
+            ("{{ x", " or x", " }}"),
+            ("{% if x %}", "{% elif x %}", "{% endif %}"),
+        ] {
+            let links = JinjaFormat::MAX_SOURCE_BYTES / PART / link.len();
+            let source = format!("{before}{}{after}", link.repeat(links));
+            let compile = move || Environment::new().add_template_owned(TEMPLATE_NAME, source).is_ok();
+            let thread = std::thread::Builder::new().stack_size(limits::STACK / PART).spawn(compile).unwrap();
+            assert!(thread.join().unwrap(), "{link:?}");
+        }
+        for (open, close) in [("[", "]"), ("(", ")"), ("{1:", "}")] {
+            let source = format!("{{{{ {}1{} }}}}", open.repeat(1 << 16), close.repeat(1 << 16));
+            assert!(JinjaFormat::new(&source, Vec::new(), "", "").is_err());
         }
     }
 

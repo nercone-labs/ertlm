@@ -7,6 +7,8 @@ pub enum ChatError {
     Template(String),
     Invalid(String),
     Unsupported(String),
+    /// The host has no memory to run the template in.
+    OutOfMemory(String),
 }
 
 impl fmt::Display for ChatError {
@@ -15,6 +17,7 @@ impl fmt::Display for ChatError {
             ChatError::Template(s) => write!(f, "chat template: {s}"),
             ChatError::Invalid(s) => write!(f, "invalid conversation: {s}"),
             ChatError::Unsupported(s) => write!(f, "unsupported: {s}"),
+            ChatError::OutOfMemory(s) => f.write_str(s),
         }
     }
 }

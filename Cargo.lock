@@ -441,7 +441,10 @@ dependencies = [
  "clap",
  "ertlm",
  "ertlm-chat",
+ "ertlm-gguf",
+ "ertlm-quant",
  "ertlm-server",
+ "ertlm-tokenizer",
  "serde_json",
  "soyokaze",
  "tokio",
@@ -656,9 +659,9 @@ dependencies = [
 
 [[package]]
 name = "mibri"
-version = "1.0.1"
+version = "2.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fd1c862d16e8c10be569b8ad012a4a886dbbb0a2f745d3c63edf237c49b8655f"
+checksum = "fc7db948f86a134446d2dd3c64d873d5122f9fcd285254b17f9645cd1aec1099"
 dependencies = [
  "ash",
  "block2",
@@ -678,9 +681,9 @@ dependencies = [
 
 [[package]]
 name = "mibri-macros"
-version = "1.0.1"
+version = "2.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "280296eb18f914f65d3e729f804d44ceb8595cdc749869834338fa85bb28a35f"
+checksum = "a032a0642679c6464cf483039f3b0a1a7dec7b3fc444111a009b08e7a0766e9c"
 dependencies = [
  "proc-macro2",
  "quote",

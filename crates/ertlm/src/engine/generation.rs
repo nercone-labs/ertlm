@@ -8,9 +8,10 @@ use ertlm_compute::HostValues;
 use ertlm_tokenizer::StreamDecoder;
 
 use super::draft::Draft;
-use super::lookup::Proposer;
+use super::lookup::{Lookup, Proposer};
 use super::prediction::Prediction;
-use super::prefix::{ENDPOINT, Ready};
+use super::prefix::{ENDPOINT, Prefill, Ready};
+use super::turns::Running;
 use super::{Engine, FinishReason, GenerationEvent, GenerationRequest, GenerationResult, StopMatcher, Usage};
 use crate::errors::EngineError;
 use crate::model::Sequence;
@@ -93,13 +94,16 @@ struct Runner<'a> {
     request: &'a GenerationRequest,
     /// Whether the model may choose tokens by itself.
     greedy: bool,
-    sequence: Box<dyn Sequence>,
+    /// `None` once a shortage of memory left it unusable (see [`Generation::recover`]).
+    sequence: Option<Box<dyn Sequence>>,
     /// After a pass over guesses: how many of its tokens stay. The sequence
     /// returns to them at the start of its next step, or before it is kept.
     unwound: Option<usize>,
-    /// The tokens the sequence was given. Caching, suffix lookup and drafting
-    /// are skipped if they do not fit in memory.
+    /// The tokens the sequence was given. Caching, suffix lookup, drafting and
+    /// recovery are skipped if they do not fit in memory.
     history: Option<Vec<u32>>,
+    /// Whether a model still guesses: no longer once that failed.
+    guessing: bool,
     /// The draft model's sequence.
     draft: Option<Draft<'a>>,
 }
@@ -119,6 +123,8 @@ struct Generation<'a> {
     logits: Prediction,
     /// A token sampled while checking guesses, not yet taken.
     pending: Option<u32>,
+    /// How often the sequence may still be made again.
+    recoveries: usize,
 }
 
 impl Engine {
@@ -153,10 +159,13 @@ impl Engine {
         if let Some(id) = request.prompt.iter().find(|&&id| id as usize >= self.info().vocabulary_size) {
             return Err(EngineError::Request(format!("token {id} is outside the vocabulary")));
         }
+        self.check_files()?;
+        let _running = Running::one_of(&self.running);
         let started = Instant::now();
         let mut usage = Usage { prompt_tokens: request.prompt.len(), ..Usage::default() };
         let greedy = request.sampler.temperature == 0.0 && !request.sampler.uses_penalties();
-        let ready = if request.cancelled() { None } else { self.prefill(request, greedy, &mut usage, emit)? };
+        let prompt = Prefill { request, tokens: &request.prompt, greedy, caching: self.caching };
+        let ready = if request.cancelled() { None } else { self.prefill(&prompt, &mut usage, emit)? };
         let Some(Ready { sequence, logits }) = ready else {
             usage.prompt_seconds = (started.elapsed().as_secs_f64() - usage.waiting_seconds).max(0.0);
             return Ok(GenerationResult { finish_reason: FinishReason::Cancelled, stop: None, usage });
@@ -166,7 +175,6 @@ impl Engine {
         let draft = self.draft_model.as_ref().and_then(|model| model.start(self, request, &mut usage.waiting_seconds));
         usage.prompt_seconds = (started.elapsed().as_secs_f64() - usage.waiting_seconds).max(0.0);
         let proposer = self.lookup.start(request.sampler.temperature == 0.0);
-        let keeps_history = self.caching || proposer.enabled() || draft.is_some();
         let generation = Generation {
             engine: self,
             request,
@@ -183,14 +191,16 @@ impl Engine {
                 engine: self,
                 request,
                 greedy,
-                sequence,
+                sequence: Some(sequence),
                 unwound: None,
-                history: if keeps_history { HostValues::copy(&request.prompt).ok() } else { None },
+                history: HostValues::copy(&request.prompt).ok(),
+                guessing: true,
                 draft,
             },
             proposer,
             logits,
             pending: None,
+            recoveries: Generation::RECOVERIES,
         };
         generation.run()
     }
@@ -204,6 +214,13 @@ impl Runner<'_> {
             } else {
                 self.history = None;
             }
+        }
+    }
+
+    fn sequence(&mut self) -> Result<&mut dyn Sequence, EngineError> {
+        match &mut self.sequence {
+            Some(sequence) => Ok(sequence.as_mut()),
+            None => Err(EngineError::Invalid("the sequence was given up".into())),
         }
     }
 
@@ -223,7 +240,7 @@ impl Runner<'_> {
             return Ok(None);
         }
         if let Some(kept) = self.unwound.take() {
-            self.sequence.rewind(kept)?;
+            self.sequence()?.rewind(kept)?;
         }
         let from_lookup = lookup.is_some();
         let step = match lookup.or_else(|| self.guess(token, engine.draft_tokens.min(room))) {
@@ -234,23 +251,24 @@ impl Runner<'_> {
     }
 
     fn plain(&mut self, token: u32) -> Result<Step, EngineError> {
-        Ok(Step::Plain(Prediction::forward(self.sequence.as_mut(), &[token], self.greedy)?))
+        let greedy = self.greedy;
+        Ok(Step::Plain(Prediction::forward(self.sequence()?, &[token], greedy)?))
     }
 
     /// `token` and up to `count` guesses of a model. Guessing is only an
-    /// optimisation: a failed guess is no guess.
+    /// optimisation: a failed guess is no guess, and the last one.
     fn guess(&mut self, token: u32, count: usize) -> Option<Vec<u32>> {
-        if count == 0 {
+        if count == 0 || !self.guessing {
             return None;
         }
-        let mut window = if self.engine.draft_model.is_none() {
-            self.sequence.draft(token, count).ok()?
+        let guesses = if self.engine.draft_model.is_none() {
+            self.sequence().ok()?.draft(token, count)
         } else {
-            let guesses = self.draft.as_mut()?.propose(self.history.as_deref()?, token, count, self.request);
-            if guesses.is_err() {
-                self.draft = None;
-            }
-            guesses.ok()?
+            self.draft.as_mut()?.propose(self.history.as_deref()?, token, count, self.request)
+        };
+        let Ok(mut window) = guesses else {
+            (self.guessing, self.draft) = (false, None);
+            return None;
         };
         window.truncate(count);
         if window.is_empty() || window.try_reserve(1).is_err() {
@@ -264,21 +282,36 @@ impl Runner<'_> {
     /// are copied first and run the kept tokens again from the copy. Without
     /// a copy (memory), no guess is checked.
     fn check(&mut self, token: u32, window: Vec<u32>, from_lookup: bool) -> Result<Step, EngineError> {
-        if let Some(rows) = Prediction::tentative(self.sequence.as_mut(), &window, self.greedy)? {
+        let greedy = self.greedy;
+        let sequence = self.sequence()?;
+        if let Some(rows) = Prediction::tentative(sequence, &window, greedy)? {
             return Ok(Step::Guessed(Guesses { window, rows, checkpoint: None, from_lookup }));
         }
-        let Ok(checkpoint) = self.sequence.snapshot() else { return self.plain(token) };
-        let rows = self.sequence.forward_all(&window)?.into_iter().map(Prediction::Scores).collect();
+        let Ok(checkpoint) = sequence.snapshot() else { return self.plain(token) };
+        let rows = sequence.forward_all(&window)?.into_iter().map(Prediction::Scores).collect();
         Ok(Step::Guessed(Guesses { window, rows, checkpoint: Some(checkpoint), from_lookup }))
     }
 }
 
 impl Generation<'_> {
+    /// Shortages of memory that an answer survives. Each costs a pass over
+    /// all that is there, and memory that is short again and again will not
+    /// suffice.
+    const RECOVERIES: usize = 3;
+
     fn run(mut self) -> Result<GenerationResult, EngineError> {
         let (started, waited) = (Instant::now(), self.usage.waiting_seconds);
         let finish = loop {
-            if let Some(finish) = self.advance()? {
-                break finish;
+            match self.advance() {
+                Ok(None) => {}
+                Ok(Some(finish)) => break finish,
+                Err(EngineError::OutOfMemory(_)) if self.recoveries > 0 && self.runner.history.is_some() => {
+                    self.recoveries -= 1;
+                    if !self.recover()? {
+                        break FinishReason::Cancelled;
+                    }
+                }
+                Err(error) => return Err(error),
             }
         };
         // The last text goes out before the sequence is kept, which waits for a turn. The call
@@ -286,18 +319,38 @@ impl Generation<'_> {
         let finish = self.flush(finish);
         let waited = self.usage.waiting_seconds - waited;
         self.usage.generation_seconds = (started.elapsed().as_secs_f64() - waited).max(0.0);
-        if let Some(tokens) = self.runner.history
+        if let (Some(tokens), Some(sequence)) = (self.runner.history, self.runner.sequence)
             && (tokens.len() != self.request.prompt.len() || tokens.len() < ENDPOINT)
         {
             let (scope, waited) = (self.request.cache_scope, &mut self.usage.waiting_seconds);
-            self.engine.keep(scope, tokens, self.runner.sequence, self.runner.unwound, waited);
+            self.engine.keep(scope, tokens, sequence, self.runner.unwound, waited);
         }
         let stop = self.out.stops.matched().map(str::to_string);
         Ok(GenerationResult { finish_reason: finish, stop, usage: self.usage })
     }
 
+    /// Make the sequence again after a pass found no memory, from the tokens it was given: without
+    /// guesses, which need some themselves, and without the cached sequences,
+    /// which hold it. Whether that was done before the request was cancelled.
+    fn recover(&mut self) -> Result<bool, EngineError> {
+        let (engine, request, runner) = (self.engine, self.request, &mut self.runner);
+        self.proposer = Lookup::Fixed(0).start(false);
+        (runner.guessing, runner.draft) = (false, None);
+        (runner.sequence, runner.unwound) = (None, None);
+        engine.forget_cached();
+        let tokens = runner.history.as_deref().unwrap_or(&request.prompt);
+        let mut usage = Usage::default();
+        let prompt = Prefill { request, tokens, greedy: runner.greedy, caching: false };
+        let ready = engine.prefill(&prompt, &mut usage, &mut |_| true)?;
+        self.usage.waiting_seconds += usage.waiting_seconds;
+        let Some(Ready { sequence, logits }) = ready else { return Ok(false) };
+        (runner.sequence, self.logits) = (Some(sequence), logits);
+        Ok(true)
+    }
+
     /// Take the next token and run it, with guesses of those after it. The
-    /// reason to finish, if the answer ends here.
+    /// reason to finish, if the answer ends here. After an error the history
+    /// has every token that was to be run.
     fn advance(&mut self) -> Result<Option<FinishReason>, EngineError> {
         let request = self.request;
         if request.cancelled() {
@@ -325,14 +378,18 @@ impl Generation<'_> {
         let room =
             (request.max_tokens - self.usage.completion_tokens - 1).min(self.engine.context_length - position - 1);
         let lookup = self.runner.history.as_deref().and_then(|tokens| self.proposer.window(tokens, token, room));
-        match self.runner.step(token, lookup, room, &mut self.usage.waiting_seconds)? {
-            None => Ok(Some(FinishReason::Cancelled)),
-            Some(Step::Plain(next)) => {
+        match self.runner.step(token, lookup, room, &mut self.usage.waiting_seconds) {
+            Ok(None) => Ok(Some(FinishReason::Cancelled)),
+            Ok(Some(Step::Plain(next))) => {
                 self.logits = next;
                 self.runner.remember(&[token]);
                 Ok(None)
             }
-            Some(Step::Guessed(guesses)) => self.verify(guesses),
+            Ok(Some(Step::Guessed(guesses))) => self.verify(guesses),
+            Err(error) => {
+                self.runner.remember(&[token]);
+                Err(error)
+            }
         }
     }
 
@@ -377,6 +434,7 @@ impl Generation<'_> {
         } else if let (Some(draft), Some(ids)) = (&mut self.runner.draft, &self.runner.history) {
             draft.commit(ids.len() + fed, proposed, accepted);
         }
+        self.runner.remember(&window[..fed]);
         let last = rows.swap_remove(fed - 1);
         self.logits = match checkpoint {
             None => {
@@ -392,9 +450,8 @@ impl Generation<'_> {
                     return Ok(finish);
                 }
                 let turn = self.engine.steps.lock_timed(&mut self.usage.waiting_seconds);
-                self.runner.sequence = checkpoint;
-                let (sequence, greedy) = (self.runner.sequence.as_mut(), self.runner.greedy);
-                let replayed = Prediction::forward(sequence, &window[..fed], greedy);
+                let sequence = self.runner.sequence.insert(checkpoint);
+                let replayed = Prediction::forward(sequence.as_mut(), &window[..fed], self.runner.greedy);
                 drop(turn);
                 match replayed {
                     Ok(logits) => logits,
@@ -406,7 +463,6 @@ impl Generation<'_> {
                 }
             }
         };
-        self.runner.remember(&window[..fed]);
         Ok(finish)
     }
 

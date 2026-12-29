@@ -1,3 +1,4 @@
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex};
 use std::time::Instant;
 
@@ -10,6 +11,24 @@ pub(super) struct FairLock {
 
 pub(super) struct FairGuard<'a> {
     lock: &'a FairLock,
+}
+
+/// One of the requests that `count` counts, while held.
+pub(super) struct Running<'a> {
+    count: &'a AtomicUsize,
+}
+
+impl<'a> Running<'a> {
+    pub fn one_of(count: &'a AtomicUsize) -> Running<'a> {
+        count.fetch_add(1, Ordering::Relaxed);
+        Running { count }
+    }
+}
+
+impl Drop for Running<'_> {
+    fn drop(&mut self) {
+        self.count.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 impl FairLock {

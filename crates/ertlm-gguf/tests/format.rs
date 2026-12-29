@@ -387,3 +387,81 @@ fn all_shards_share_the_header_budget_and_keep_directory_order() {
     assert!(matches!(GGUFSplit::open_paths(&paths,two),Err(GGUFError::Invalid(s)) if s.contains("two shards")));
     std::fs::remove_dir_all(root).unwrap();
 }
+
+/// ggml's reader takes the data of tensors only where its writer puts them:
+/// each from the first multiple of the alignment after the one before.
+#[test]
+fn a_tensor_that_does_not_follow_the_one_before_is_refused() {
+    for alignment in [8u32, 32, 128] {
+        let mut w: GGUFWriter = GGUFWriter::new();
+        w.set("general.alignment", GGUFValue::U32(alignment));
+        for (name, bytes) in [("first", 3), ("second", 200), ("third", 1)] {
+            w.tensor(name, &[bytes], GGMLType::I8, vec![1; bytes as usize]).unwrap();
+        }
+        let mut bytes: Vec<u8> = Vec::new();
+        w.write_to(&mut bytes).unwrap();
+        let parse = |bytes: &[u8]| GGUFHeader::parse(bytes, bytes.len() as u64, GGUFLimits::default());
+        let step: u64 = u64::from(alignment);
+        let expected: [u64; 3] = [0, step, step + 200u64.next_multiple_of(step)];
+        let h: GGUFHeader = parse(&bytes).unwrap();
+        assert_eq!(h.tensors().iter().map(|t| t.offset).collect::<Vec<u64>>(), expected);
+        for (tensor, right) in h.tensors().iter().zip(expected) {
+            // (After the name: the number of dimensions, one of them, the type.)
+            let name: &[u8] = tensor.name.as_bytes();
+            let at: usize = bytes.windows(name.len()).position(|w| w == name).unwrap() + name.len() + 4 + 8 + 4;
+            assert_eq!(bytes[at..at + 8], right.to_le_bytes());
+            for wrong in [0, step, 2 * step, right + 1, right.wrapping_sub(step), u64::MAX, u64::MAX - step + 1] {
+                let mut damaged: Vec<u8> = bytes.clone();
+                damaged[at..at + 8].copy_from_slice(&wrong.to_le_bytes());
+                assert_eq!(parse(&damaged).is_ok(), wrong == right, "{} at {wrong}, not {right}", tensor.name);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_file_written_to_while_open_is_found_and_one_replaced_by_renaming_stays() {
+    let root: std::path::PathBuf = std::env::temp_dir().join(format!("ertlm-gguf-changed-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    let (path, other) = (root.join("model.gguf"), root.join("other.gguf"));
+    let written = |value: u8| -> Vec<u8> {
+        let mut w: GGUFWriter = GGUFWriter::new();
+        w.tensor("t", &[4], GGMLType::I8, vec![value; 4]).unwrap();
+        let mut bytes: Vec<u8> = Vec::new();
+        w.write_to(&mut bytes).unwrap();
+        bytes
+    };
+    std::fs::write(&path, written(1)).unwrap();
+    let split: GGUFSplit = GGUFSplit::open(&path).unwrap();
+    assert!(split.check_unchanged().is_ok());
+    assert!(std::fs::read(&path).is_ok() && split.check_unchanged().is_ok(), "reading changes nothing");
+
+    #[cfg(unix)]
+    {
+        // Another file takes the name: the open one keeps its contents.
+        std::fs::write(&other, written(2)).unwrap();
+        std::fs::rename(&other, &path).unwrap();
+        assert!(split.check_unchanged().is_ok());
+        assert_eq!(split.tensor("t").unwrap().data(), [1; 4]);
+        let split: GGUFSplit = GGUFSplit::open(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert!(split.check_unchanged().is_ok());
+        assert_eq!(split.tensor("t").unwrap().data(), [2; 4]);
+        std::fs::write(&path, written(1)).unwrap();
+    }
+
+    // Longer, and of the same length but of another time.
+    let split: GGUFSplit = GGUFSplit::open(&path).unwrap();
+    let mut longer: Vec<u8> = written(1);
+    longer.push(0);
+    std::fs::write(&path, &longer).unwrap();
+    let error: GGUFError = split.check_unchanged().unwrap_err();
+    assert!(matches!(&error, GGUFError::Changed(changed) if *changed == path), "{error}");
+    assert!(error.to_string().contains("model.gguf"), "{error}");
+    let file: ertlm_gguf::GGUFFile = ertlm_gguf::GGUFFile::open(&path).unwrap();
+    let handle: std::fs::File = std::fs::File::options().write(true).open(&path).unwrap();
+    handle.set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(5)).unwrap();
+    assert!(matches!(file.check_unchanged(), Err(GGUFError::Changed(_))));
+    drop((split, file));
+    std::fs::remove_dir_all(&root).unwrap();
+}

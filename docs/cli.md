@@ -15,6 +15,13 @@ ertlm bench MODEL [--prompt-tokens N | --prompt-file FILE | --tokens-file FILE]
 any shard: the others are found beside it. `--single-file` opens only the file
 given.
 
+A model file is read while the model runs, so it must not be written to. To
+put another model in its place, write that under another name and rename it
+(`cp new.gguf model.gguf.new && mv model.gguf.new model.gguf`): a program that
+runs goes on with the old one, and the next start reads the new one. Copying
+over the file (`cp new.gguf model.gguf`) changes the running model, and ends
+the program where the file was cut short.
+
 ## Benchmarks
 
 `bench` generates a fixed number of tokens, the most likely ones unless `--temperature` or
@@ -40,15 +47,17 @@ counts for every measured run. (Every guess that was checked counts as drafted, 
 the first wrong one.)
 
 With prefix caching enabled, a repeated prompt of 32 tokens or more
-can reuse even the first prediction. A full hit reports zero new prompt
+can reuse even the first prediction (one that ends in a long chat, when it
+comes for the third time). A full hit reports zero new prompt
 tokens. Use elapsed time to measure it. The engine samples again using
 the current settings. A cached greedy id alone cannot serve a request
 that needs the full scores.
 
-With at least three entries, the engine may also keep one checkpoint
-inside a long prompt. This can save work when several questions share
-the same system message. The extra snapshot takes memory and may add
-time on the first request. Changing pass boundaries can also change
+With at least three entries, the engine may also keep checkpoints
+inside a long prompt: one where prompts are likely to part, which saves
+work when several questions share the same system message, and one where
+the last message of a chat begins, from which its next turn goes on. Each
+snapshot takes memory and may add a little time to the request that makes it. Changing pass boundaries can also change
 floating-point rounding and the tokens selected in a close decision.
 Use `--prefix-cache 0` to isolate requests and benchmark uncached work.
 
@@ -59,7 +68,7 @@ Use `--prefix-cache 0` to isolate requests and benchmark uncached work.
 | `--threads N` | one per physical core | CPU threads. A second thread per core mostly takes from the first, so more are rarely faster. |
 | `--context N` | the model's limit, at most 32768 | longest sequence, prompt and output together; caches grow with use, so a large value costs nothing until it is used |
 | `--override-kv KEY=TYPE:VALUE` | none | replace a metadata value of the model file (repeatable); TYPE is `int`, `float`, `bool` or `str`, and only keys of the model's architecture (`qwen35.…`) can be replaced. See [Longer contexts](#longer-contexts) |
-| `--prefill-chunk N` | 512 on the CPU and on GPUs that share its memory. On other GPUs 1024 for models without experts, 4096 for those with (Qwen4 up to 16384) | prompt tokens run through the model at once. Where memory does not suffice for a pass, ErtLM starts the prompt again in shorter ones by itself. Unset on a GPU, Qwen4 runs passes of up to 16384 tokens as the GPU's memory allows: routed experts in GPU memory give theirs up while the prompt runs and take it again while the answer is generated (the first answer tokens after a long prompt are a little slower). Set, every pass has this many tokens; longer ones than the default may need a larger `--gpu-reserve` |
+| `--prefill-chunk N` | 512 on the CPU and on GPUs that share its memory. On other GPUs 1024 for models without experts, 4096 for those with (Qwen4 up to 16384) | prompt tokens run through the model at once. Where memory does not suffice for a pass, ErtLM starts the prompt again in shorter ones by itself. Unset on a GPU, Qwen4 runs passes of up to 16384 tokens as the GPU's memory allows: routed experts in GPU memory give theirs up while the prompt runs and take it again while the answer is generated (the first answer tokens after a long prompt are a little slower). While other requests are answered it keeps to 4096, so that they wait less for each of their tokens. Set, every pass has this many tokens; longer ones than the default may need a larger `--gpu-reserve` |
 | `--chat-template FILE` | the model's | a Jinja chat template to use instead |
 | `--device D` | `auto` | where to run: `auto` (the best GPU that opens, or the CPU if there is none), `cpu`, `gpu` (the best GPU) or `vulkan`, `cuda`, `hip`, `metal`, each but the first two with `:N` for number N, counted from 0. See [Choosing a device](#choosing-a-device) |
 | `--exact` | off | products of a few tokens on the CPU with f32 activations instead of 8-bit ones (slower). Also applies to what the CPU computes beside a GPU |
@@ -74,7 +83,7 @@ Use `--prefix-cache 0` to isolate requests and benchmark uncached work.
 | `--gpu-keep-mib M` | `0` | Keep each F16 or BF16 matrix of at most M MiB in its original format on the GPU. The threshold includes expert matrices and applies per matrix, before compaction. Larger values can reduce rounding error but consume more memory and reduce throughput. Mutually exclusive with `--gpu-full-weights`. |
 | `--gpu-full-weights` | off | keep matrices of 16-bit floats (bf16, f16) as they are on the GPU; by default eligible matrices use Q8_0. Qwen4 residual-stream up-projections of rank ≤ 256 retain their source precision |
 | `--kv-cache T` | `q8` | how key/value caches store keys and values: `q8` (8 bits with an f16 scale per 32 values), or `f16` (twice the memory; no better in [our measurements](../.docs/testing.md#defaults-2026-12-28)) |
-| `--gpu-kv-floor G` | `1.5` | GiB of GPU memory that key/value caches leave free for work buffers; cache pages beyond it go to pinned RAM, which the GPU reads across the bus (slower, but no crash) |
+| `--gpu-kv-floor G` | `1.5` | GiB of GPU memory that key/value caches leave free for work buffers; cache pages beyond it go to pinned RAM, which the GPU reads across the bus (slower, but no crash). Where the GPU uses the RAM itself there is no such memory: 768 MiB stay free, or less where `--gpu-memory` allows little, and a cache that needs them is refused |
 | `--gpu-kv-positions N` | context length | positions of key/value cache that routed experts leave GPU memory for, at most half of the memory they could take (see below) |
 | `--gpu-copy-tokens N` | `16` | tokens from which a product of a matrix left in RAM (no room on the GPU) runs on the GPU, the matrix copied there for it; fewer run on the CPU, which reads the matrix from RAM faster than the bus copies it but computes far more slowly |
 | `--gpu-pin-experts W` | `auto` | pin the experts, and the matrices the GPU has no room for, in RAM for the GPU's copies: `always`, `never`, or `auto` (when at least 16 GiB and a quarter of the RAM stay unpinned; never on Apple's systems). Without it they are copied through staging memory, more slowly |
@@ -82,13 +91,21 @@ Use `--prefix-cache 0` to isolate requests and benchmark uncached work.
 
 ### Chat template limits
 
-Use templates from trusted sources. ErtLM accepts up to 4 MiB of template
+Use templates from trusted sources. ErtLM accepts up to 256 KiB of template
 source, including a template embedded in a GGUF. Each render has its own
 work budget and can produce up to 64 MiB of internal UTF-8 text and
 1,048,576 segments. The internal representation protects special tokens
 and can be larger than the message text. A render that exceeds a limit
 fails before inference. Reduce the conversation or tool descriptions
-or simplify the template.
+or simplify the template. The templates of Qwen render about 4 MB of
+messages, or 16,000 of them, within the budget.
+
+The limits are against mistakes, not against a template written to do harm:
+one can still take the processor or the memory for as long as it likes.
+
+A template is run on a stack of 768 MiB of address space, of which memory is
+taken only for what it touches. Where the system refuses that (a limit on
+address space, no overcommitted memory), chat requests fail with HTTP 503.
 
 ## Using a smaller draft model
 
@@ -105,7 +122,7 @@ the same seed. A matching suffix from `--lookup-draft` takes priority.
 Both models remain loaded. The draft loads first, receives the same prompt
 IDs and keeps its own state for this request. Prompt timing includes its
 prefill even on a target prefix-cache hit. The target can continue alone
-when the draft runs out of context or cannot make a proposal. Putting both
+when the draft runs out of context, cannot make a proposal or fails. Putting both
 models on one GPU may leave less memory for the target. Compare generation
 and overall time on representative prompts with and without the draft.
 With a separate model, each request starts at one guess. Repeated
@@ -118,7 +135,7 @@ The next window shrinks if the recent acceptance rate is low. Try
 
 The CPU runs the same kernels as GPUs. For AArch64 and for x86-64 with AVX2 most of them were compiled together
 with ErtLM. What is missing, and everything for older x86-64 processors with SSE4.2, is compiled when it is first used. Products of up to
-four tokens round their inputs to 8 bits, as llama.cpp does, which can change close decisions (not with plain floats and IQ4);
+four tokens round their inputs to 8 bits, as llama.cpp does, which can change close decisions (not with plain floats, MXFP4 and NVFP4);
 `--exact` turns that off.
 
 Some systems let programs make no code while they run: macOS for programs with the hardened runtime
@@ -127,7 +144,7 @@ other sandboxes that are set up so. ErtLM runs there at about full speed with th
 kernel that is missing gives the same results, but is gone through step by step, about a hundred times
 slower. Above all these are missing:
 
-- weights of other types than F32, F16, BF16, Q8_0, Q4_0, Q4_1, Q2_K to Q6_K, IQ4_NL and IQ4_XS,
+- weights of other types than F32, F16, BF16, Q8_0, Q4_0, Q4_1, Q2_K to Q6_K, and IQ1_S to IQ4_XS,
 - `--exact`, Mistral 5 (`nemochonk`), and `--kv-cache f16` with DeepSeek's models,
 - x86-64 processors without AVX2,
 - builds without the feature `precompiled`.
@@ -208,7 +225,8 @@ on only when needed. The keys and their defaults are llama.cpp's
 On a GPU, key/value caches take memory page by page as a sequence grows
 (256 positions a page). Pages go to GPU memory while more than
 `--gpu-kv-floor` stays free, and to pinned RAM after that, so a long context
-does not fail for lack of GPU memory. Attention over pages in RAM is limited
+does not fail for lack of GPU memory. (On a device that uses the RAM itself, as Apple's do, it
+fails when the RAM is full.) Attention over pages in RAM is limited
 by the bus (about 25 GB/s on PCIe 4.0 x16 instead of 320 GB/s), so keep the
 cache on the GPU where possible. When a mixture-of-experts model does not fit
 in GPU memory, its routed experts leave room for the cache of
@@ -243,6 +261,13 @@ that do not set them; `GET /api/v1/model` tells them.
 
 They do not go together with `--raw`.
 
+`chat` goes on after a message that cannot be answered, such as one that is longer than what is left of the
+context: it says why, and the conversation continues as if the message had not been sent.
+
+What a model writes is shown in a terminal with its control characters written out (`\u{1b}`), except line
+breaks and tabs. A terminal would obey them: change its title or the clipboard, or hide what it showed. Output to a
+file or to another program stays as the model wrote it. Names from model files are always shown that way.
+
 `run` sends the prompt as a user message when the model has a chat template.
 With `--raw`, or for a model without a template, the prompt is continued as
 plain text, and special-token texts in it (`<|im_start|>`) are recognised.
@@ -252,7 +277,9 @@ plain text, and special-token texts in it (`<|im_start|>`) are recognised.
 `ertlm serve` listens on 127.0.0.1:8080 unless `--host` and `--port` say
 otherwise (`--port 0` takes any free port and prints it). Use `--host ::` to
 accept connections from other machines, and set API keys when you do
-(`--api-key`, repeatable, or `ERTLM_API_KEYS` as a comma-separated list).
+(`ERTLM_API_KEYS` as a comma-separated list, or `--api-key`, repeatable).
+Prefer the variable: on most systems every user of the machine can see the arguments of a running program
+(`ps`), and shells keep them in their history.
 With keys set, every endpoint except `/api/v1/health` requires one. A key
 that is empty, or `ERTLM_API_KEYS` set to nothing, is refused at start: a
 variable that is set never means "no keys". `--max-pending N` (default 8)
@@ -301,10 +328,16 @@ a space in front of a JSON answer (see
 A request's body has `--body-timeout` seconds (60 by default; 0 sets no
 limit) to arrive. One that takes longer is answered 408 and gives up the
 place it held among the `--max-pending` requests, which a body trickling in
-would otherwise hold for as long as it liked. Positive values below one
+would otherwise hold for as long as it liked. With 0 a body only has to keep
+coming: at least 500 bytes a second, and no pause of 30 seconds. Positive values below one
 nanosecond use a one-nanosecond deadline. The actual wakeup depends on the
 timer resolution and the server load. An interval beyond the range of the
 system clock has no reachable deadline.
+
+A client has `--write-timeout` seconds (30 by default; 0 sets no limit) to take each piece of an
+answer that waits for it, of up to 64 KiB. One that stops reading, or reads less than some 2 KB a second, counts as one that
+left: its connection is closed and its generation stops, which frees the place. Raise it for clients that
+pause in the middle of a stream; without a limit a client that never reads on holds its place for good.
 
 `ertlm serve` stops on Ctrl-C or a termination signal: it stops the
 generations that are running, answers what it can within 10 seconds, waits

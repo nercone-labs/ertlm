@@ -1,6 +1,7 @@
 //! Gated DeltaNet and the n-gram embedding: operations with state that goes
 //! from token to token.
 
+use std::ops::RangeInclusive;
 use std::sync::Arc;
 
 use mibri::kernel::{Expr, View};
@@ -190,11 +191,10 @@ fn delta_by_token(
         #[unroll]
         for update in 0..plan.updates {
             let key = query + (update + 1) * sizes.key_heads * plan.key_dim;
-            let mut memory = 0.0f32;
-            held.each(|row, held| {
+            let memory = held.sum(|row, held| {
                 let kept = if update == 0 { held.get() * decay } else { held.get() };
                 held.set(kept);
-                memory += kept * x[key + row];
+                kept * x[key + row]
             });
             let values = start
                 + (plan.updates + 1) * sizes.key_heads * plan.key_dim
@@ -204,8 +204,7 @@ fn delta_by_token(
             let change = (value - plan.sum(memory)) * weight;
             held.each(|row, held| held.set(held.get() + x[key + row] * change));
         }
-        let mut result = 0.0f32;
-        held.each(|row, held| result += held.get() * x[query + row]);
+        let result = held.sum(|row, held| held.get() * x[query + row]);
         if plan.keeps_first && token == 0 && has_column {
             held.each(|row, held| first_state[place(row)] = held.get());
         }
@@ -233,6 +232,33 @@ impl HeldRows {
             return HeldRows::Memory(Flow::array(0.0f32.constant(), plan.rows()), plan.rows());
         }
         HeldRows::Registers((0..plan.rows()).map(|_| Flow::variable(0.0f32.constant())).collect())
+    }
+
+    /// The sum of what `f` gives for each row. A processor adds up several sums side by
+    /// side, as each addition waits for the one before.
+    fn sum(&self, f: impl Fn(Expr<u32>, Place<f32>) -> Expr<f32>) -> Expr<f32> {
+        const SUMS: u32 = 4;
+        let zero = || Flow::variable(0.0f32.constant());
+        match self {
+            HeldRows::Registers(_) => {
+                let sum = zero();
+                self.each(|row, held| sum.set(sum.get() + f(row, held)));
+                sum.get()
+            }
+            HeldRows::Memory(rows, count) => {
+                let sums: Vec<Place<f32>> = (0..SUMS).map(|_| zero()).collect();
+                Flow::for_each(Flow::range::<u32>(0, *count / SUMS), |four: Expr<u32>| {
+                    for (i, sum) in (0u32..).zip(&sums) {
+                        let row = four * SUMS + i;
+                        sum.set(sum.get() + f(row, rows.at(row)));
+                    }
+                });
+                Flow::for_each(Flow::range::<u32>(*count / SUMS * SUMS, *count), |row: Expr<u32>| {
+                    sums[0].set(sums[0].get() + f(row, rows.at(row)));
+                });
+                sums.iter().map(|sum| sum.get()).reduce(|a, b| a + b).expect("several sums")
+            }
+        }
     }
 
     /// Calls `f` for each row, with its number.
@@ -640,6 +666,8 @@ impl Device {
     const DELTA_CHUNKED: usize = 32;
     /// The most values of a key: a lane holds a column of a head's state.
     const DELTA_KEYS: usize = 1024;
+    /// The values of a key that chunks can have: [`prepare_chunks`] adds up eight at a time.
+    const DELTA_CHUNKED_KEYS: RangeInclusive<u32> = 8..=128;
 
     /// One Gated DeltaNet step over `d.n` tokens. `history` holds
     /// `conv_kernel - 1` rows of channels, `state` `value_heads * key_dim *
@@ -728,6 +756,8 @@ impl Device {
         let (alpha, beta) = (d.alpha.typed(gates)?, d.beta.typed(gates * shape.updates)?);
         let (a, dt_bias) = (d.a.typed(shape.value_heads)?, d.dt_bias.typed(shape.value_heads)?);
         let (states, results) = (state.typed(states)?, out.typed::<f32>(d.n * inner)?);
+        // (A state is read twice for a token, and changed twice.)
+        self.spend(&[4, d.n, inner, shape.key_dim])?;
         let lanes = self.info().subgroup_size;
         let processor = self.plan.share != Share::Runs;
         let chunked = !processor
@@ -735,7 +765,8 @@ impl Device {
             && d.n >= Device::DELTA_CHUNKED
             && lanes >= 4
             && key_dim.is_power_of_two()
-            && (lanes..=128).contains(&key_dim);
+            && key_dim >= lanes
+            && Device::DELTA_CHUNKED_KEYS.contains(&key_dim);
         let (kernel, columns) = if chunked {
             // Measured with 4096 tokens: long chunks spare an RX 9060 XT
             // waiting for memory, and take an M5 more registers than it has.

@@ -465,6 +465,7 @@ impl Qwen4ExpModel {
             hnorm,
             head,
         });
+        weights.check_unread(c.layers..c.blocks_total, |_, _| false)?;
         let routing: Routing = Routing {
             experts: c.experts.max(1),
             top_k: c.experts_used.max(1),

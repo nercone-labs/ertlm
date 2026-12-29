@@ -1,8 +1,12 @@
 //! `ertlm`: run, chat with, serve and benchmark GGUF models.
 
+// They end the program when nobody reads: see `Console`.
+#![deny(clippy::print_stderr, clippy::print_stdout)]
+
 mod bench;
 
-use std::io::{BufRead, Write};
+use std::borrow::Cow;
+use std::io::{BufRead, IsTerminal, Write};
 use std::net::IpAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -78,7 +82,7 @@ enum Command {
         /// The model name clients see; the file name by default.
         #[arg(long)]
         model_id: Option<String>,
-        /// An API key clients must send (repeatable). Also read, comma-separated, from ERTLM_API_KEYS.
+        /// An API key clients must send (repeatable). Better given comma-separated in ERTLM_API_KEYS: other users of the machine can read a program's arguments.
         #[arg(long = "api-key")]
         api_keys: Vec<String>,
         /// The most generations accepted at once, running or waiting; more get 429.
@@ -96,6 +100,9 @@ enum Command {
         /// Seconds a request's body has to arrive; a slower one is answered 408 (0: no limit).
         #[arg(long, default_value_t = ServerOptions::DEFAULT_BODY_TIMEOUT)]
         body_timeout: f64,
+        /// Seconds a client has to take each piece (up to 64 KiB) of an answer that waits for it; it then counts as gone (0: no limit).
+        #[arg(long, default_value_t = ServerOptions::DEFAULT_WRITE_TIMEOUT)]
+        write_timeout: f64,
         /// Do not serve the web interface at `/`.
         #[arg(long)]
         no_ui: bool,
@@ -219,21 +226,52 @@ struct ChatArgs {
     show_thinking: bool,
 }
 
-/// Text on the standard output, which may close before the text ends
-/// (`ertlm run … | head`).
+/// Text on the standard output and the standard error, which may close before
+/// the text ends (`ertlm run … | head`).
+///
+/// Models and their files are not trusted to control a terminal (its title,
+/// its clipboard, what it showed before): there control characters are shown
+/// as what they are. Files and other programs get the text as it is.
 struct Console;
 
 impl Console {
+    /// What of the control characters text is made of.
+    const LAYOUT: &'static [char] = &['\n', '\t'];
+
     /// Whether the text arrived.
     fn show(text: &str) -> bool {
-        let mut out = std::io::stdout().lock();
-        out.write_all(text.as_bytes()).and_then(|()| out.flush()).is_ok()
+        Console::write(std::io::stdout().lock(), text).is_ok()
     }
 
     /// Text on the standard error, for whoever still reads it.
     fn note(text: &str) {
-        let mut out = std::io::stderr().lock();
-        let _ = out.write_all(text.as_bytes()).and_then(|()| out.flush());
+        let _ = Console::write(std::io::stderr().lock(), text);
+    }
+
+    fn write(mut out: impl Write + IsTerminal, text: &str) -> std::io::Result<()> {
+        let text: Cow<'_, str> =
+            if out.is_terminal() { Console::visible(text, Console::LAYOUT) } else { Cow::Borrowed(text) };
+        out.write_all(text.as_bytes())?;
+        out.flush()
+    }
+
+    /// `text` with its control characters (C0, DEL and C1) but those of `kept`
+    /// written out, as `\u{1b}`. Each by itself, so that text may come in pieces.
+    fn visible<'a>(text: &'a str, kept: &[char]) -> Cow<'a, str> {
+        let hidden = |c: char| c.is_control() && !kept.contains(&c);
+        if !text.contains(hidden) {
+            return Cow::Borrowed(text);
+        }
+        let mut out: String = String::with_capacity(text.len() + 16);
+        for c in text.chars() {
+            if hidden(c) { out.extend(c.escape_default()) } else { out.push(c) }
+        }
+        Cow::Owned(out)
+    }
+
+    /// A name from a model file, on one line.
+    fn name(text: &str) -> Cow<'_, str> {
+        Console::visible(text, &[])
     }
 }
 
@@ -330,12 +368,12 @@ impl ModelArgs {
             options.prefix_cache = 0;
             options.draft_tokens = 0;
             let draft = Engine::load(&options)?;
-            eprintln!(
-                "drafting with {} on {} (up to {} tokens)",
-                draft.info().name.as_deref().unwrap_or("model"),
+            Console::note(&format!(
+                "drafting with {} on {} (up to {} tokens)\n",
+                Console::name(draft.info().name.as_deref().unwrap_or("model")),
                 draft.device(),
                 self.draft
-            );
+            ));
             Some(draft)
         } else {
             None
@@ -345,18 +383,23 @@ impl ModelArgs {
             engine = engine.with_draft_model(draft)?;
         }
         for device in engine.skipped_devices() {
-            eprintln!("warning: did not open {device}");
+            Console::note(&format!("warning: did not open {device}\n"));
+        }
+        if let Some(trained) = engine.exceeded_context() {
+            Console::note(&format!(
+                "warning: the model was trained for {trained} tokens; answers get worse beyond them (docs/cli.md, Longer contexts)\n"
+            ));
         }
         let info = engine.info();
-        eprintln!(
-            "loaded {} ({}, {:.2} GiB) on {} in {:.1}s; context {}",
-            info.name.as_deref().unwrap_or("model"),
+        Console::note(&format!(
+            "loaded {} ({}, {:.2} GiB) on {} in {:.1}s; context {}\n",
+            Console::name(info.name.as_deref().unwrap_or("model")),
             info.architecture,
             info.tensor_bytes as f64 / (1u64 << 30) as f64,
             engine.device(),
             started.elapsed().as_secs_f64(),
             engine.context_length()
-        );
+        ));
         Ok(engine)
     }
 }
@@ -430,13 +473,26 @@ impl Cli {
                 let stdin = std::io::stdin();
                 loop {
                     Console::note("> ");
-                    let mut line: String = String::new();
-                    if stdin.lock().read_line(&mut line)? == 0 || line.trim().is_empty() {
+                    let mut line: Vec<u8> = Vec::new();
+                    stdin.lock().read_until(b'\n', &mut line)?;
+                    let Ok(line) = String::from_utf8(line) else {
+                        Console::note("error: the message is not valid UTF-8\n");
+                        continue;
+                    };
+                    if line.trim().is_empty() {
                         return Ok(());
                     }
                     conversation.messages.push(Message::text(Role::User, line.trim_end()));
-                    let reply: Message = Cli::answer(&engine, &conversation, &chat, &sampler)?;
-                    conversation.messages.push(reply);
+                    match Cli::answer(&engine, &conversation, &chat, &sampler) {
+                        Ok(reply) => conversation.messages.push(reply),
+                        // (Of a device that failed nothing more can be asked.)
+                        Err(failure) if engine.failure().is_some() => return Err(failure),
+                        // The conversation goes on without the message, which may be too long for it.
+                        Err(Failure(message)) => {
+                            Console::note(&format!("error: {message}\n"));
+                            conversation.messages.pop();
+                        }
+                    }
                 }
             }
             Command::Serve {
@@ -451,6 +507,7 @@ impl Cli {
                 allowed_origins,
                 heartbeat,
                 body_timeout,
+                write_timeout,
                 no_ui,
             } => {
                 // A variable that is set names the keys: one that names
@@ -483,9 +540,12 @@ impl Cli {
                 options.allowed_origins = allowed_origins;
                 options.heartbeat = heartbeat;
                 options.body_timeout = body_timeout;
+                options.write_timeout = write_timeout;
                 options.web_ui = !no_ui;
                 if !host.is_loopback() && options.api_keys.is_empty() {
-                    eprintln!("warning: serving on {host} without an API key; anyone who can reach it can use it");
+                    Console::note(&format!(
+                        "warning: serving on {host} without an API key; anyone who can reach it can use it\n"
+                    ));
                 }
                 options.validate().map_err(Failure)?;
                 APIServer::check_port(&options, port)?;
@@ -499,12 +559,12 @@ impl Cli {
                     let handle = server.serve(&[soyokaze::Port::TCP(port)]).await?;
                     // The port that was bound (port 0 asks for any).
                     let bound: u16 = handle.address().map_or(port, |address| address.port());
-                    eprintln!(
-                        "serving on http://{}:{bound}/",
+                    Console::note(&format!(
+                        "serving on http://{}:{bound}/\n",
                         if host.is_ipv6() { format!("[{host}]") } else { host.to_string() }
-                    );
+                    ));
                     Cli::stop_signal().await?;
-                    eprintln!("shutting down (a second signal stops at once)");
+                    Console::note("shutting down (a second signal stops at once)\n");
                     // Answers nobody will wait for are not generated.
                     generations.cancel();
                     // Generations stop between two steps; one in a step that takes longer
@@ -565,18 +625,25 @@ impl Cli {
 
     fn write_info(split: &GGUFSplit, tensors: bool, out: &mut impl std::io::Write) -> std::io::Result<()> {
         for (key, value) in split.metadata() {
+            let name: Cow<'_, str> = Console::name(key);
             if key.starts_with("tokenizer.ggml.") && value.as_array().is_some() {
-                writeln!(out, "{key} = [{} entries]", value.as_array().map(|a| a.len()).unwrap_or(0))?;
+                writeln!(out, "{name} = [{} entries]", value.as_array().map(|a| a.len()).unwrap_or(0))?;
             } else if key == "tokenizer.chat_template" {
-                writeln!(out, "{key} = <{} bytes>", value.as_str().map(str::len).unwrap_or(0))?;
+                writeln!(out, "{name} = <{} bytes>", value.as_str().map(str::len).unwrap_or(0))?;
             } else {
-                writeln!(out, "{key} = {value}")?;
+                writeln!(out, "{name} = {value}")?;
             }
         }
         let count: usize = split.tensors().count();
         if tensors {
             for t in split.tensors() {
-                writeln!(out, "{:48} {:8} {:?}", t.info.name, t.info.element_type.name(), t.info.dimensions)?;
+                writeln!(
+                    out,
+                    "{:48} {:8} {:?}",
+                    Console::name(&t.info.name),
+                    t.info.element_type.name(),
+                    t.info.dimensions
+                )?;
             }
         }
         writeln!(
@@ -697,8 +764,38 @@ fn main() -> ExitCode {
     match Cli::parse().run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(Failure(message)) => {
-            eprintln!("error: {message}");
+            Console::note(&format!("error: {message}\n"));
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Console;
+
+    #[test]
+    fn a_terminal_is_shown_control_characters_as_text() {
+        // ISO/IEC 6429: C0 (with ESC, which begins sequences), DEL, and C1 (with CSI and OSC as one character).
+        for code in (0..0x20).chain(0x7f..0xa0) {
+            let c: char = char::from_u32(code).unwrap();
+            let text: String = format!("a{c}b");
+            let shown = Console::visible(&text, Console::LAYOUT);
+            if c == '\n' || c == '\t' {
+                assert_eq!(shown, text);
+            } else {
+                assert!(shown.len() > 3 && !shown.contains(char::is_control), "{shown:?}");
+            }
+            // A name stays on its line, too.
+            assert!(!Console::name(&text).contains(char::is_control));
+        }
+        for text in ["", "plain", "é 日本語 🙂", "a\u{a0}b", "C:\\x \"y\""] {
+            assert_eq!(Console::name(text), text);
+        }
+        // In pieces as in one.
+        let sequence: &str = "x\u{1b}]52;c;aGk=\u{7}y";
+        let pieces: String =
+            sequence.chars().map(|c| Console::visible(&c.to_string(), Console::LAYOUT).into_owned()).collect();
+        assert_eq!(pieces, Console::visible(sequence, Console::LAYOUT));
     }
 }

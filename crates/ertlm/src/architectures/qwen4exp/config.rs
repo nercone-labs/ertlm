@@ -9,8 +9,10 @@ use crate::weights::Weights;
 /// The shape of a `qwen4exp` model, read from GGUF metadata.
 #[derive(Clone, Debug)]
 pub struct Qwen4ExpConfig {
-    /// Layers of the main model (the multi-token-prediction layers excluded).
+    /// Layers of the main model, and the blocks of the file with the
+    /// multi-token-prediction layers after them.
     pub layers: usize,
+    pub blocks_total: usize,
     pub hidden: usize,
     pub vocabulary: usize,
     pub context_length: usize,
@@ -118,7 +120,10 @@ impl Qwen4ExpConfig {
         }
         // Multi-axis rope: for text every axis holds the token's position, so
         // the sections only have to cover the rotated pairs.
-        if let Some(sections) = w.integers("rope.dimension_sections") {
+        if w.get("rope.dimension_sections").is_some() {
+            let sections: Vec<i64> = w
+                .integers("rope.dimension_sections")
+                .ok_or_else(|| invalid("rope.dimension_sections is not a list of integers".into()))?;
             // (A sum that does not fit is no number of pairs either.)
             let pairs: Option<i64> = sections.iter().try_fold(0i64, |sum, s| sum.checked_add(*s));
             if sections.iter().any(|s| *s < 0) || pairs != Some((rope_dimensions / 2) as i64) {
@@ -202,6 +207,7 @@ impl Qwen4ExpConfig {
             w.split().tensor("token_embd.weight").ok_or_else(|| invalid("missing token_embd.weight".into()))?.info;
         let config: Qwen4ExpConfig = Qwen4ExpConfig {
             layers,
+            blocks_total,
             hidden: w.usize("embedding_length")?,
             vocabulary: embedding.rows() as usize,
             context_length: w.usize("context_length")?,
@@ -264,6 +270,12 @@ impl Qwen4ExpConfig {
         }
         if self.streams * self.hidden > Qwen4ExpConfig::MAX_DIMENSION {
             return Err(EngineError::Invalid(format!("{} streams of {}", self.streams, self.hidden)));
+        }
+        // (Each tap is a part of the kernel that computes the convolution.)
+        if let Some((_, n)) = &self.ngram
+            && n.conv_kernel > DeltaNetShape::MAX_TAPS
+        {
+            return Err(EngineError::Invalid(format!("an n-gram convolution of {} taps", n.conv_kernel)));
         }
         if self.indexer_top_k > Qwen4ExpConfig::MAX_DIMENSION || self.rope_dimensions > self.indexer_dim {
             return Err(EngineError::Invalid(format!(

@@ -575,12 +575,21 @@ async fn a_401_says_how_to_authenticate_and_a_405_which_methods_the_path_takes()
     let server: APIServer = APIServer::new(Fixture::engine(), options).unwrap();
     // RFC 9110 section 15.5.2: a 401 MUST carry a WWW-Authenticate field with
     // at least one challenge; RFC 6750 section 3: for a bearer token, of the
-    // scheme "Bearer".
-    for headers in [&[][..], &[("authorization", "Bearer wrong")][..]] {
+    // scheme "Bearer" with at least one parameter. Section 3.1: the error
+    // "invalid_token" for a token that is refused, and none for a request
+    // without one or that authenticates in another way.
+    for (headers, refused) in [
+        (&[][..], false),
+        (&[("authorization", "Bearer wrong")][..], true),
+        (&[("authorization", "Basic wrong")][..], false),
+        (&[("x-api-key", "wrong")][..], false),
+    ] {
         let (status, fields, _) = Fixture::ask(&server, Method::GET, "/v1/models", headers, None).await;
         assert_eq!(status, 401);
         let challenge: &str = fields.get("www-authenticate").expect("a 401 carries a challenge");
-        assert!(challenge.split([' ', ',']).next().unwrap().eq_ignore_ascii_case("bearer"), "{challenge}");
+        let (scheme, parameters) = challenge.split_once(' ').expect("a challenge with a parameter");
+        assert!(scheme.eq_ignore_ascii_case("bearer") && parameters.contains("realm=\""), "{challenge}");
+        assert_eq!(parameters.contains("error=\"invalid_token\""), refused, "{challenge}");
     }
     // RFC 9110 section 15.5.6: a 405 MUST carry an Allow field that lists the
     // methods the resource supports.
@@ -654,9 +663,11 @@ fn options_that_cannot_be_served_are_refused() {
     }
     for seconds in [-1.0, f64::NAN, f64::INFINITY] {
         assert!(with(&|o| o.body_timeout = seconds).is_err(), "{seconds}");
+        assert!(with(&|o| o.write_timeout = seconds).is_err(), "{seconds}");
     }
     for seconds in [0.0, 0.001, 60.0, 1e300] {
         assert!(with(&|o| o.body_timeout = seconds).is_ok(), "{seconds}");
+        assert!(with(&|o| o.write_timeout = seconds).is_ok(), "{seconds}");
     }
     assert!(with(&|o| o.max_pending = 0).is_err());
     // What no request's Host could be, and no browser's Origin, would
@@ -1301,25 +1312,34 @@ async fn a_body_that_does_not_arrive_in_time_is_answered_408_and_gives_its_place
         APIServer::new(Fixture::engine(), options).unwrap().serve(&[Port::TCP(0)]).await.unwrap();
     let port: u16 = handle.address().unwrap().port();
     let base: String = format!("http://127.0.0.1:{port}");
-    for path in ["/api/v1/generate", "/api/v1/tokenize", "/v1/chat/completions"] {
-        // A request that sends the start of a long body and no more.
+    for (path, length) in [
+        ("/api/v1/generate", 200_000),
+        ("/api/v1/tokenize", 200_000),
+        ("/v1/chat/completions", 200_000),
+        ("/v1/chat/completions", 100),
+        ("/api/v1/tokenize", 18),
+    ] {
+        // A request that sends the start of its body and no more.
         let mut slow = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
         let head: String = format!(
             "POST {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\n\
-             Content-Length: 200000\r\n\r\n"
+             Content-Length: {length}\r\n\r\n"
         );
         let started: Instant = Instant::now();
         slow.write_all(head.as_bytes()).await.unwrap();
         slow.write_all(b"{\"text\": \"aaaaaaa").await.unwrap();
         // RFC 9110 section 15.5.9: 408, the server did not receive a complete
         // request in the time it was prepared to wait; the connection is
-        // then closed (nothing that follows could be told from the body).
+        // then closed (nothing that follows could be told from the body),
+        // and the answer says so.
         let mut answer: Vec<u8> = Vec::new();
         tokio::time::timeout(Duration::from_secs(30), slow.read_to_end(&mut answer)).await.unwrap().unwrap();
         let answer: String = String::from_utf8_lossy(&answer).into_owned();
         assert!(answer.starts_with("HTTP/1.1 408 "), "{path}: {}", &answer[..answer.len().min(200)]);
         assert!(started.elapsed() >= Duration::from_millis(400), "{path}: {:?}", started.elapsed());
-        let body: &str = answer.split("\r\n\r\n").nth(1).unwrap_or("");
+        assert!(started.elapsed() < Duration::from_secs(20), "{path}: {:?}", started.elapsed());
+        let (head, body) = answer.split_once("\r\n\r\n").unwrap();
+        assert!(head.to_ascii_lowercase().contains("\r\nconnection: close"), "{path}: {head}");
         assert!(body.contains("did not arrive"), "{path}: {body}");
         // The place it held is free.
         let deadline: Instant = Instant::now() + Duration::from_secs(30);
@@ -1357,6 +1377,8 @@ async fn a_refusal_reaches_a_client_that_is_still_sending_its_request() {
         ("POST", "/v1/chat/completions", "wrong", 401),
         ("POST", "/v1/nothing/here", "secret", 404),
         ("PUT", "/api/v1/generate", "secret", 405),
+        // Nor is a body lost on it that the request had no need of.
+        ("GET", "/api/v1/model", "secret", 200),
     ] {
         let mut client = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
         let head: String = format!(
@@ -1990,4 +2012,87 @@ async fn parameters_that_promise_what_is_not_done_are_refused() {
         let (got, _, text) = Fixture::ask(&server, Method::POST, path, &headers, Some(body)).await;
         assert_eq!(got, status, "{path} {field}: {text}");
     }
+}
+
+/// The whole answer to a stream of `POST /v1/completions` whose client reads nothing for `pause`, with
+/// events that are far more than a connection holds.
+async fn answer_after_a_pause(write_timeout: f64, pause: std::time::Duration) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let mut options: ServerOptions = ServerOptions::new("m".repeat(40_000));
+    options.write_timeout = write_timeout;
+    let server: APIServer = APIServer::new(Fixture::engine(), options).unwrap();
+    let pending = server.pending();
+    let handle: ServerHandle = server.serve(&[Port::TCP(0)]).await.unwrap();
+    let port: u16 = handle.address().unwrap().port();
+    let body: String = json!({"prompt": "hello", "max_tokens": 480, "stream": true, "temperature": 0}).to_string();
+    let head: String = format!(
+        "POST /v1/completions HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n",
+        body.len()
+    );
+    let mut client = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    client.write_all(format!("{head}{body}").as_bytes()).await.unwrap();
+    tokio::time::sleep(pause).await;
+    if write_timeout > 0.0 && pause.as_secs_f64() > write_timeout {
+        // Its place is free, though it still holds its connection open.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while pending.load(std::sync::atomic::Ordering::Acquire) > 0 {
+            assert!(std::time::Instant::now() < deadline, "the place was not given back");
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    }
+    let mut answer: Vec<u8> = Vec::new();
+    // (A reset connection is an end, too.)
+    let _ = client.read_to_end(&mut answer).await;
+    handle.close(Some(1.0)).await;
+    String::from_utf8_lossy(&answer).into_owned()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_that_takes_nothing_for_too_long_is_let_go() {
+    use std::time::Duration;
+
+    let ended = |answer: &str| answer.contains("data: [DONE]") && answer.ends_with("\r\n0\r\n\r\n");
+    let pause: Duration = Duration::from_secs(2);
+    let (cut, whole, unlimited) = tokio::join!(
+        answer_after_a_pause(0.5, pause),
+        answer_after_a_pause(60.0, pause),
+        answer_after_a_pause(0.0, pause)
+    );
+    // RFC 9112 section 7.1: a chunked body without its last chunk is incomplete.
+    assert!(!ended(&cut) && !cut.ends_with("\r\n0\r\n\r\n"));
+    assert!(ended(&whole) && ended(&unlimited));
+}
+
+#[test]
+fn consecutive_messages_of_one_role_are_one_turn() {
+    use ertlm_chat::{Message, Role};
+    use ertlm_server::anthropic::Anthropic;
+
+    // The Messages API: "consecutive user or assistant turns in your request will be combined into a
+    // single turn".
+    let turns = |messages: Value| -> Vec<Message> {
+        Anthropic::count_request(json!({"messages": messages}).as_object().unwrap()).unwrap().messages
+    };
+    let result = |id: &str| json!({"type": "tool_result", "tool_use_id": id, "content": id});
+    let read = turns(json!([
+        {"role": "user", "content": "one"},
+        {"role": "user", "content": [{"type": "text", "text": "two"}]},
+        {"role": "assistant", "content": [{"type": "thinking", "thinking": "hm", "signature": ""}, {"type": "text", "text": "three"}]},
+        {"role": "assistant", "content": [{"type": "tool_use", "id": "a", "name": "f", "input": {}}]},
+        {"role": "assistant", "content": [{"type": "tool_use", "id": "b", "name": "f", "input": {}}]},
+        {"role": "user", "content": [result("a")]},
+        {"role": "user", "content": [result("b"), {"type": "text", "text": "four"}]},
+        {"role": "user", "content": "five"},
+    ]));
+    assert_eq!(
+        read.iter().map(|m| m.role).collect::<Vec<Role>>(),
+        [Role::User, Role::Assistant, Role::Tool, Role::Tool, Role::User]
+    );
+    // Texts of two messages are not run together into one word.
+    assert_eq!(read[0].joined_text().split_whitespace().collect::<Vec<&str>>(), ["one", "two"]);
+    assert_eq!((read[1].joined_text().as_str(), read[1].reasoning.as_deref()), ("three", Some("hm")));
+    assert_eq!(read[1].tool_calls.iter().map(|call| call.id.as_str()).collect::<Vec<&str>>(), ["a", "b"]);
+    assert_eq!(read[2].tool_call_id.as_deref(), Some("a"));
+    assert_eq!(read[4].joined_text().split_whitespace().collect::<Vec<&str>>(), ["four", "five"]);
 }

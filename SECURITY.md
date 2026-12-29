@@ -51,7 +51,8 @@ request; a request that bypasses API keys; a web page that gets a browser to
 use a server without API keys (a request from another origin, or to a host
 name the page pointed at the server); prompt injection through special
 tokens in user or tool text; output of a model that runs as code in the web interface,
-or leaves the sandbox of its preview; a client that learns of the prompts of another API key;
+or leaves the sandbox of its preview; output of a model, or a name in a model file, that controls the
+terminal `ertlm` runs in; a client that learns of the prompts of another API key;
 a request that exhausts memory or holds the
 engine beyond the documented limits; an out-of-bounds GPU access reachable
 from the safe API.

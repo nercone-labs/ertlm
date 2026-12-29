@@ -120,3 +120,36 @@ fn a_block_of_subnormal_values_is_encoded_by_the_definition() {
         }
     }
 }
+
+#[test]
+fn a_value_that_is_no_number_is_not_read_back_as_one() {
+    let types: [GGMLType; 7] =
+        [GGMLType::F32, GGMLType::F16, GGMLType::BF16, GGMLType::Q8_0, GGMLType::Q8_1, GGMLType::Q8_K, GGMLType::Q4_0];
+    for t in types {
+        let block: usize = t.layout().elements;
+        let n: usize = 3 * block.max(32);
+        let plain: Vec<f32> = (0..n).map(|i| (i as f32 * 0.7).sin()).collect();
+        let encode = |x: &[f32]| -> Vec<f32> {
+            let mut bytes: Vec<u8> = vec![0; n / block * t.layout().bytes];
+            t.quantize(x, &mut bytes).unwrap();
+            let mut back: Vec<f32> = vec![0.0; n];
+            t.dequantize(&bytes, &mut back).unwrap();
+            back
+        };
+        let expected: Vec<f32> = encode(&plain);
+        assert!(expected.iter().all(|v| v.is_finite()), "{t}");
+        for bad in [f32::NAN, -f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            for at in 0..n {
+                let mut x: Vec<f32> = plain.clone();
+                x[at] = bad;
+                let back: Vec<f32> = encode(&x);
+                assert!(!back[at].is_finite(), "{t}: {bad} at {at} became {}", back[at]);
+                // The other blocks are what they were.
+                for (i, (got, want)) in back.iter().zip(&expected).enumerate().filter(|(i, _)| i / block != at / block)
+                {
+                    assert_eq!(got, want, "{t}: value {i} with {bad} at {at}");
+                }
+            }
+        }
+    }
+}

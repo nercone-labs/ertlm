@@ -79,7 +79,7 @@ impl ExpertMatrices {
 }
 
 impl Routing {
-    /// Check the sizes against each other.
+    /// Check the sizes against each other, and that the values are numbers.
     pub fn validate(&self) -> Result<(), ComputeError> {
         if self.experts == 0 || self.top_k == 0 || self.top_k > self.experts {
             return Err(ComputeError::Invalid(format!("{} of {} experts per token", self.top_k, self.experts)));
@@ -88,6 +88,14 @@ impl Routing {
             && bias.len() != self.experts
         {
             return Err(ComputeError::Invalid(format!("{} expert biases for {} experts", bias.len(), self.experts)));
+        }
+        let limit = match self.gate {
+            ExpertGate::SwiGLU { limit } => limit,
+            ExpertGate::ClampedSquare => None,
+        };
+        let bias = self.bias.iter().flatten().copied();
+        if !bias.chain(limit).chain(self.normalize_epsilon).chain([self.scale]).all(f32::is_finite) {
+            return Err(ComputeError::Invalid("an expert bias, limit or scale that is not finite".into()));
         }
         Ok(())
     }
@@ -237,6 +245,17 @@ mod tests {
         assert!(rule.routes(&workers, &[0.0; 2], 1, Some(&[2])).is_err());
         assert!(rule.routes(&workers, &[0.0; 2], 1, Some(&[])).is_err());
         assert!(rule.routes(&workers, &[], 0, None).unwrap().is_empty());
+        // A bias that is no number would choose experts by chance.
+        for bad in [f32::NAN, f32::INFINITY] {
+            rule.bias = Some(vec![0.0, bad]);
+            assert!(rule.validate().is_err());
+            (rule.bias, rule.scale) = (None, bad);
+            assert!(rule.validate().is_err());
+            (rule.scale, rule.gate) = (1.0, ExpertGate::SwiGLU { limit: Some(bad) });
+            assert!(rule.validate().is_err());
+            rule.gate = ExpertGate::SwiGLU { limit: None };
+            assert!(rule.validate().is_ok());
+        }
         rule.top_k = 0;
         assert!(rule.routes(&workers, &[0.0; 2], 1, None).is_err());
         rule.experts = 0;

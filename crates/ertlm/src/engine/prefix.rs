@@ -16,11 +16,18 @@ use crate::model::Sequence;
 /// longer prompt keep the first prediction with the prompt state.
 pub(super) const ENDPOINT: usize = 32;
 const MIN_SHARED: usize = 128;
+/// The fewest tokens that a checkpoint at the last message saves the next
+/// turn of a chat: it costs a pass of its own, which is worth it where the
+/// tokens would take the next turn much longer.
+const MIN_TURN: usize = 512;
 const ALIGN: usize = 64;
 
 pub(super) struct PrefixCache {
     entries: Vec<Entry>,
     limit: usize,
+    /// Whether the next prompt of a chat leaves out what the last one ended with, as the
+    /// chats so far show.
+    drops_headers: bool,
 }
 
 enum Kind {
@@ -28,6 +35,8 @@ enum Kind {
     Prefix,
     /// A likely branch inside a long prompt.
     Shared,
+    /// Where the last message of a chat begins, whose text the model is to write.
+    Turn,
     /// State just after the last prompt token, before any sampling.
     Prompt(Prediction),
 }
@@ -49,7 +58,29 @@ pub(super) struct Ready {
 struct Hit {
     state: Option<Box<dyn Sequence>>,
     next: Option<Prediction>,
-    split: usize,
+    /// Where to keep a [`Kind::Shared`] and a [`Kind::Turn`] (0: nowhere).
+    splits: [usize; 2],
+}
+
+/// What [`Engine::prefill`] runs.
+pub(super) struct Prefill<'a> {
+    pub(super) request: &'a GenerationRequest,
+    pub(super) tokens: &'a [u32],
+    /// See [`Prediction`].
+    pub(super) greedy: bool,
+    /// Whether to look into the prefix cache, and to fill it.
+    pub(super) caching: bool,
+}
+
+/// How far the attempts at a prompt came.
+struct Progress {
+    /// The tokens of the last pass begun.
+    pass: usize,
+    /// The tokens the last attempt was done with.
+    reached: usize,
+    /// The tokens that were there before. What an attempt computed itself is
+    /// not reused, though a later one may find it in the cache.
+    cached: usize,
 }
 
 impl Prediction {
@@ -70,7 +101,7 @@ impl Prediction {
 
 impl PrefixCache {
     pub(super) fn new(limit: usize) -> Self {
-        Self { entries: Vec::new(), limit }
+        Self { entries: Vec::new(), limit, drops_headers: false }
     }
 
     pub(super) fn clear(&mut self) {
@@ -94,6 +125,7 @@ impl PrefixCache {
                 index = Some(i);
             }
         }
+        self.learn(scope, prompt, best, marker);
         let mut hit = Hit::default();
         if let Some(i) = index {
             let entry = &self.entries[i];
@@ -107,8 +139,10 @@ impl PrefixCache {
             // Only successful reads refresh the recency order.
             self.entries[i..].rotate_left(1);
         }
-        if self.limit >= 3 && prompt.len() - best > MIN_SHARED {
-            hit.split = Self::branch(prompt, best, common, marker);
+        if self.limit >= 3 {
+            let branch = Self::branch(prompt, best, common, marker);
+            let turn = if self.drops_headers { Self::turn(prompt, best.max(branch), marker) } else { 0 };
+            hit.splits = [branch, turn];
         }
         Ok(hit)
     }
@@ -123,6 +157,32 @@ impl PrefixCache {
         });
         let split = message.filter(|&i| i >= MIN_SHARED).unwrap_or(common) / ALIGN * ALIGN;
         if split.saturating_sub(best) >= MIN_SHARED { split } else { 0 }
+    }
+
+    /// Whether this prompt, whose first `best` tokens are kept, goes on from a chat's last one or
+    /// leaves out its end, the header of the answer. Some templates open the model's reasoning
+    /// there and leave it out of earlier answers.
+    fn learn(&mut self, scope: u64, prompt: &[u32], best: usize, marker: Option<u32>) {
+        let Some(last) = Self::last_message(prompt, marker) else { return };
+        let ends = self.entries.iter().filter(|e| e.scope == scope && !matches!(e.kind, Kind::Shared | Kind::Turn));
+        // The last header of the chat so far. (With no later message than that the prompt is the same again.)
+        let headers = ends.filter_map(|entry| {
+            let header = Self::last_message(&entry.tokens, marker).filter(|&at| at < last)?;
+            prompt.starts_with(&entry.tokens[..=header]).then_some(header)
+        });
+        if let Some(header) = headers.max() {
+            self.drops_headers = best <= header;
+        }
+    }
+
+    fn last_message(tokens: &[u32], marker: Option<u32>) -> Option<usize> {
+        marker.and_then(|id| tokens.iter().rposition(|&token| token == id))
+    }
+
+    /// The beginning of the last message. The next prompt of a chat repeats all that is before it.
+    fn turn(prompt: &[u32], best: usize, marker: Option<u32>) -> usize {
+        let split = Self::last_message(prompt, marker).unwrap_or(0) / ALIGN * ALIGN;
+        if split.saturating_sub(best) >= MIN_TURN { split } else { 0 }
     }
 
     /// The oldest entry is first. When it is a shared root of this very
@@ -199,8 +259,7 @@ impl Engine {
     /// too, then in passes half as long each time.
     pub(super) fn prefill(
         &self,
-        request: &GenerationRequest,
-        greedy: bool,
+        prompt: &Prefill<'_>,
         usage: &mut Usage,
         tell: &mut dyn FnMut(GenerationEvent<'_>) -> bool,
     ) -> Result<Option<Ready>, EngineError> {
@@ -210,14 +269,11 @@ impl Engine {
         // Once: each attempt keeps sequences itself, and dropping those again
         // and again would never come to shorter passes.
         let mut forgot = false;
-        // What an attempt computed itself is not reused, though a later one
-        // may find it in the cache.
-        let mut cached = usize::MAX;
+        let mut progress = Progress { pass: 0, reached: 0, cached: usize::MAX };
         loop {
-            let (mut pass, mut reached) = (0, 0);
-            let result = self.prefill_once(request, greedy, limit, usage, [&mut pass, &mut reached], tell);
-            cached = cached.min(usage.cached_tokens);
-            usage.cached_tokens = cached;
+            (progress.pass, progress.reached) = (0, 0);
+            let result = self.prefill_once(prompt, limit, usage, &mut progress, tell);
+            let Progress { pass, reached, cached } = progress;
             usage.processed_tokens = reached.saturating_sub(cached);
             match result {
                 Err(EngineError::OutOfMemory(_)) if !forgot && self.forget_cached() => forgot = true,
@@ -244,7 +300,7 @@ impl Engine {
     }
 
     /// Drop every cached sequence. Whether there were any.
-    fn forget_cached(&self) -> bool {
+    pub(super) fn forget_cached(&self) -> bool {
         let _turn = self.steps.lock();
         let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
         let any = !cache.entries.is_empty();
@@ -252,19 +308,17 @@ impl Engine {
         any
     }
 
-    /// Run the prompt in passes of at most `limit` tokens. `pass` is the
-    /// length of the last one begun, and `reached` the tokens that are done. Never publishes an uncommitted chunk.
+    /// Run the prompt in passes of at most `limit` tokens. Never publishes an uncommitted chunk.
     fn prefill_once(
         &self,
-        request: &GenerationRequest,
-        greedy: bool,
+        &Prefill { request, tokens: prompt, greedy, caching }: &Prefill<'_>,
         limit: usize,
         usage: &mut Usage,
-        [pass, reached]: [&mut usize; 2],
+        progress: &mut Progress,
         tell: &mut dyn FnMut(GenerationEvent<'_>) -> bool,
     ) -> Result<Option<Ready>, EngineError> {
-        let (prompt, scope) = (&request.prompt[..], request.cache_scope);
-        let hit = if self.caching {
+        let scope = request.cache_scope;
+        let hit = if caching {
             let _turn = self.steps.lock_timed(&mut usage.waiting_seconds);
             if request.cancelled() {
                 return Ok(None);
@@ -285,9 +339,11 @@ impl Engine {
                 fresh
             }
         };
-        let mut pos = sequence.len();
-        usage.cached_tokens = pos;
-        *reached = pos;
+        let start = sequence.len();
+        let mut pos = start;
+        progress.reached = pos;
+        progress.cached = progress.cached.min(pos);
+        usage.cached_tokens = progress.cached;
         // What the prompt has come to, told between the turns: whoever is told may
         // take long.
         let mut told = |usage: &mut Usage, processed: usize| {
@@ -303,51 +359,63 @@ impl Engine {
             return Ok(Some(Ready { sequence, logits }));
         }
 
-        let short = self.caching && prompt.len() < ENDPOINT;
+        let [branch, turn_start] = hit.splits;
+        let short = caching && prompt.len() < ENDPOINT;
         let body = prompt.len() - usize::from(short);
         loop {
             let turn = self.steps.lock_timed(&mut usage.waiting_seconds);
             if request.cancelled() {
-                if self.caching && pos > usage.cached_tokens {
+                if caching && pos > start {
                     self.checkpoint(scope, &prompt[..pos], sequence.as_ref(), Kind::Prefix);
                 }
                 return Ok(None);
             }
             let end = if pos == body {
                 // Short prompts still share all but their last token.
-                if pos > usage.cached_tokens {
+                if pos > start {
                     self.checkpoint(scope, &prompt[..pos], sequence.as_ref(), Kind::Prefix);
                 }
                 prompt.len()
             } else {
-                let size = if self.chunk_set { self.prefill_chunk } else { sequence.pass_tokens(self.prefill_chunk) };
-                let stop = if hit.split > pos { hit.split } else { body };
+                // Long passes make other requests wait for each of their tokens.
+                let alone = self.running.load(Ordering::Relaxed) <= 1;
+                let size = if alone && !self.chunk_set {
+                    sequence.pass_tokens(self.prefill_chunk)
+                } else {
+                    self.prefill_chunk
+                };
+                let stop = hit.splits.into_iter().find(|&split| split > pos).unwrap_or(body);
                 pos + Self::pass_length(stop - pos, size).min(limit)
             };
             let chunk = &prompt[pos..end];
-            *pass = chunk.len();
+            progress.pass = chunk.len();
             if end == prompt.len() {
                 let logits = Prediction::forward(sequence.as_mut(), chunk, greedy)?;
                 if !logits.fits(self.info().vocabulary_size) {
                     return Err(EngineError::Invalid("the model returned an invalid prompt prediction".into()));
                 }
-                if self.caching
+                // (Whoever finds the beginning of the last message has little left to run.)
+                let is_near = turn_start > 0 && prompt.len() - turn_start < MIN_SHARED;
+                if caching
                     && !short
+                    && !is_near
                     && logits.reusable(greedy)
                     && let Ok(row) = logits.duplicate()
                 {
                     self.checkpoint(scope, prompt, sequence.as_ref(), Kind::Prompt(row));
                 }
                 drop(turn);
-                *reached = prompt.len();
+                progress.reached = prompt.len();
                 told(usage, prompt.len());
                 return Ok(Some(Ready { sequence, logits }));
             }
             sequence.advance(chunk)?;
             pos = end;
-            *reached = pos;
-            if pos == hit.split {
+            progress.reached = pos;
+            if pos == branch {
                 self.checkpoint(scope, &prompt[..pos], sequence.as_ref(), Kind::Shared);
+            } else if pos == turn_start {
+                self.checkpoint(scope, &prompt[..pos], sequence.as_ref(), Kind::Turn);
             }
             drop(turn);
             told(usage, pos);

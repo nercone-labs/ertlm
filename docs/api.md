@@ -8,7 +8,9 @@ token) in turn, so a long generation does not hold the others back. At most
 `--max-pending` generations (8 by default) are accepted at once; beyond that the server answers 429 (529
 `overloaded_error` in the Anthropic API).
 
-Streaming producers wait when the 64 KiB response buffer is full. When the
+Streaming producers wait when the 64 KiB response buffer is full. A client that then does not take the next
+piece of its answer, of up to 64 KiB, within `--write-timeout` seconds (30 by default) counts as gone: the connection is closed, the
+stream ends without its last event, and the generation is stopped. When the
 HTTP transport drops the response body or request handler, the engine
 receives a cancellation signal. The engine checks for cancellation before
 running a prompt or generation step.
@@ -20,12 +22,12 @@ not allowed with `--allowed-origin` (see
 [Serving](cli.md#serving)). A request body may be 32 MiB and hold some
 tens of thousands of JSON values (four per token of the context, at least
 65536; the JSON inside the `arguments` strings of OpenAI tool calls counts
-too); a larger one is refused with 413 or 400. A body has `--body-timeout`
+too); a larger one is refused with 413 or 400. A body, however small, has `--body-timeout`
 seconds (60 by default) to arrive; a slower one is answered 408 and the
 connection is closed.
 
-A request that is refused before its body was read (no key, no such path,
-no free place) is answered once the client has finished sending, or after
+A request that is answered before its body was read (no key, no such path,
+no free place, or a `GET`, which needs none) is answered once the client has finished sending, or after
 `--body-timeout` seconds: closing earlier would reset the connection under
 a client that is still sending, which may then never see the answer. A
 client that sends `Expect: 100-continue` is answered at once. Every path
@@ -64,8 +66,8 @@ send:
 
 When the server is shutting down, a request that is not streamed and was
 still generating gets 503, and a stream ends with an error event instead of
-its final event. A stream always ends with one of the two: its final event
-(the answer is complete) or an error event (it is not).
+its final event. A stream that a client reads always ends with one of the two: its final event
+(the answer is complete) or an error event (it is not). One that ends with neither was cut off, and is not complete.
 
 The server keeps the state of recent prompts and answers for reuse (`--prefix-cache`, 4 by default). Only requests
 with the same API key reuse each other's. Clients that share a key, or use a server without
@@ -119,7 +121,16 @@ the family writes: the XML form of Qwen 3.5 and later and the JSON form of
 Qwen 2.5 and Qwen 3. An answer that ends in the middle of a tool call
 (`max_tokens` reached) carries no call for it: what there was of the call
 is returned as text, with `finish_reason` `length`, since half a call run
-as a whole one does something else than was meant.
+as a whole one does something else than was meant. For the same reason a call
+that gives a parameter twice is text.
+
+Arguments in the XML form are text, which is read by the types the tool's
+schema gives them (`type`, `enum`, `const`, `anyOf`, `oneOf`, `allOf`, and
+`$ref` inside the schema). What may be a string is one, unless it is written
+as a value of another type the schema names. Without a type, JSON is read as
+the value it is. A number is never given as another one: what would change
+(`1.10` or `1234567e10` where no number is asked for, an integer of more than
+64 bits anywhere) is given as a string of what the model wrote.
 
 Not supported, and refused with a 400: `n` other than 1, `logprobs`, image
 content, `suffix`, `echo`, `response_format` other than `{"type": "text"}`,
@@ -152,7 +163,8 @@ As in Anthropic's API, the model does not think unless `thinking` is
 an empty `signature`. Image and document blocks, `tool_choice` `any` or
 `tool`, `output_config.format` and a last message of the assistant (a prefill) are refused with a 400;
 `output_config.effort` is not enforced. `disable_parallel_tool_use` ends an answer after its first tool
-use. Messages with the role `system` are taken where the model's template takes them. `message_start` reports the whole prompt as
+use. Consecutive messages of the user, or of the assistant, are combined into one turn, with an empty line
+between their texts. Messages with the role `system` are taken where the model's template takes them. `message_start` reports the whole prompt as
 `input_tokens`; the `usage` of `message_delta` gives the final split into
 `input_tokens` and `cache_read_input_tokens`.
 
@@ -185,12 +197,13 @@ among them), `reasoning`,
 `done` (or `error`).
 
 Errors are `{"error": {"kind", "message"}}` with an HTTP status: 400 for a bad
-request, 401 without a valid key (with a `WWW-Authenticate` field), 403 for
+request, 401 without a valid key (with a `WWW-Authenticate` field, which says `invalid_token` if a bearer token was refused), 403 for
 a request a server without keys does not take (see above), 404 for an
 unknown path or model, 405 for a wrong method (with an `Allow` field), 501 for a method the server does not know, 408
 for a body that did not arrive in time, 413 for a body over the limit, 429
 when too many generations are pending, 500 when the model fails, 503 when it
-finds no memory for the request or when
+finds no memory for the request (a shortage while an answer is written only delays it, unless memory
+stays short) or when
 the server is shutting down. The OpenAI and
 Anthropic APIs report the same statuses in their own error shapes
 (`permission_error` for 403; `server_error` and `api_error` for 500 and

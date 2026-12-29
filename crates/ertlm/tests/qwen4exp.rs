@@ -15,6 +15,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use common::Devices;
+use common::files::ModelFile;
+use common::sequences::Sequences;
 use ertlm::{Architectures, Backend, DeviceChoice, DeviceOptions, Model, Sequence, Weights};
 use ertlm_gguf::{GGUFArray, GGUFLimits, GGUFSplit, GGUFValue, GGUFWriter};
 use ertlm_quant::GGMLType;
@@ -1406,4 +1408,26 @@ fn greedy_reductions_keep_the_same_verified_prefix() {
         }
     };
     Devices::each(&DeviceOptions::default(), |_, device| check(device));
+}
+
+#[test]
+fn a_changed_file_is_refused_or_runs() {
+    ModelFile::is_refused_or_runs(&Reference::random_with(9, true).to_gguf(GGMLType::F32, false));
+}
+
+#[test]
+fn a_model_with_weights_nothing_reads_is_refused() {
+    let bytes: Vec<u8> = Reference::random_with(9, true).to_gguf(GGMLType::F32, false);
+    let prediction = format!("blk.{}.nextn.shared_head_norm.weight", Shape::LAYERS);
+    ModelFile::takes_only(&bytes, &[&prediction], &["blk.0.attn_gate.bias", "blk.1.ffn_up_shexp.bias"]);
+    // The prediction block is no layer of the model.
+    let without: ModelFile = ModelFile::read(&bytes).with("qwen4exp.nextn_predict_layers", None);
+    assert!(matches!(without.runs(&Devices::cpu(false)), Err(ertlm::EngineError::Unsupported(_))));
+}
+
+#[test]
+fn sequences_used_in_any_order_equal_new_ones() {
+    let bytes: Vec<u8> = Reference::random_with(9, true).to_gguf(GGMLType::F32, false);
+    let model: Arc<dyn Model> = Loaded::model_on(&bytes, "orders", &Devices::cpu(true)).unwrap();
+    Sequences::equal_new_ones(&model, 0..8);
 }

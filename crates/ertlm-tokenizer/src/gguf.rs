@@ -31,7 +31,15 @@ impl TokenizerOptions {
 }
 
 impl Tokenizer {
+    /// The key of the kinds of tokens. A file without it does not say which
+    /// tokens are control tokens, so no prompt with any can be made.
+    pub const KINDS_KEY: &'static str = "tokenizer.ggml.token_type";
+
     /// The tokenizer a GGUF model carries (`tokenizer.ggml.*`).
+    ///
+    /// A value that is there but makes no sense is an error: what it was to
+    /// say (which tokens are special, which one ends an answer) would
+    /// otherwise be missing from every prompt and answer without a word.
     pub fn from_gguf(model: &GGUFSplit) -> Result<Tokenizer, TokenizerError> {
         let text = |key: &str| -> Result<&str, TokenizerError> {
             model.get(key).and_then(GGUFValue::as_str).ok_or_else(|| TokenizerError::Invalid(format!("missing {key}")))
@@ -50,36 +58,44 @@ impl Tokenizer {
         let tokens: &[String] = array("tokenizer.ggml.tokens")?
             .as_strings()
             .ok_or_else(|| TokenizerError::Invalid("tokenizer.ggml.tokens is not strings".into()))?;
-        let kinds: Vec<TokenKind> = match model.get("tokenizer.ggml.token_type").and_then(GGUFValue::as_array) {
-            Some(a) => a
-                .to_i64s()
-                .ok_or_else(|| TokenizerError::Invalid("tokenizer.ggml.token_type is not integers".into()))?
-                .into_iter()
-                .map(TokenKind::from_gguf)
-                .collect(),
+        let invalid = |key: &str, why: &str| TokenizerError::Invalid(format!("{key} {why}"));
+        let kinds: Vec<TokenKind> = match model.get(Tokenizer::KINDS_KEY) {
+            Some(value) => value
+                .as_array()
+                .and_then(GGUFArray::to_i64s)
+                .and_then(|kinds| kinds.into_iter().map(TokenKind::from_gguf).collect())
+                .ok_or_else(|| invalid(Tokenizer::KINDS_KEY, "is not a list of token types"))?,
+            // Its template writes control tokens that would be plain text.
+            None if model.get("tokenizer.chat_template").is_some() => {
+                return Err(invalid(Tokenizer::KINDS_KEY, "is missing, and the chat template needs it"));
+            }
             None => vec![TokenKind::Normal; tokens.len()],
         };
         let merges: &[String] = array("tokenizer.ggml.merges")?
             .as_strings()
             .ok_or_else(|| TokenizerError::Invalid("tokenizer.ggml.merges is not strings".into()))?;
         let mut options: TokenizerOptions = TokenizerOptions::for_gguf_pre(pre_name)?;
-        if let Some(add) = model.get("tokenizer.ggml.add_bos_token").and_then(GGUFValue::as_bool) {
-            options.add_bos = add;
+        if let Some(add) = model.get("tokenizer.ggml.add_bos_token") {
+            options.add_bos =
+                add.as_bool().ok_or_else(|| invalid("tokenizer.ggml.add_bos_token", "is not true or false"))?;
         }
         let pre: PreTokenizer = PreTokenizer::from_gguf_name(pre_name)?;
         let mut tokenizer: Tokenizer = Tokenizer::new(tokens, kinds, merges, pre, options)?;
-        let id = |key: &str| -> Option<u32> {
-            model.get(key).and_then(GGUFValue::as_u64).and_then(|v: u64| u32::try_from(v).ok())
-        };
         let size: usize = tokenizer.vocabulary_size();
-        let in_range = |t: Option<u32>| t.filter(|t: &u32| (*t as usize) < size);
-        tokenizer.bos = in_range(id("tokenizer.ggml.bos_token_id"));
-        tokenizer.eos = in_range(id("tokenizer.ggml.eos_token_id"));
-        if let Some(eot) = in_range(id("tokenizer.ggml.eot_token_id")) {
-            tokenizer.end_tokens.push(eot);
+        let id = |key: &str| -> Result<Option<u32>, TokenizerError> {
+            let Some(value) = model.get(key) else { return Ok(None) };
+            let id: Option<u32> = value.as_u64().and_then(|v: u64| u32::try_from(v).ok());
+            id.filter(|id: &u32| (*id as usize) < size)
+                .map(Some)
+                .ok_or_else(|| invalid(key, &format!("= {value} is not one of the {size} tokens")))
+        };
+        tokenizer.bos = id("tokenizer.ggml.bos_token_id")?;
+        tokenizer.eos = id("tokenizer.ggml.eos_token_id")?;
+        for key in ["tokenizer.ggml.eot_token_id", "tokenizer.ggml.eom_token_id"] {
+            tokenizer.end_tokens.extend(id(key)?);
         }
-        if let Some(eom) = in_range(id("tokenizer.ggml.eom_token_id")) {
-            tokenizer.end_tokens.push(eom);
+        if tokenizer.options().add_bos && tokenizer.bos.is_none() {
+            return Err(invalid("tokenizer.ggml.bos_token_id", "is missing, and prompts are to begin with it"));
         }
         // A file names one end token; a model of these families ends its
         // output with others too (a Qwen model its turn with `<|im_end|>`

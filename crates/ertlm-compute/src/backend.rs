@@ -108,9 +108,12 @@ impl Backend {
     pub fn open_device(info: &DeviceInfo, options: DeviceOptions) -> Result<Backend, ComputeError> {
         let device = Device::open(info, Backend::settings(&options, options.memory))?;
         let expert_caches = Arc::new(ExpertCaches::default());
+        // Passes are short where the device uses the host's memory, and there is no other for pages.
+        let unified = device.info().unified_memory;
+        let kv_floor = if unified { options.kv_floor.min(device.margin() / 2) } else { options.kv_floor };
         let caches = Arc::new(CachePages::new(
             options.kv_type,
-            options.kv_floor,
+            kv_floor,
             options.kv_positions.unwrap_or(DeviceOptions::DEFAULT_KV_POSITIONS),
         ));
         // An allocation that finds no memory takes what caches left unused, then experts'.
@@ -206,6 +209,8 @@ impl Backend {
     /// Device memory weights may still take.
     pub(crate) fn room(&self) -> usize {
         let (free, _) = self.device.memory();
+        // (Files read in place do not need memory that is free now.)
+        let free = if self.is_unified() { self.device.unclaimed() } else { free };
         free.saturating_sub(self.reserve())
     }
 

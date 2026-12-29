@@ -60,6 +60,9 @@ impl Manifold {
 
     pub fn validate(&self) -> Result<(), EngineError> {
         let s: usize = self.streams;
+        if !self.scale.iter().chain(&self.base).chain([&self.eps]).all(|v| v.is_finite()) {
+            return Err(EngineError::Invalid("a hyper-connection with values that are not finite".into()));
+        }
         let shapes_ok: bool = match self.scale.len() {
             1 => self.base.len() == s,
             3 => self.base.len() == (2 + s) * s && self.iterations >= 1,

@@ -54,7 +54,10 @@ use crate::weights::Weights;
 /// The shape of a `deepseek4` model, read from GGUF metadata.
 #[derive(Clone, Debug)]
 pub struct DeepSeek4Config {
+    /// Layers of the main model, and the blocks of the file with the
+    /// multi-token-prediction layers after them.
     pub layers: usize,
+    pub blocks: usize,
     pub hidden: usize,
     pub vocabulary: usize,
     pub context_length: usize,
@@ -233,19 +236,17 @@ impl DeepSeek4Config {
         // DeepSeek cancels YaRN's attention factor (as llama.cpp's
         // dsv4_rope_attn_factor does), so the rotation keeps magnitudes.
         let yarn: Option<Yarn> = w.yarn()?.map(|y| Yarn { magnitude: 1.0, ..y });
-        let swiglu_limit: Vec<f32> = w.per_layer_f64("swiglu_clamp_exp", layers)?.iter().map(|v| *v as f32).collect();
+        let swiglu_limit: Vec<f32> = w.per_layer_f32("swiglu_clamp_exp", layers)?;
         let shared_swiglu_limit: Vec<f32> = match w.get("swiglu_clamp_shexp") {
-            Some(_) => w.per_layer_f64("swiglu_clamp_shexp", layers)?.iter().map(|v| *v as f32).collect(),
+            Some(_) => w.per_layer_f32("swiglu_clamp_shexp", layers)?,
             None => swiglu_limit.clone(),
         };
         let embedding: &ertlm_gguf::GGUFTensorInfo =
             w.split().tensor("token_embd.weight").ok_or_else(|| invalid("missing token_embd.weight".into()))?.info;
-        let scale: f64 = w.f64("expert_weights_scale")?;
-        if !scale.is_finite() {
-            return Err(invalid(format!("expert_weights_scale = {scale}")));
-        }
+        let scale: f64 = w.finite("expert_weights_scale")?;
         let config: DeepSeek4Config = DeepSeek4Config {
             layers,
+            blocks,
             hidden: w.usize("embedding_length")?,
             vocabulary: embedding.rows() as usize,
             context_length: w.usize("context_length")?,
@@ -505,6 +506,8 @@ impl DeepSeek4Model {
         for (layer, placed) in layers.iter_mut().zip(b.experts(experts)?) {
             layer.ffn.experts = Some(placed);
         }
+        // (A layer that routes by token has no choice for a bias to change.)
+        weights.check_unread(c.layers..c.blocks, |i, name| i < c.hash_layers && name.ends_with(".exp_probs_b.bias"))?;
         let info: ModelInfo = ModelInfo {
             architecture: DeepSeek4Config::ARCHITECTURE.into(),
             name: weights.split().get("general.name").and_then(GGUFValue::as_str).map(str::to_string),

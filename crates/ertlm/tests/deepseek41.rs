@@ -12,6 +12,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use common::Devices;
+use common::files::ModelFile;
+use common::sequences::Sequences;
 use ertlm::{Architectures, Backend, DeviceOptions, Model, Sequence, Weights};
 use ertlm_gguf::{GGUFArray, GGUFLimits, GGUFSplit, GGUFValue, GGUFWriter};
 use ertlm_quant::GGMLType;
@@ -354,4 +356,23 @@ fn snapshot_continues_independently(model: &Arc<dyn Model>, tokens: &[u32], capa
         let difference: f32 = one.iter().zip(&all[t]).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
         assert!(difference < 1e-3, "window position {t}: logits differ by {difference}");
     }
+}
+
+#[test]
+fn a_changed_file_is_refused_or_runs() {
+    ModelFile::is_refused_or_runs(&Model4::bytes());
+}
+
+#[test]
+fn a_model_with_weights_nothing_reads_is_refused() {
+    ModelFile::takes_only(
+        &Model4::bytes(),
+        &["blk.1.attn_compressor_gate.weight"],
+        &["blk.0.attn_q_a.bias", "blk.2.nextn.eh_proj.weight", "x"],
+    );
+}
+
+#[test]
+fn sequences_used_in_any_order_equal_new_ones() {
+    Sequences::equal_new_ones(&Model4::load(&Devices::cpu(true)), 0..6);
 }

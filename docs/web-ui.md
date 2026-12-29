@@ -27,6 +27,9 @@ deletes them. Browsers keep them for an address: `localhost:8080` and `127.0.0.1
 their own, and another program at the same address could read them. Some browsers delete what was not
 used for weeks.
 
+A chat can be open in several tabs at once. What one changes shows in the others, and of two changes to the same thing the later
+one stays. An answer is kept while it is written, every few seconds.
+
 The page loads nothing from other servers: no fonts, scripts or statistics. Pictures in
 answers are shown as links, because loading them would tell their servers what you read. Pages that a
 model wrote run in a sandbox when you look at them: they reach neither your chats nor this server, and the

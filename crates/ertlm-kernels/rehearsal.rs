@@ -29,7 +29,7 @@ type Done = Result<(), DeviceError>;
 
 impl Rehearsal {
     /// The element types of weights that published files are made of.
-    pub const TYPES: [GGMLType; 13] = [
+    pub const TYPES: [GGMLType; 20] = [
         GGMLType::F32,
         GGMLType::F16,
         GGMLType::BF16,
@@ -43,6 +43,14 @@ impl Rehearsal {
         GGMLType::Q6_K,
         GGMLType::IQ4_NL,
         GGMLType::IQ4_XS,
+        // Those of the experts of large models at two bits or so, which processors compute.
+        GGMLType::IQ1_S,
+        GGMLType::IQ1_M,
+        GGMLType::IQ2_XXS,
+        GGMLType::IQ2_XS,
+        GGMLType::IQ2_S,
+        GGMLType::IQ3_XXS,
+        GGMLType::IQ3_S,
     ];
 
     /// Numbers of tokens that are divided differently: a few one by one, then as many as

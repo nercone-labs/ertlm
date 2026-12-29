@@ -703,3 +703,39 @@ fn no_effort_is_no_thinking() {
         assert_eq!(text.to_lowercase(), expected.to_lowercase());
     }
 }
+
+/// Conversations as long as contexts of a million tokens are rendered: the
+/// limits of a render are for templates that never end.
+#[test]
+fn long_conversations_are_within_the_limits_of_a_render() {
+    use ertlm_chat::ToolCall;
+    let specials: Vec<String> =
+        ["<|im_start|>", "<|im_end|>", "<think>", "</think>", "<tool_call>", "</tool_call>"].map(String::from).to_vec();
+    let chat = |count: usize, text: &str| -> Conversation {
+        let role = |i: usize| if i.is_multiple_of(2) { Role::User } else { Role::Assistant };
+        Conversation::new((0..=count).map(|i| Message::text(role(i), text)).collect())
+    };
+    let mut calls: Conversation = chat(2, "q");
+    calls.messages[1].tool_calls = (0..2000)
+        .map(|i| ToolCall {
+            id: i.to_string(),
+            name: "f".into(),
+            arguments: serde_json::json!({"text": "line\n".repeat(200), "n": i}).as_object().unwrap().clone(),
+        })
+        .collect();
+    for template in ["qwen3.6.jinja", "qwen3.8.jinja"] {
+        let source: String =
+            std::fs::read_to_string(format!("{}/tests/data/{template}", env!("CARGO_MANIFEST_DIR"))).unwrap();
+        let format: JinjaFormat = JinjaFormat::new(&source, specials.clone(), "", "").unwrap();
+        for (what, conversation) in [
+            ("16,000 messages", &chat(16_000, "hi there")),
+            ("4 MB in one message", &chat(0, &"word ".repeat(800_000))),
+            ("4 MB in 400 messages", &chat(400, &"word ".repeat(2_000))),
+            ("2,000 tool calls", &calls),
+        ] {
+            if let Err(e) = format.render(conversation) {
+                panic!("{template}, {what}: {e}");
+            }
+        }
+    }
+}

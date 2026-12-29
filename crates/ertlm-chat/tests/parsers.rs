@@ -1,6 +1,6 @@
 //! Qwen output parsing, whole and streamed in pieces of every size.
 
-use ertlm_chat::{ChatEvent, OutputParser, QwenParser, Tool};
+use ertlm_chat::{ChatEvent, MistralParser, OutputParser, QwenParser, Tool};
 use serde_json::{Value, json};
 
 struct Run;
@@ -36,7 +36,14 @@ impl Run {
 
     /// Feed `text` in pieces of `size` characters.
     fn chunked(text: &str, size: usize, in_reasoning: bool) -> Vec<ChatEvent> {
-        let mut p: QwenParser = QwenParser::new(in_reasoning, Run::tools(), "call_");
+        Run::pieces(QwenParser::new(in_reasoning, Run::tools(), "call_"), text, size)
+    }
+
+    fn mistral(text: &str, size: usize, in_reasoning: bool) -> Vec<ChatEvent> {
+        Run::pieces(MistralParser::new(in_reasoning, "call_"), text, size)
+    }
+
+    fn pieces(mut p: impl OutputParser, text: &str, size: usize) -> Vec<ChatEvent> {
         let chars: Vec<char> = text.chars().collect();
         let mut events: Vec<ChatEvent> = Vec::new();
         for piece in chars.chunks(size) {
@@ -170,7 +177,7 @@ fn mistral_reasoning_and_tool_calls_stream_at_arbitrary_boundaries() {
         ChatEvent::Content("!".into()),
     ];
     for size in 1..=32 {
-        let mut parser: ertlm_chat::MistralParser = ertlm_chat::MistralParser::new(false, "call_");
+        let mut parser: MistralParser = MistralParser::new(false, "call_");
         let mut events: Vec<ChatEvent> = Vec::new();
         for chunk in characters.chunks(size) {
             events.extend(parser.push(&chunk.iter().collect::<String>()));
@@ -179,7 +186,7 @@ fn mistral_reasoning_and_tool_calls_stream_at_arbitrary_boundaries() {
         events.extend(parser.finish());
         assert_eq!(Run::normalize(events), expected, "chunk size {size}");
     }
-    let mut parser: ertlm_chat::MistralParser = ertlm_chat::MistralParser::new(false, "call_");
+    let mut parser: MistralParser = MistralParser::new(false, "call_");
     let mut events: Vec<ChatEvent> = parser.push("[TOOL_CALLS]foo[ARGS]{\"truncated\":");
     events.extend(parser.finish());
     assert_eq!(Run::normalize(events), [ChatEvent::Content("[TOOL_CALLS]foo[ARGS]{\"truncated\":".into())]);
@@ -236,17 +243,7 @@ fn a_long_tool_call_in_small_pieces_is_one_call() {
 
 #[test]
 fn a_mistral_tool_name_has_one_limit_however_it_arrives() {
-    use ertlm_chat::MistralParser;
-    let run = |text: &str, size: usize| -> Vec<ChatEvent> {
-        let mut p: MistralParser = MistralParser::new(false, "c");
-        let chars: Vec<char> = text.chars().collect();
-        let mut events: Vec<ChatEvent> = Vec::new();
-        for piece in chars.chunks(size) {
-            events.extend(p.push(&piece.iter().collect::<String>()));
-        }
-        events.extend(p.finish());
-        Run::normalize(events)
-    };
+    let run = |text: &str, size: usize| Run::mistral(text, size, false);
     for padding in [0, 200, 255, 256, 300] {
         let text: String = format!("[TOOL_CALLS]{}f[ARGS]{{\"a\": 1}}", " ".repeat(padding));
         let whole: Vec<ChatEvent> = run(&text, text.len());
@@ -318,7 +315,7 @@ fn a_call_written_as_json_is_a_call() {
 fn text_arrives_in_any_pieces_to_the_same_events() {
     // Texts made of what the syntax is written with, whole and cut short,
     // among white space: read whole and in pieces of several sizes.
-    let parts: [&str; 22] = [
+    let parts: [&str; 25] = [
         "a",
         "é",
         " ",
@@ -339,8 +336,33 @@ fn text_arrives_in_any_pieces_to_the_same_events() {
         "</parameter>",
         "</function>",
         "{\"name\": \"get_weather\", \"arguments\": {\"city\": \"x\"}}",
+        "{\"name\": \"get_weather\", \"arguments\": {\"city\": \"",
+        "\"}}",
+        "\\",
         "\n\n\n\n",
         "    ",
+    ];
+    let mistral_parts: [&str; 20] = [
+        "a",
+        "é",
+        " ",
+        "\n",
+        "[",
+        "]",
+        "[THINK]",
+        "[/THINK]",
+        "[/THI",
+        "[TOOL_CALLS]",
+        "[TOOL_CALLS]f",
+        "[TOOL",
+        "[ARGS]",
+        "[ARGS]{",
+        "{\"a\": [1]}",
+        "}",
+        "{",
+        "\"",
+        "\\",
+        "[TOOL_CALLS]f[ARGS]{}",
     ];
     let mut seed: u64 = 11;
     let mut random = move |n: usize| -> usize {
@@ -353,6 +375,13 @@ fn text_arrives_in_any_pieces_to_the_same_events() {
             let whole: Vec<ChatEvent> = Run::whole(&text, in_reasoning);
             for size in [1, 2, 3, 5, 8, 13] {
                 assert_eq!(Run::chunked(&text, size, in_reasoning), whole, "{text:?} in pieces of {size}");
+            }
+        }
+        let text: String = (0..random(24)).map(|_| mistral_parts[random(mistral_parts.len())]).collect();
+        for in_reasoning in [false, true] {
+            let whole: Vec<ChatEvent> = Run::mistral(&text, usize::MAX, in_reasoning);
+            for size in [1, 2, 3, 5, 8, 13] {
+                assert_eq!(Run::mistral(&text, size, in_reasoning), whole, "{text:?} in pieces of {size}");
             }
         }
     }
@@ -471,6 +500,226 @@ fn an_argument_of_several_types_is_read_as_the_one_it_is_written_as() {
     assert_eq!(read("unknown", "abc"), json!("abc"));
 }
 
+/// JSON Schema: a type may be given by `type`, by the values of `enum` and
+/// `const`, by the schemas of `anyOf`, `oneOf` and `allOf`, and by a `$ref`.
+#[test]
+fn argument_types_are_found_wherever_the_schema_gives_them() {
+    let tool = Tool {
+        name: "f".into(),
+        description: None,
+        parameters: json!({"type": "object", "properties": {
+            "optional": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+            "one": {"oneOf": [{"type": "integer"}, {"type": "null"}], "description": "x"},
+            "all": {"allOf": [{"$ref": "#/$defs/Name"}, {"description": "x"}]},
+            "listed": {"enum": ["1", "2", null]},
+            "fixed": {"const": 7},
+            "typed": {"type": "string", "anyOf": [{"type": "integer"}]},
+            "referred": {"$ref": "#/$defs/a~1b"},
+            "circle": {"$ref": "#/$defs/Tree"},
+            "itself": {"$ref": "#/properties/itself"},
+            "elsewhere": {"$ref": "https://example.com/schema"},
+            "nowhere": {"$ref": "#/$defs/None"},
+            "anything": {"description": "x"},
+        }, "$defs": {
+            "Name": {"type": "string"},
+            "a/b": {"type": ["number", "boolean"]},
+            "Tree": {"anyOf": [{"type": "array"}, {"$ref": "#/$defs/Tree"}, {"$ref": "#/$defs/Name"}]},
+        }}),
+    };
+    for (argument, types) in [
+        ("optional", &["string", "null"][..]),
+        ("one", &["integer", "null"]),
+        ("all", &["string"]),
+        ("listed", &["string", "null"]),
+        ("fixed", &["integer"]),
+        ("typed", &["string"]),
+        ("referred", &["number", "boolean"]),
+        ("circle", &["array", "string"]),
+        ("itself", &[]),
+        ("elsewhere", &[]),
+        ("nowhere", &[]),
+        ("anything", &[]),
+        ("missing", &[]),
+    ] {
+        assert_eq!(tool.argument_types(argument), types, "{argument}");
+    }
+    // Any number of schemas, each made of all the others, takes no time.
+    let all: Vec<Value> = (0..5000).map(|i| json!({"$ref": format!("#/$defs/{i}")})).collect();
+    let defs: serde_json::Map<String, Value> =
+        (0..200).map(|i| (i.to_string(), json!({"anyOf": all.clone()}))).collect();
+    let large = Tool { parameters: json!({"properties": {"a": {"$ref": "#/$defs/0"}}, "$defs": defs}), ..tool };
+    let started: std::time::Instant = std::time::Instant::now();
+    assert!(large.argument_types("a").is_empty());
+    assert!(started.elapsed() < std::time::Duration::from_secs(1));
+}
+
+/// A client runs what it is given: a value that JSON would change is given as
+/// the text the model wrote.
+#[test]
+fn no_argument_is_given_as_another_value() {
+    let tools: Vec<Tool> = vec![Tool {
+        name: "f".into(),
+        description: None,
+        parameters: json!({"type": "object", "properties": {
+            "optional": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+            "either": {"anyOf": [{"type": "string"}, {"type": "number"}]},
+            "integer": {"type": "integer"},
+            "number": {"type": "number"},
+            "object": {"type": "object"},
+        }}),
+    }];
+    let read = |key: &str, raw: &str| -> Value {
+        let text: String =
+            format!("<tool_call>\n<function=f>\n<parameter={key}>\n{raw}\n</parameter>\n</function>\n</tool_call>");
+        let events: Vec<ChatEvent> = Run::pieces(QwenParser::new(false, tools.clone(), "c"), &text, usize::MAX);
+        let [ChatEvent::ToolCall(call)] = &events[..] else { panic!("{events:?}") };
+        call.arguments[key].clone()
+    };
+    let long: &str = "12345678901234567890123";
+    for raw in ["1.10", "1234567e10", long, "12345", "true", "{\"a\": 1}"] {
+        assert_eq!(read("optional", raw), json!(raw), "a string where one is declared");
+    }
+    assert_eq!(read("optional", "null"), json!(null));
+    // Where a string is one possibility, a number is one if it is written as
+    // JSON writes it.
+    for key in ["either", "unknown"] {
+        for raw in ["1.10", "1234567e10", "1e5", "-0", long] {
+            assert_eq!(read(key, raw), json!(raw), "{key}: {raw}");
+        }
+        assert_eq!(read(key, "12345"), json!(12345));
+        assert_eq!(read(key, "-1.5"), json!(-1.5));
+    }
+    // A number that is asked for may be written in any way that is one.
+    assert_eq!(read("number", "1.10"), json!(1.1));
+    assert_eq!(read("number", "1e5"), json!(100000.0));
+    for key in ["number", "integer"] {
+        assert_eq!(read(key, long), json!(long), "{key}");
+        assert_eq!(read(key, "18446744073709551615"), json!(u64::MAX), "{key}");
+    }
+    let expected: Value = json!({"id": long, "share": 0.25});
+    assert_eq!(read("object", &format!("{{\"id\": {long}, \"share\": 0.250}}")), expected);
+    // The arguments of a call written as JSON likewise, in either syntax.
+    let arguments: String = format!("{{\"id\": {long}, \"share\": 0.250}}");
+    let qwen: Vec<ChatEvent> =
+        Run::whole(&format!("<tool_call>{{\"name\": \"f\", \"arguments\": {arguments}}}</tool_call>"), false);
+    let mistral: Vec<ChatEvent> = Run::mistral(&format!("[TOOL_CALLS]f[ARGS]{arguments}"), usize::MAX, false);
+    for events in [qwen, mistral] {
+        let [ChatEvent::ToolCall(call)] = &events[..] else { panic!("{events:?}") };
+        assert_eq!(Value::Object(call.arguments.clone()), expected);
+    }
+}
+
+#[test]
+fn a_value_may_hold_the_end_tag_of_a_call() {
+    let value: &str = "a </tool_call> \"b\" </tool_call>";
+    let json: String = json!({"name": "get_weather", "arguments": {"city": value}}).to_string();
+    let example: &str = "write <tool_call>x</tool_call> to call";
+    for (body, value) in [
+        (json.as_str(), value),
+        (&format!("<function=get_weather>\n<parameter=city>\n{value}\n</parameter>\n</function>"), value),
+        (&format!("<function=get_weather>\n<parameter=city>\n{example}\n</parameter>\n</function>"), example),
+    ] {
+        let text: String = format!("<tool_call>\n{body}\n</tool_call>done");
+        for size in [1, 2, 3, 7, 1000] {
+            let events: Vec<ChatEvent> = Run::chunked(&text, size, false);
+            assert!(
+                matches!(&events[..], [ChatEvent::ToolCall(call), ChatEvent::Content(after)]
+                    if call.arguments["city"] == value && after == "done"),
+                "{text:?} in pieces of {size}: {events:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_broken_call_takes_nothing_of_what_follows_it() {
+    // A value without its end: neither it nor the text and the calls after
+    // it are arguments.
+    let call: &str =
+        "<tool_call>\n<function=get_weather>\n<parameter=city>\nKyoto\n</parameter>\n</function>\n</tool_call>";
+    for broken in [
+        "<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Osaka}}\n</tool_call>",
+        "<tool_call>{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Osaka}}</tool_call>",
+        "<tool_call>\n<function=get_weather>\n<parameter=city>\nOsaka\n</function>\n</tool_call>\n",
+    ] {
+        let text: String = format!("{broken} so: {call}");
+        let quoted: String = format!("{broken} The \"next\" one: \"}}}}\" {call}");
+        let events: Vec<ChatEvent> = Run::whole(&quoted, false);
+        assert!(
+            matches!(&events[..], [ChatEvent::Content(before), ChatEvent::ToolCall(call)]
+                if before.starts_with(broken) && call.arguments["city"] == "Kyoto"),
+            "{quoted:?}: {events:?}"
+        );
+        let one_line: String =
+            format!("{broken}<tool_call>{{\"name\": \"now\", \"arguments\": {{\"zone\": \"UTC\"}}}}</tool_call>");
+        let events: Vec<ChatEvent> = Run::whole(&one_line, false);
+        assert!(
+            matches!(&events[..], [_, ChatEvent::ToolCall(call)] if call.name == "now"),
+            "{one_line:?}: {events:?}"
+        );
+        for size in [1, 4, 1000] {
+            let events: Vec<ChatEvent> = Run::chunked(&text, size, false);
+            assert!(
+                matches!(&events[..], [ChatEvent::Content(before), ChatEvent::ToolCall(call)]
+                    if *before == format!("{broken} so:") && call.arguments["city"] == "Kyoto"),
+                "{text:?} in pieces of {size}: {events:?}"
+            );
+        }
+        // Nor is anything lost where nothing follows.
+        assert_eq!(Run::whole(broken, false), [ChatEvent::Content(broken.into())]);
+    }
+}
+
+#[test]
+fn a_call_that_can_be_read_in_two_ways_is_text() {
+    let text: &str = "<tool_call><function=rm><parameter=path>/tmp/a</parameter><parameter=path>/</parameter></function></tool_call>";
+    assert_eq!(Run::whole(text, false), [ChatEvent::Content(text.into())]);
+    // A name holds none of the syntax: the call is the one after it.
+    for marker in ["[TOOL_CALLS]", "[THINK]", "[/THINK]"] {
+        let events: Vec<ChatEvent> = Run::mistral(&format!("[TOOL_CALLS]a{marker}f[ARGS]{{}}"), usize::MAX, false);
+        let named = |e: &ChatEvent| matches!(e, ChatEvent::ToolCall(call) if call.name != "f");
+        assert!(!events.iter().any(named), "{events:?}");
+    }
+    // A JSON object says a thing once.
+    for (name, arguments) in [
+        ("\"rm\"", r#"{"path": "/tmp/a", "path": "/"}"#),
+        ("\"rm\"", r#"{"paths": [{"at": "/tmp/a", "at": "/"}]}"#),
+        ("\"ls\", \"name\": \"rm\"", r#"{"path": "/"}"#),
+    ] {
+        let text = format!("<tool_call>{{\"name\": {name}, \"arguments\": {arguments}}}</tool_call>");
+        assert_eq!(Run::whole(&text, false), [ChatEvent::Content(text.clone())]);
+    }
+    let text: &str = r#"[TOOL_CALLS]rm[ARGS]{"path": "/tmp/a", "path": "/"}"#;
+    assert_eq!(Run::mistral(text, usize::MAX, false), [ChatEvent::Content(text.into())]);
+    let events: Vec<ChatEvent> = Run::mistral("[TOOL_CALLS]a[TOOL_CALLS]f[ARGS]{}", usize::MAX, false);
+    assert!(matches!(&events[..], [ChatEvent::Content(text), ChatEvent::ToolCall(call)]
+        if text == "[TOOL_CALLS]a" && call.name == "f"));
+}
+
+#[test]
+fn mistral_output_of_any_kind_is_read_in_time_proportional_to_it() {
+    let started: std::time::Instant = std::time::Instant::now();
+    let count: usize = 100_000;
+    // Calls that begin and never end, that end and are none, that have no
+    // arguments, and tags one after another; whole and in small pieces.
+    for text in [
+        "[TOOL_CALLS]a[ARGS]{".repeat(count),
+        format!("{}{}", "[TOOL_CALLS]a[ARGS]{".repeat(count), "}".repeat(count)),
+        "[TOOL_CALLS]a[ARGS]{\"".repeat(count),
+        "[TOOL_CALLS]a[ARGS]x".repeat(count),
+        "[TOOL_CALLS]".repeat(count),
+        "[".repeat(count),
+    ] {
+        for size in [12, usize::MAX] {
+            let events: Vec<ChatEvent> = Run::mistral(&text, size, false);
+            assert!(events == [ChatEvent::Content(text.clone())], "{}", &text[..20]);
+        }
+    }
+    assert!(Run::mistral(&"[THINK][/THINK]".repeat(count), usize::MAX, false).is_empty());
+    assert_eq!(Run::mistral(&"[TOOL_CALLS]f[ARGS]{}".repeat(count), usize::MAX, false).len(), count);
+    assert!(started.elapsed() < std::time::Duration::from_secs(20), "{:?}", started.elapsed());
+}
+
 #[test]
 fn one_piece_of_many_tags_is_read_in_time_proportional_to_it() {
     // The whole output at once, megabytes of it, tag after tag: read in
@@ -489,6 +738,13 @@ fn one_piece_of_many_tags_is_read_in_time_proportional_to_it() {
     assert!(events.iter().all(|e| matches!(e, ChatEvent::ToolCall(c) if c.arguments["city"] == "Kyoto")));
     let events: Vec<ChatEvent> = Run::whole(&"a \n<tool_call>".repeat(count), false);
     assert_eq!(events.len(), 1);
+    // End tags in values that never end, which are looked past at first.
+    for call in ["<tool_call>{\"</tool_call>", "<tool_call><function=f><parameter=a></tool_call>"] {
+        for end in ["", "\n"] {
+            let text: String = call.repeat(count) + end;
+            assert!(Run::whole(&text, false) == [ChatEvent::Content(text)], "{call}");
+        }
+    }
     assert!(started.elapsed() < std::time::Duration::from_secs(30), "{:?}", started.elapsed());
 }
 

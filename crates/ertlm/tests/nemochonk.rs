@@ -11,6 +11,8 @@ use ertlm_gguf::{GGUFArray, GGUFLimits, GGUFSplit, GGUFValue, GGUFWriter};
 use ertlm_quant::GGMLType;
 
 use common::Devices;
+use common::files::ModelFile;
+use common::sequences::Sequences;
 
 const TOKENS: [u32; 19] = [2, 9, 4, 5, 16, 13, 2, 8, 0, 7, 4, 31, 5, 9, 7, 17, 1, 0, 28];
 
@@ -217,6 +219,12 @@ impl TestWeights {
         self.writer.write_to(&mut file).unwrap();
     }
 
+    fn bytes(self) -> Vec<u8> {
+        let mut bytes: Vec<u8> = Vec::new();
+        self.writer.write_to(&mut bytes).unwrap();
+        bytes
+    }
+
     fn open(self) -> Weights {
         static CALLS: AtomicUsize = AtomicUsize::new(0);
         let call: usize = CALLS.fetch_add(1, Ordering::Relaxed);
@@ -333,4 +341,20 @@ fn long_sequences_do_not_depend_on_their_division() {
             assert!(difference < 1e-3, "chunks of {split}, position {position}: logits differ by {difference}");
         }
     }
+}
+
+#[test]
+fn a_changed_file_is_refused_or_runs() {
+    ModelFile::is_refused_or_runs(&TestWeights::new(false, false, false).bytes());
+}
+
+#[test]
+fn a_model_with_weights_nothing_reads_is_refused() {
+    ModelFile::takes_only(&TestWeights::new(false, false, false).bytes(), &[], &["blk.0.attn_q.bias", "blk.9.x"]);
+}
+
+#[test]
+fn sequences_used_in_any_order_equal_new_ones() {
+    let model: Arc<dyn Model> = TestWeights::new(true, false, false).load(&Devices::cpu(true)).unwrap();
+    Sequences::equal_new_ones(&model, 0..6);
 }

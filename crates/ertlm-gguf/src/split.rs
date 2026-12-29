@@ -145,6 +145,12 @@ impl GGUFSplit {
         &self.files
     }
 
+    /// An error if one of the files was written to since it was opened (see
+    /// [`GGUFFile::check_unchanged`]).
+    pub fn check_unchanged(&self) -> Result<(), GGUFError> {
+        self.files.iter().try_for_each(GGUFFile::check_unchanged)
+    }
+
     /// A metadata value of the first shard.
     pub fn get(&self, key: &str) -> Option<&GGUFValue> {
         self.files[0].header().get(key)

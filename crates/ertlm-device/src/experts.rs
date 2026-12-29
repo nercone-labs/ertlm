@@ -131,6 +131,8 @@ struct TileLimits {
     slots: u32,
     tiles: u32,
     out_rows: u32,
+    /// Workgroups that other dispatches take of the matrices' rows before these.
+    first_group: u32,
 }
 
 /// The formats and strides of experts of one shape.
@@ -361,7 +363,7 @@ fn many_gate_up<S: Float>(
         if is_valid(tile, limits) {
             let gate = tile.expert * 3;
             let (gate, up) = (experts.at(gate).get(), experts.at(gate + 1).get());
-            let first_row = Group::id().x * plan.rows();
+            let first_row = (limits.first_group + Group::id().x) * plan.rows();
             // SAFETY: the table holds matrices the host checked, and the
             // input has rows for whole tiles after its last slot.
             unsafe {
@@ -433,7 +435,7 @@ fn many_down<S: Float>(
                     products_of_tile::<S, 1>(
                         weights,
                         shape,
-                        Group::id().x * plan.rows(),
+                        (limits.first_group + Group::id().x) * plan.rows(),
                         input,
                         scales,
                         tile.first,
@@ -743,7 +745,6 @@ impl Device {
         self.check_f32(out, Size::product(&[out_rows, shape.hidden], "moe_experts")?, "moe_experts output")?;
         layout.index(n, out_rows)?;
         gate.limit()?;
-        self.spend(&[3, shape.hidden, shape.ff, jobs.iter().map(|job| job.rows.len()).sum()]);
         let mut written: Vec<bool> = vec![false; out_rows];
         let mut addresses: Vec<u64> = Vec::with_capacity(3 * jobs.len());
         let mut reached = Reached { grids: layout.grids(self)?, ..Reached::default() };
@@ -804,6 +805,7 @@ impl Device {
                 slots: Size::index(rows.len(), "slots")?,
                 tiles: count,
                 out_rows: Size::index(out_rows, "output rows")?,
+                first_group: 0,
             };
             let lists = Tiles {
                 experts: &experts.typed(addresses.len())?,
@@ -856,6 +858,7 @@ impl Device {
     ) -> Result<(), DeviceError> {
         let slots = lists.limits.slots as usize;
         let [gate_up, down] = layout.products(self, slots)?;
+        self.spend(&[3, layout.hidden, layout.ff, slots])?;
         let scratch = self.alloc(Size::product(&[slots, layout.ff, 4], "moe_experts scratch")?)?;
         let (tiles, output) = (lists.tiles.typed(lists.limits.tiles as usize)?, out.floats()?);
         let (rows, targets, middle) = (lists.rows.words(slots)?, lists.targets.words(slots)?, scratch.floats()?);
@@ -941,55 +944,84 @@ impl Device {
         let inputs = self.pack_inputs(x, Some(&rows), slots, layout.hidden, plan, plan.tokens() as usize)?;
         let (scales, middle) = (inputs.scales.floats()?, scratch.floats()?);
         let (limit, gated) = (gate.limit()?, gate.is_gated());
-        let mut kernel = if inputs.halves {
-            let values = inputs.values.typed::<half::f16>(inputs.values.bytes() / 2)?;
-            many_gate_up(
-                experts,
-                &tiles,
-                &live,
-                limits,
-                &values,
-                &scales,
-                gate_up,
-                limit,
-                &middle,
-                gated,
-                layout.gate,
-                plan,
-            )
-        } else {
-            let values = inputs.values.floats()?;
-            many_gate_up(
-                experts,
-                &tiles,
-                &live,
-                limits,
-                &values,
-                &scales,
-                gate_up,
-                limit,
-                &middle,
-                gated,
-                layout.gate,
-                plan,
-            )
+        let gate_up_of = |limits: TileLimits| {
+            if inputs.halves {
+                let values = inputs.values.typed::<half::f16>(inputs.values.bytes() / 2)?;
+                Ok(many_gate_up(
+                    experts,
+                    &tiles,
+                    &live,
+                    limits,
+                    &values,
+                    &scales,
+                    gate_up,
+                    limit,
+                    &middle,
+                    gated,
+                    layout.gate,
+                    plan,
+                ))
+            } else {
+                let values = inputs.values.floats()?;
+                Ok(many_gate_up(
+                    experts,
+                    &tiles,
+                    &live,
+                    limits,
+                    &values,
+                    &scales,
+                    gate_up,
+                    limit,
+                    &middle,
+                    gated,
+                    layout.gate,
+                    plan,
+                ))
+            }
         };
-        lists.reached.name_to(&mut kernel);
-        self.run(kernel, Dispatch::Groups([gate_up.rows.div_ceil(plan.rows()), across, 1]))?;
+        let matrices = if gated { 2 } else { 1 };
+        self.run_by_rows(lists, layout.ff, &[matrices, layout.hidden, slots], across, gate_up_of)?;
         drop(inputs);
 
         let inputs = self.pack_inputs(&scratch, None, slots, layout.ff, plan, plan.tokens() as usize)?;
         let (scales, targets) = (inputs.scales.floats()?, lists.targets.words(slots)?);
         let (output, format, depth) = (out.floats()?, layout.down, plan.depth(layout.ff, 1));
-        let mut kernel = if inputs.halves {
-            let values = inputs.values.typed::<half::f16>(inputs.values.bytes() / 2)?;
-            many_down(experts, &tiles, &live, limits, &targets, &values, &scales, down, &output, format, plan, depth)
-        } else {
-            let values = inputs.values.floats()?;
-            many_down(experts, &tiles, &live, limits, &targets, &values, &scales, down, &output, format, plan, depth)
+        let down_of = |limits: TileLimits| {
+            if inputs.halves {
+                let values = inputs.values.typed::<half::f16>(inputs.values.bytes() / 2)?;
+                Ok(many_down(
+                    experts, &tiles, &live, limits, &targets, &values, &scales, down, &output, format, plan, depth,
+                ))
+            } else {
+                let values = inputs.values.floats()?;
+                Ok(many_down(
+                    experts, &tiles, &live, limits, &targets, &values, &scales, down, &output, format, plan, depth,
+                ))
+            }
         };
-        lists.reached.name_to(&mut kernel);
-        self.run(kernel, Dispatch::Groups([down.rows.div_ceil(plan.rows()), across, 1]))
+        self.run_by_rows(lists, layout.hidden, &[layout.ff, slots], across, down_of)
+    }
+
+    /// Runs what `kernel` gives for the `rows` rows of matrices, each of which takes the product of
+    /// `factors` multiplications: in several dispatches where one would take too long.
+    fn run_by_rows(
+        &self,
+        lists: &Tiles<'_>,
+        rows: usize,
+        factors: &[usize],
+        across: u32,
+        kernel: impl Fn(TileLimits) -> Result<Invocation, DeviceError>,
+    ) -> Result<(), DeviceError> {
+        let of_group = lists.plan.rows() as usize;
+        for part in Device::portions(rows, of_group, factors) {
+            let first_group = Size::index(part.start / of_group, "expert rows")?;
+            let mut kernel = kernel(TileLimits { first_group, ..lists.limits })?;
+            lists.reached.name_to(&mut kernel);
+            self.spend(&[&[part.len()], factors].concat())?;
+            let groups = Size::index(part.len().div_ceil(of_group), "expert rows")?;
+            self.run(kernel, Dispatch::Groups([groups, across, 1]))?;
+        }
+        Ok(())
     }
 
     /// The routes of `n` tokens from their router `logits` (n rows of
@@ -1106,7 +1138,6 @@ impl Device {
         gate.limit()?;
         let hidden = shape.hidden;
         layout.index(lists.tokens, out_rows)?;
-        self.spend(&[3, hidden, shape.ff, lists.slots]);
         self.check_f32(x, Size::product(&[lists.tokens, hidden], "moe_experts_listed")?, "moe_experts_listed input")?;
         self.check_f32(out, Size::product(&[out_rows, hidden], "moe_experts_listed")?, "moe_experts_listed output")?;
         let mut addresses: Vec<u64> = Vec::with_capacity(3 * experts.len());
@@ -1121,6 +1152,7 @@ impl Device {
             slots: Size::index(lists.slots, "slots")?,
             tiles: Size::index(lists.max_tiles, "tiles")?,
             out_rows: Size::index(out_rows, "output rows")?,
+            first_group: 0,
         };
         let tiles = Tiles {
             experts: &table.typed(addresses.len())?,

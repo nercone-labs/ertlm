@@ -1068,17 +1068,21 @@ impl Device {
         let input = self.few_inputs(x, n, columns, share)?;
         let input = input.floats()?;
         let (tables, grids) = self.grids(format)?;
-        for product in products.iter_mut() {
+        // (The kernels compute a matrix's rows each by itself.)
+        let parts = products.iter().flat_map(|product| {
+            Device::portions(product.rows, plan.rows() as usize, &[columns, n]).map(move |rows| (product, rows))
+        });
+        for (product, rows) in parts {
             let shape = ProductShape {
-                rows: Size::index(product.rows, "rows")?,
+                rows: Size::index(rows.len(), "rows")?,
                 columns: Size::index(columns, "columns")?,
                 row_bytes: Size::index(row_bytes, "row_bytes")?,
                 tokens: Size::index(n, "n")?,
-                out_at: Size::index(product.out_at, "output")?,
+                out_at: Size::index(product.out_at + rows.start, "output")?,
                 out_row: Size::index(product.out_row, "output")?,
                 grids,
             };
-            let address = product.weights.address(product.offset);
+            let address = product.weights.address(product.offset + rows.start * row_bytes);
             let out = product.out.typed::<f32>(n * product.out_row)?;
             let (mut kernel, size) = match &packed {
                 Some(inputs) => {
@@ -1106,7 +1110,7 @@ impl Device {
             };
             kernel.uses(product.weights.memory(), mibri::Access::Read);
             kernel.uses(&tables, mibri::Access::Read);
-            self.spend(&[product.rows, columns, n]);
+            self.spend(&[rows.len(), columns, n])?;
             self.run(kernel, size)?;
         }
         Ok(())

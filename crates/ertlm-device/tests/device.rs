@@ -3,11 +3,12 @@
 
 mod common;
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use common::Fixture;
-use ertlm_device::{Device, DeviceSettings, PagePool};
+use ertlm_device::{BackendKind, Device, DeviceSettings, MemoryStatus, PagePool};
 
 /// The tests take turns: each counts what the hardware has.
 static ALONE: Mutex<()> = Mutex::new(());
@@ -19,7 +20,9 @@ fn a_gpu_goes_with_its_last_owner_and_shares_the_device() {
     let _alone = ALONE.lock().unwrap_or_else(PoisonError::into_inner);
     Fixture::each(|device| {
         const SIZE: usize = 64 << 20;
-        let limit = device.memory().1;
+        // (Memory of the host counts as taken there only once it is written to.)
+        let (free, limit) = device.memory();
+        let limit = if device.info().unified_memory { free / 2 } else { limit };
         let settings = || DeviceSettings { memory: Some(limit), ..DeviceSettings::default() };
         let first = Device::open(device.info(), settings()).unwrap();
         let second = Device::open(device.info(), settings()).unwrap();
@@ -145,5 +148,104 @@ fn a_pool_gives_unused_chunks_back() {
         assert_eq!(pool.trim(), 4 * PAGE);
         assert_eq!(pool.trim(), 0);
         assert!(pool.page().unwrap().on_device());
+    });
+}
+
+/// A device that uses the host's memory leaves what other programs hold of it.
+#[test]
+fn the_hosts_memory_is_free_as_far_as_nobody_holds_it() {
+    let _alone = ALONE.lock().unwrap_or_else(PoisonError::into_inner);
+    Fixture::each(|device| {
+        if ![BackendKind::CPU, BackendKind::Metal].contains(&device.info().backend) {
+            return;
+        }
+        let Some(host) = MemoryStatus::of_host() else { return };
+        // (Other programs may take or give a little meanwhile.)
+        assert!(device.memory().0 as u64 <= host.available + (256 << 20));
+        assert!(device.available() < device.memory().0);
+    });
+}
+
+/// Cache pages stop at the floor, where a card goes on in memory of the host:
+/// other work still finds memory.
+#[test]
+fn pages_leave_what_the_floor_keeps() {
+    let _alone = ALONE.lock().unwrap_or_else(PoisonError::into_inner);
+    Fixture::each(|device| {
+        const FLOOR: usize = 96 << 20;
+        let settings = DeviceSettings { memory: Some(512 << 20), ..DeviceSettings::default() };
+        let device = Device::open(device.info(), settings).unwrap();
+        let pool = PagePool::new(&device, 4 << 20, FLOOR).unwrap();
+        let mut pages = Vec::new();
+        for _ in 0..256 {
+            match pool.page() {
+                Ok(page) => pages.push(page),
+                Err(error) => {
+                    assert!(device.info().unified_memory && error.is_out_of_memory(), "{error}");
+                    break;
+                }
+            }
+        }
+        assert!(pages.len() > 32 && pages[0].on_device());
+        assert_eq!(pages.len() == 256, !device.info().unified_memory);
+        assert!(device.available() >= FLOOR);
+        assert!(device.alloc(FLOOR / 2).is_ok());
+    });
+}
+
+/// Memory that one pool took and no page uses is there for the pages of another.
+#[test]
+fn pages_find_the_memory_that_other_pools_left_unused() {
+    let _alone = ALONE.lock().unwrap_or_else(PoisonError::into_inner);
+    Fixture::each(|device| {
+        const FLOOR: usize = 32 << 20;
+        let settings = DeviceSettings { memory: Some(512 << 20), ..DeviceSettings::default() };
+        let device = Device::open(device.info(), settings).unwrap();
+        let first = PagePool::new(&device, 4 << 20, FLOOR).unwrap();
+        // (As many as it gets memory of the device for.)
+        let filled: Vec<_> = (0..128).map_while(|_| first.page().ok().filter(|page| page.on_device())).collect();
+        assert!(filled.len() > 64 && device.available() < FLOOR + (32 << 20));
+        drop(filled);
+        let unused = Arc::downgrade(&first);
+        device.set_reclaim(Some(Box::new(move |_| {
+            unused.upgrade().inspect(|pool| {
+                pool.trim();
+            });
+        })));
+        let second = PagePool::new(&device, 2 << 20, FLOOR).unwrap();
+        assert_eq!(second.page().unwrap().on_device(), device.info().unified_memory);
+    });
+}
+
+/// Nobody is asked to give memory up for what never fits, and for the rest only when
+/// nothing else is left: what uploads went through goes first.
+#[test]
+fn memory_is_taken_from_others_last() {
+    let _alone = ALONE.lock().unwrap_or_else(PoisonError::into_inner);
+    Fixture::each(|device| {
+        const LIMIT: usize = 512 << 20;
+        let settings = DeviceSettings { memory: Some(LIMIT), ..DeviceSettings::default() };
+        let device = Device::open(device.info(), settings).unwrap();
+        let asked = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&asked);
+        device.set_reclaim(Some(Box::new(move |_| {
+            counter.fetch_add(1, Ordering::Relaxed);
+        })));
+        assert!(device.alloc_exact(LIMIT).is_err_and(|error| error.is_out_of_memory()));
+        assert_eq!(asked.load(Ordering::Relaxed), 0);
+        let room = device.available();
+        let target = device.alloc(128 << 20).unwrap();
+        target.write_bytes_at(0, &vec![1; 40 << 20]).unwrap();
+        device.stream_behind(&target, &[0..5, Device::STREAM_PART..Device::STREAM_PART + 5], None, |_| ()).unwrap();
+        drop(target);
+        let whole = device.alloc_exact(room).unwrap();
+        assert_eq!(asked.load(Ordering::Relaxed), 0);
+        assert!(device.alloc_exact(room / 2).is_err());
+        assert_eq!(asked.load(Ordering::Relaxed), 1);
+        drop(whole);
+        // Uploads go on.
+        let target = device.alloc(4 << 20).unwrap();
+        target.write_bytes_at(0, &vec![7; 4 << 20]).unwrap();
+        assert!(target.download().unwrap().iter().all(|byte| *byte == 7));
     });
 }

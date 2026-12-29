@@ -15,6 +15,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use common::Devices;
+use common::files::ModelFile;
+use common::sequences::Sequences;
 use ertlm::{Architectures, Backend, DeviceOptions, Model, Sequence, Weights};
 use ertlm_gguf::{GGUFArray, GGUFLimits, GGUFSplit, GGUFValue, GGUFWriter};
 use ertlm_quant::GGMLType;
@@ -359,4 +361,24 @@ fn long_sequences_do_not_depend_on_their_division() {
             assert!(difference < 1e-3, "chunks of {split}, position {position}: logits differ by {difference}");
         }
     }
+}
+
+#[test]
+fn a_changed_file_is_refused_or_runs() {
+    ModelFile::is_refused_or_runs(&Model4::bytes());
+}
+
+#[test]
+fn a_model_with_weights_nothing_reads_is_refused() {
+    // (Layer 0 routes by token: a bias for its choice changes nothing.)
+    ModelFile::takes_only(
+        &Model4::bytes(),
+        &["blk.0.exp_probs_b.bias"],
+        &["blk.0.attn_q_a.bias", "blk.2.nextn.eh_proj.weight", "x"],
+    );
+}
+
+#[test]
+fn sequences_used_in_any_order_equal_new_ones() {
+    Sequences::equal_new_ones(&Model4::load(&Devices::cpu(true)), 0..6);
 }

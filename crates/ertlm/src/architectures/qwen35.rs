@@ -25,8 +25,10 @@ use crate::weights::Weights;
 /// The shape of a `qwen35` model, read from GGUF metadata.
 #[derive(Clone, Debug)]
 pub struct Qwen35Config {
-    /// Layers of the main model (the multi-token-prediction layers excluded).
+    /// Layers of the main model, and the blocks of the file with the
+    /// multi-token-prediction layers after them.
     pub layers: usize,
+    pub blocks: usize,
     pub hidden: usize,
     pub feed_forward: usize,
     pub vocabulary: usize,
@@ -180,6 +182,7 @@ impl Qwen35Config {
             .info;
         let config: Qwen35Config = Qwen35Config {
             layers,
+            blocks,
             hidden: w.usize("embedding_length")?,
             feed_forward: w.usize("feed_forward_length")?,
             vocabulary: embedding.rows() as usize,
@@ -263,17 +266,12 @@ impl Qwen35Model {
         let h: usize = c.hidden;
         let embedding: Matrix = weights.matrix("token_embd.weight", h, c.vocabulary)?;
         let separate = weights.has("output.weight");
-        let load = backend.dense_loader(weights.split().tensors().map(|t| t.info).filter(|t| {
-            match t.name.as_str() {
-                "token_embd.weight" => !separate,
-                "output.weight" | "output_norm.weight" => true,
-                name => name
-                    .strip_prefix("blk.")
-                    .and_then(|s| s.split_once('.'))
-                    .and_then(|(layer, _)| layer.parse::<usize>().ok())
-                    .is_some_and(|i| i < c.layers),
-            }
-        }))?;
+        let used = |name: &str| match name {
+            "token_embd.weight" => !separate,
+            "output.weight" | "output_norm.weight" => true,
+            _ => Weights::block_of(name).is_some_and(|i| i < c.layers),
+        };
+        let load = backend.dense_loader(weights.split().tensors().map(|t| t.info).filter(|t| used(&t.name)))?;
         let matrix = |name: &str, columns: usize, rows: usize| -> Result<Weight, EngineError> {
             Ok(load(&weights.matrix(name, columns, rows)?)?)
         };
@@ -332,12 +330,14 @@ impl Qwen35Model {
             vocabulary_size: c.vocabulary,
             tensor_bytes: weights.split().tensor_bytes(),
         };
+        let output_norm: Tensor = vector("output_norm.weight", &[h])?;
+        weights.check_unread(c.layers..c.blocks, |_, _| false)?;
         Ok(Qwen35Model {
             rope: match c.yarn {
                 Some(y) => Rope::new(c.rope_dimensions, c.rope_base).with_yarn(y),
                 None => Rope::new(c.rope_dimensions, c.rope_base),
             },
-            output_norm: vector("output_norm.weight", &[h])?,
+            output_norm,
             embedding,
             output,
             layers,

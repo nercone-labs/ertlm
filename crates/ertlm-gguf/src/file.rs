@@ -1,6 +1,8 @@
 use std::collections::{HashMap, TryReserveError};
-use std::fs::File;
+use std::fs::{File, Metadata};
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 use ertlm_quant::GGMLType;
 use memmap2::Mmap;
@@ -382,6 +384,7 @@ impl GGUFHeader {
 
         let mut tensors: Vec<GGUFTensorInfo> = reserved(n_tensors)?;
         let mut tensor_index: HashMap<String, usize> = index(n_tensors)?;
+        let mut next_offset: u64 = 0;
         for _ in 0..n_tensors {
             let name: String = c.string()?;
             let n_dims: u32 = c.u32()?;
@@ -400,10 +403,17 @@ impl GGUFHeader {
             let element_type: GGMLType = GGMLType::from_id(type_id)
                 .ok_or_else(|| GGUFError::Unsupported(format!("tensor {name}: element type {type_id}")))?;
             let offset: u64 = c.u64()?;
-            if !offset.is_multiple_of(alignment) {
-                return Err(GGUFError::Invalid(format!("tensor {name}: offset {offset} not aligned")));
+            // Tensors lie one after another, each from a multiple of the
+            // alignment on (ggml's rule): another offset is a damaged one,
+            // which would give this tensor the bytes of others.
+            if offset != next_offset {
+                return Err(GGUFError::Invalid(format!("tensor {name}: offset {offset}, expected {next_offset}")));
             }
             let bytes: u64 = GGUFTensorInfo::checked_size(&name, &dimensions, element_type)?;
+            next_offset = offset
+                .checked_add(bytes)
+                .and_then(|end: u64| end.checked_next_multiple_of(alignment))
+                .ok_or_else(|| GGUFError::Invalid(format!("tensor {name}: size overflows")))?;
             if tensor_index.insert(copy_text(&name)?, tensors.len()).is_some() {
                 return Err(GGUFError::Invalid(format!("duplicate tensor {name}")));
             }
@@ -439,12 +449,41 @@ impl GGUFHeader {
     }
 }
 
+/// What tells one state of a file from another without reading it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FileState {
+    length: u64,
+    /// `None` where the file system keeps no such time.
+    modified: Option<SystemTime>,
+    /// The device and the number of the file on it, where files have them.
+    identity: Option<(u64, u64)>,
+}
+
+impl FileState {
+    fn new(metadata: &Metadata) -> FileState {
+        #[cfg(unix)]
+        let identity: Option<(u64, u64)> = {
+            use std::os::unix::fs::MetadataExt;
+            Some((metadata.dev(), metadata.ino()))
+        };
+        #[cfg(not(unix))]
+        let identity: Option<(u64, u64)> = None;
+        FileState { length: metadata.len(), modified: metadata.modified().ok(), identity }
+    }
+}
+
 /// A GGUF file, memory-mapped.
 ///
 /// The mapping is read-only and shared; tensor data is never copied unless
-/// the caller copies it. The file must not be changed while it is open.
+/// the caller copies it. The file must not be written to while it is open:
+/// what is written shows in the tensors, and reading past the end of a file
+/// that was cut short ends the process. (`cp new.gguf model.gguf` does both.)
+/// To put another model in its place, write that under another name and
+/// rename it: the open file stays what it was. [`GGUFFile::check_unchanged`]
+/// finds most changes.
 pub struct GGUFFile {
     path: PathBuf,
+    state: FileState,
     map: Mmap,
     header: GGUFHeader,
 }
@@ -464,13 +503,21 @@ impl GGUFFile {
         memory: &mut HeaderMemory,
     ) -> Result<GGUFFile, GGUFError> {
         let file: File = File::open(path).map_err(|e| GGUFError::IO(path.to_path_buf(), e))?;
-        // SAFETY: the mapping is read-only. If another process truncates the
-        // file while it is mapped, reads fault; GGUF files are not written in
-        // place by any tool ErtLM knows of, and this is documented.
+        let metadata: Metadata = file.metadata().map_err(|e| GGUFError::IO(path.to_path_buf(), e))?;
+        let state: FileState = FileState::new(&metadata);
+        // SAFETY: the mapping is read-only here, which is not enough: the
+        // file must not change either, and no system lets a program forbid
+        // that to others. Who opens a file is told so (see [`GGUFFile`]).
+        // Against accidents every range is checked against the length of the
+        // mapping, never one read from the file later, so that a file that
+        // changes gives wrong numbers or a fault, and no access elsewhere.
         let map: Mmap = unsafe { Mmap::map(&file) }.map_err(|e| GGUFError::IO(path.to_path_buf(), e))?;
+        if map.len() as u64 != state.length {
+            return Err(GGUFError::Changed(path.to_path_buf()));
+        }
         let header: GGUFHeader = GGUFHeader::parse_header(&map, map.len() as u64, limits, memory)
             .map_err(|e| GGUFError::File(path.to_path_buf(), Box::new(e)))?;
-        Ok(GGUFFile { path: path.to_path_buf(), map, header })
+        Ok(GGUFFile { path: path.to_path_buf(), state, map, header })
     }
 
     pub fn path(&self) -> &Path {
@@ -479,6 +526,27 @@ impl GGUFFile {
 
     pub fn header(&self) -> &GGUFHeader {
         &self.header
+    }
+
+    /// An error if the file was written to since it was opened, by its
+    /// length and the time of its last change.
+    ///
+    /// A file that is no longer at its path (removed, renamed, or another in
+    /// its place) is no change: the mapping keeps the one that was opened.
+    /// (Where files have no number to know them by, not on Unix, another
+    /// file at the path is taken for a change.)
+    /// This finds a change after it was made. It does not find one that
+    /// restores both, nor keep a read from meeting one that comes later.
+    pub fn check_unchanged(&self) -> Result<(), GGUFError> {
+        let state: FileState = match std::fs::metadata(&self.path) {
+            Ok(metadata) => FileState::new(&metadata),
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(GGUFError::IO(self.path.clone(), e)),
+        };
+        if state.identity == self.state.identity && state != self.state {
+            return Err(GGUFError::Changed(self.path.clone()));
+        }
+        Ok(())
     }
 
     /// The whole mapped file.

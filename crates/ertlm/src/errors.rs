@@ -57,7 +57,10 @@ impl From<TokenizerError> for EngineError {
 
 impl From<ChatError> for EngineError {
     fn from(e: ChatError) -> EngineError {
-        EngineError::Chat(e)
+        match e {
+            ChatError::OutOfMemory(m) => EngineError::OutOfMemory(m),
+            e => EngineError::Chat(e),
+        }
     }
 }
 

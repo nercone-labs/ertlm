@@ -4,7 +4,8 @@
 //! from a [`PagePool`]: device memory while the device has room above a floor
 //! kept for work buffers, host memory after that, which the kernels read
 //! across the bus (about a tenth of the speed of device memory, and no
-//! copy). A copy of a cache ([`PagedKV::fork`]) shares its pages; a shared
+//! copy). Where the device's memory is the host's, there are no more pages then.
+//! A copy of a cache ([`PagedKV::fork`]) shares its pages; a shared
 //! page is copied only when one of the caches writes to it.
 
 use std::collections::{HashMap, HashSet};
@@ -237,7 +238,8 @@ fn store_bytes(rows: &[f32], values: &[f32], pages: &[u64], width: u32, start: u
 pub struct PagePool {
     device: Arc<Device>,
     page_bytes: usize,
-    /// Device memory left free for other work: pages beyond it are host memory.
+    /// Device memory left free for other work: pages beyond it are host memory,
+    /// if that is another.
     floor: usize,
     state: Mutex<PoolState>,
 }
@@ -333,7 +335,8 @@ impl PagePool {
     }
 
     /// A page: device memory if the pool has one free, is within its budget
-    /// or the device has room for a chunk above the floor, else host memory.
+    /// or the device has room for a chunk above the floor, else host memory. Out of
+    /// memory where that is the device's own: it would take what the floor keeps free.
     pub fn page(self: &Arc<PagePool>) -> Result<Page, DeviceError> {
         let mut state = Device::lock(&self.state);
         let chunk = (PagePool::CHUNK / self.page_bytes).max(1) * self.page_bytes;
@@ -341,7 +344,13 @@ impl PagePool {
             let within = (state.device_chunks.len() + 1).saturating_mul(chunk) <= state.budget;
             // Without the lock: an allocation may make others drop pages.
             drop(state);
-            let room = within || self.device.available() >= self.floor.saturating_add(chunk);
+            let wanted = self.floor.saturating_add(chunk);
+            let mut room = within || self.device.available() >= wanted;
+            if !room && self.device.info().unified_memory {
+                // (No other memory: what others have and do not use goes first.)
+                self.device.reclaim_for(wanted)?;
+                room = self.device.available() >= wanted;
+            }
             let buffer = match room.then(|| self.device.alloc_exact(chunk)) {
                 Some(Err(error)) if !error.is_out_of_memory() => return Err(error),
                 Some(Ok(buffer)) => Some(buffer),
@@ -359,6 +368,9 @@ impl PagePool {
             return Ok(Page { pool: Arc::clone(self), memory, device: true });
         }
         if state.free_host.is_empty() {
+            if self.device.info().unified_memory {
+                return Err(DeviceError::OutOfMemory { bytes: chunk });
+            }
             let pinned = self.device.pinned(chunk)?;
             state.free_host = self.cut(pinned.memory());
             state.host_chunks.push(pinned);
@@ -397,14 +409,45 @@ pub(crate) struct PageList {
     rows: usize,
     /// `None` for those that were forgotten, the first ones.
     pages: Vec<Option<Arc<Page>>>,
+    chunks: ChunkList,
     /// The pages' addresses on the device; the first `table_valid` are current.
-    table: Option<DeviceBuffer>,
+    table: Option<Box<DeviceBuffer>>,
     table_valid: usize,
+}
+
+/// The chunks that the first pages of a list lie in, each once.
+#[derive(Default)]
+struct ChunkList {
+    chunks: Vec<Buffer<u8>>,
+    /// Their addresses.
+    known: HashSet<u64>,
+    /// How many pages were looked at.
+    pages: usize,
+}
+
+impl ChunkList {
+    /// Look at the pages after those that were, up to all of `pages`.
+    fn follow(&mut self, pages: &[Option<Arc<Page>>]) {
+        for page in pages[self.pages..].iter().flatten() {
+            let chunk = &page.memory.chunk;
+            if self.known.insert(chunk.pointer().address()) {
+                self.chunks.push(chunk.clone());
+            }
+        }
+        self.pages = pages.len();
+    }
 }
 
 impl PageList {
     pub fn new(pool: &Arc<PagePool>, rows: usize) -> PageList {
-        PageList { pool: Arc::clone(pool), rows, pages: Vec::new(), table: None, table_valid: 0 }
+        PageList {
+            pool: Arc::clone(pool),
+            rows,
+            pages: Vec::new(),
+            chunks: ChunkList::default(),
+            table: None,
+            table_valid: 0,
+        }
     }
 
     pub fn pool(&self) -> &Arc<PagePool> {
@@ -419,11 +462,17 @@ impl PageList {
     pub fn truncate(&mut self, rows: usize) {
         self.pages.truncate(rows.div_ceil(self.rows));
         self.table_valid = self.table_valid.min(self.pages.len());
+        if self.chunks.pages > self.pages.len() {
+            self.chunks = ChunkList::default();
+        }
     }
 
     /// Give up the pages that only hold rows before `row`.
     pub fn forget(&mut self, row: usize) {
-        self.pages.iter_mut().take(row / self.rows).for_each(|page| *page = None);
+        for page in self.pages.iter_mut().take(row / self.rows).filter(|page| page.is_some()) {
+            *page = None;
+            self.chunks = ChunkList::default();
+        }
     }
 
     /// The first row that is still there.
@@ -446,6 +495,7 @@ impl PageList {
                 self.pool.device.record(|commands| commands.copy(from, to).map(|_| ()))?;
                 self.pages[i] = Some(Arc::new(page));
                 self.table_valid = self.table_valid.min(i);
+                self.chunks = ChunkList::default();
             }
         }
         Ok(())
@@ -455,7 +505,7 @@ impl PageList {
     pub fn table(&mut self) -> Result<Buffer<u64>, DeviceError> {
         let count = self.pages.len().max(1);
         if self.table.as_ref().is_none_or(|table| table.bytes() < count * 8) {
-            self.table = Some(self.pool.device.alloc((count * 8).next_power_of_two())?);
+            self.table = Some(self.pool.device.alloc((count * 8).next_power_of_two())?.into());
             self.table_valid = 0;
         }
         let Some(table) = &self.table else { return Err(DeviceError::argument("page table: no memory")) };
@@ -471,16 +521,17 @@ impl PageList {
 
     /// Tell a kernel which memory it reaches through the table: that of the
     /// rows from `first` on.
-    pub fn name_to(&self, kernel: &mut Invocation, first: usize, access: Access) {
-        let mut named: Vec<u64> = Vec::new();
-        for page in self.pages.iter().skip(first / self.rows).flatten() {
-            let chunk = &page.memory.chunk;
-            let address = chunk.pointer().address();
-            if !named.contains(&address) {
-                named.push(address);
-                kernel.uses(chunk, access);
-            }
-        }
+    pub fn name_to(&mut self, kernel: &mut Invocation, first: usize, access: Access) {
+        let mut some = ChunkList::default();
+        let chunks = if first < self.rows {
+            // (Kept: every token's attention reads all.)
+            self.chunks.follow(&self.pages);
+            &self.chunks
+        } else {
+            some.follow(self.pages.get(first / self.rows..).unwrap_or_default());
+            &some
+        };
+        chunks.chunks.iter().for_each(|chunk| kernel.uses(chunk, access));
     }
 
     /// Pages in device memory and in host memory.

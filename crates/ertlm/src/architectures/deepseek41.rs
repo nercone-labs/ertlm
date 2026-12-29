@@ -205,7 +205,11 @@ impl DeepSeek41Config {
                 let source: usize = w.usize("attention.indexer.candidate_source_layer")?;
                 let blocks: usize = w.usize("attention.indexer.candidate_top_k_blocks")?;
                 let size: usize = w.usize("attention.indexer.candidate_block_size")?;
-                if source >= layers || index_source[source] != Some(source) || blocks == 0 || size == 0 {
+                if source >= layers
+                    || index_source[source] != Some(source)
+                    || blocks == 0
+                    || !(1..=DeepSeek4Config::MAX_DIMENSION).contains(&size)
+                {
                     return Err(invalid("candidate selection without an index source, blocks or block size".into()));
                 }
                 for i in source + 1..layers {
@@ -397,6 +401,13 @@ impl DeepSeek41Model {
         for (layer, placed) in layers.iter_mut().zip(b.experts(experts)?) {
             layer.experts = Some(placed);
         }
+        weights.check_unread(base.layers..base.blocks, |i, name| {
+            // V4's table for routing by token, which V4.1 does not do.
+            let table = i < base.hash_layers && name.ends_with(".ffn_gate_tid2eid.weight");
+            // The softmax of the only score of a block of one row is 1.
+            let single = base.compress_ratios.get(i) == Some(&1) && name.ends_with(".attn_compressor_gate.weight");
+            table || single
+        })?;
         let info: ModelInfo = ModelInfo {
             architecture: DeepSeek41Config::ARCHITECTURE.into(),
             name: weights.split().get("general.name").and_then(GGUFValue::as_str).map(str::to_string),

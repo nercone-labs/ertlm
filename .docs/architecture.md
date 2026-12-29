@@ -163,6 +163,30 @@ joined by a **residual**:
 The components would be written once and shared. A new architecture would be a
 new mapping, not a new engine.
 
+A model is refused if its file holds a tensor that nothing read (`Weights::check_unread`, which
+llama.cpp does by counting them). `Weights` remembers every tensor it hands out. A file with biases
+this implementation does not know, with more layers than its metadata says, or without the key that
+tells the prediction layers from the others used to load, and answered as another
+model would. An architecture names what it does without, each with the reason why that changes no answer:
+
+- The blocks of the prediction layers, which only guess tokens that the model then checks.
+- `exp_probs_b.bias` where DeepSeek V4 routes by token, as there is no choice for it to change;
+  V4's table for that in a file of V4.1, which does not route so; and the scores of V4.1's blocks of one
+  position, whose softmax is 1.
+
+Tables of rope frequencies are not among them: they stand for a scaling of the rope, and a rope without it
+is wrong. Considered and set aside: a warning, which nobody sees who
+calls the library or reads the answers of a server.
+
+A value of the metadata must be finite as the `f32` it is computed with, and so must the biases by which experts
+are chosen, the clamps, the scales and the constants of hyper-connections (`Weights::positive`, `Routing::validate`,
+`Manifold::validate`). An epsilon of 1e300 made every logit equal, and a bias that is no number chose
+experts by chance: both gave answers. Whatever loads must also run, so sizes that
+a kernel refuses are refused at load.
+
+The tokenizer must have as many tokens as the embedding has rows. The model chose tokens without
+a text otherwise, which were missing in the answer (an end token among them would never end one).
+
 ### Placement
 
 `Backend` decides where each weight lives. Every weight has a *read rate*:
@@ -197,11 +221,25 @@ while the model runs.
   that wait together from giving it back twice.
 - Work beside the main queue fails by itself. Some drivers signal its end as
   that of any other, so `Device::check_copies` looks at every such copy, and reports a failure to
-  every thread, not only to the one that found it. It also waits for copies that are over: with Mibri 1.0
-  only that lets go of the memory they used.
+  every thread, not only to the one that found it. It also waits for copies that are over: only
+  that lets go of the memory they used (`Fence::is_done` just asks).
 - Not too much work is handed over at once (`Device::spend`, `Device::HEAVY`): systems end work of a
   card that takes some seconds, and the device is lost then, for good. The operations say how many
   multiplications they take, which is right to a small factor on every card.
+- Nor is one dispatch too much (`Device::portions`), as nothing else can end it sooner: one attention of 24 heads of 256
+  values, of 576 tokens over 256K positions, took an M5 3.7 s, and two are the most with AMD's driver on Linux. What
+  grows with tokens times positions or experts is divided for several dispatches, each counted by itself:
+  - Products and experts by rows of the matrices, in the rows that a workgroup takes.
+  - Attention by tokens, in those of a workgroup, and each portion as an attention of its own: with fewer tokens it
+    divides the positions into more parts, as many as fill the device (`Splits`). Dividing the positions alone was
+    considered: their parts need room for a result of each token and head at the same time, which is hundreds of
+    megabytes in the case above. The tokens of one workgroup stay together. Over a million positions they take one and a
+    half times as much as intended.
+  - The scores of keys by tokens, which were in parts already for want of memory.
+  - Not the Gated DeltaNet: 18000 tokens, more than any pass has, take a third of what is allowed
+    with the largest state of a supported model.
+  What is small enough stays one dispatch of the same kernel. On an M5 nothing got slower by it: the attention above took 3.57 s
+  in twelve parts for 3.59 in one.
 
 #### The reserve
 
@@ -232,6 +270,12 @@ is free, which is always the case for a dense model that fills the card. A floor
 of 0.5 GiB measured the same at 4K and 16K (11.7 and 8.6 tok/s), and one of 0.25
 left too little for passes of 1024, so the default stays.
 
+A device that uses the host's memory has no other for pages. They took it all the same
+once, past the floor: one long sequence left not 4 KiB for the work of any other. Now a page is
+refused there, once nobody has pages or experts left to give up (`Device::reclaim_for`), and that sequence alone runs out of memory. The floor is lower there, half of
+`Device::margin` (256 MiB, beyond the margin's own 512): passes have 512 tokens, and a floor for the long passes of cards
+would refuse small models on machines with 8 or 16 GiB that they run on.
+
 These are estimates, and other programs take memory too. A pass that finds none
 is no failed request (`Engine::prefill`): its sequence is dropped and the prompt
 starts again, first without the prefix cache's sequences, then in passes half as
@@ -242,6 +286,14 @@ short prompt was far below what fits. Before, the same 27B with a reserve of 0.8
 answered every prompt of 2048 tokens with an error; now it runs (449 / 12.6).
 `ComputeError::OutOfMemory` is an error of its own for this: no other failure is worth a
 second try. The server answers what remains of them with 503, not 500.
+
+A pass that finds no memory while an answer is written does not end it either (`Generation::recover`). The
+sequence is dropped with the cached ones, and made again from the tokens it was given, as a prompt is, with the last one
+that was to run. The sampler and the text are not touched, so the answer is the same. Such an answer
+guesses no more: a pass over guesses takes more memory than one over a token, and guesses may never cost an
+answer. It happens three times for an answer at most: each time everything is computed again, and
+memory that is short that often will not suffice. The tokens are kept for this whether or not something else
+needs them (four bytes each).
 
 What exists today:
 
@@ -289,7 +341,9 @@ What exists today:
   `DeviceOptions::keep_bytes` exempts small 16-bit matrices from Q8_0
   compaction by original byte count. The pinned copy, stream layout and
   slot allocation use the same policy. A background move follows the
-  format recorded in its destination slot.
+  format recorded in its destination slot. A block with NaN in it gets NaN
+  for its scale (`GGMLType::quantize`): the codes have none, and as code 0
+  a damaged weight was a plain zero on the GPU and NaN everywhere else.
 - `Backend::experts` receives the experts of every layer at once and gives
   each layer the same number of VRAM slots (each layer routes the same number
   of experts per token, so none needs the room more). Which experts start in
@@ -417,7 +471,7 @@ work (`ProductPlan`). On the processor:
   is one load. This alone was a factor of five to ten.
 - **No barriers.** A workgroup is one subgroup. Barriers cut a kernel into pieces that
   Mibri runs one after the other for all subgroups, with everything in between in memory.
-- **Few tokens multiply integers** (`Share::Words`), except for plain floats, IQ4 and FP4. Inputs are rounded to signed bytes
+- **Few tokens multiply integers** (`Share::Words`), except for plain floats and FP4. Inputs are rounded to signed bytes
   (`CodedInputs`, a unit for each 32 values) and multiplied with the codes of the
   weights by `dot4_signed`. `DeviceOptions::exact` (`--exact`) turns that off. A
   NaN or an infinity among the inputs becomes the unit of its run, and so reaches every result.
@@ -426,7 +480,22 @@ work (`ProductPlan`). On the processor:
 - **What belongs to whole runs is computed for eight at a time** (`CodedRuns`). A K-quant
   block has eight or sixteen scales, packed in six bits. Computed for each run by itself they
   took more than half of all instructions. Now each of eight lanes has the scale of one
-  run, and a run takes its own from there with `Subgroup::shuffle`.
+  run, and a run takes its own from there with `Subgroup::shuffle`. This holds for every type:
+  what is not written out for a type comes from decoding the run whose number is the lane's.
+- **Words are loaded from where they are** (`Bytes::shared`). Graphics cards read words at multiples of four only, so a word
+  is made of two. Processors need not do that, and it kept their compilers from vectors.
+- **The entries of IQ4 are signed bytes, too** (`Codes::entries`). Looking them up takes more than the
+  product does, but less than half of what products of floats took.
+
+  2048 x 2048, one token, on a Ryzen 9 5900XT, microseconds:
+
+  | | Q4_1 | Q5_0 | Q5_1 | Q2_K | Q3_K | IQ4_NL | IQ4_XS | Q4_K |
+  |---|---|---|---|---|---|---|---|---|
+  | Before | 47 | 181 | 216 | 49 | 57 | 120 | 125 | 33 |
+  | Now | 33 | 36 | 41 | 31 | 42 | 75 | 72 | 33 |
+- **Long sums are several short ones** (`HeldRows::sum` of Gated DeltaNets). Each addition waits for the one before, four cycles on most processors.
+  With four sums side by side the recurrence takes an eighth less on the Ryzen and about a fifth less on an M5. `Language::any_order`, which leaves that to the compiler,
+  gave 1 to 6% there: the lanes are vectors already, and it does not divide their sums further.
 - **Experts are divided by their number of tokens** (`Device::halves`). A card computes
   tiles of up to four tokens as if all had four, which costs it nothing. A
   processor would multiply by tokens that are not there.
@@ -440,6 +509,8 @@ kernels ask for, and Accelerate's; `MemoryLocation::DeviceWrite`. Its documentat
 
 Set aside:
 
+- More or fewer than 16 tiles of tokens for each unpacking of weights (`ProductPlan::TOKEN_TILES`). Prompts of 1024 tokens of Qwen3.5 0.8B on the Ryzen:
+  616 to 622 tok/s with 4, 620 to 633 with 8, 654 to 682 with 16, 548 to 562 with 32, 471 to 476 with 64, whose inputs leave the second cache.
 - A type of its own for halves, as inputs of the tiles: the processor would only convert them.
 - Packing the inputs of many tokens in the order of the tiles: 10% faster at 16 tokens, nothing
   from 64 on, for a second layout that everything that reads them must know.
@@ -481,9 +552,24 @@ The interface is safe: every operation checks the sizes, offsets and owners
 of its buffers before a kernel sees them. Inside, kernels reach weights by
 address, which Mibri cannot check, so those checks are what keeps them in
 bounds. Kernels that read much run without Mibri's own bounds checks
-(`Language::unchecked`) for the same reason: an index that depends on data
+(`Language::unchecked`): an index that depends on data
 must be limited in the kernel, and rows, tokens or heads that do not exist
 must not be read, not even to throw the value away.
+
+Mibri 2.0 leaves most checks out by itself, but not all. Set aside: having them as a second line of defence. On the RX 9060 XT through Vulkan, and an M5:
+
+| | Without checks | With checks |
+|---|---|---|
+| Product of 4096 x 2048 with one token, Q4_K | 13.2 us | 21.4 us |
+| with 2048 tokens | 727 us | 743 us |
+| Attention, one token over 1024 positions | 46 us | 73 us |
+| 4096 tokens over 8192 | 16.31 ms | 16.37 ms |
+| 512 tokens over 2048 (M5) | 5.6 ms | 6.5 ms |
+| Gated DeltaNet, 512 tokens | 447 us | 611 us |
+| Routed experts, 64 tokens | 2.2 ms | 2.5 ms |
+
+They would not cover the weights and the pages of caches either, which kernels reach by address. So what is checked on the host, and
+limited in the kernel where a device made it, has to be right with or without them.
 
 #### Kernels compiled with the program
 
@@ -509,15 +595,19 @@ prompt and generation in tok/s, code forbidden by the system itself:
   the feature `precompiled`, floats would be twice as fast for Q4_0 and Q4_1. That was not worth a rule of its own.
 - **Codes lie at any address.** Products of bytes read them as words, which start at multiples of four only by chance. Before Mibri 1.0.1 only
   Cranelift made code that may do so. Mibri's interpreter and what it wrote as Rust took them for aligned words: undefined behaviour, although the results were
-  right. Keep to 1.0.1 or newer.
-- **Not every kernel.** Each type, number of tokens and size of heads is a kernel of its own. All of them for 18 types were 735, a million lines of
-  Rust. There are about 400 now: those for the types of nearly all published files, experts with up to 128
+  right.
+- **Not every kernel.** Each type, number of tokens and size of heads is a kernel of its own. There are about 630 now: those
+  for the types of nearly all published files, experts with up to 128
   tokens each on average, and the heads, experts and indexers that the `config.json` of the supported models name. A guess is not enough there: the
   first list had indexers of 16 heads, where the models have 4, 32 and 64, and nothing says so but the time it
   takes. `nemochonk` is missing: its streams, attention and experts take kernels of their own.
   Constants of kernels that only depend on the model, and gain nothing, are better arguments (`heads` of `normalize_queries_and_keys` was one).
-- They take 40 seconds of the build on an M5, with 16 `codegen-units`. (Mibri 1.0.0 put all of them into one file and one value, which took
-  more than ten minutes. Since 1.0.1 each has a file, and `precompiled!(static KERNELS)` a module for each.)
+- **IQ1_S to IQ3_S belong to them**, although few files have them: they are what experts of the largest models are stored in, and those are what
+  processors compute. Compiled ahead a product with one token takes a third of the time (2048 x 2048 on the Ryzen: 50 instead of 153 us for
+  IQ1_S, 70 instead of 221 for IQ2_XXS, 70 instead of 226 for IQ3_XXS). They make the build of this crate take 103 instead of 68 seconds there, and the
+  program 6 MB larger. The interpreter's hundredth of the speed would be too slow for such models altogether.
+- With 16 `codegen-units`. (Each kernel has a file, and `precompiled!(static KERNELS)` a module for each. With all of them in one value, as in the
+  first version of Mibri that could do this, the build took more than ten minutes.)
 - **Only AVX2 on x86-64.** Older processors would double the time of the build for everybody.
 - Without optimization the kernels are slower than interpreted ones, and for size (`s`, `z`) 15 times slower than those
   of the compiler at run time, so the build script makes them for `opt-level` 2 and 3 only, and the workspace
@@ -583,6 +673,19 @@ beside the GPU must call `Device::start` first: without it the last few
 operations wait until something reads a result, and host and GPU work in
 turn. Copies that run beside the kernels go to a second queue; work that
 uses what they write waits for their fence.
+
+Set aside, each measured with Qwen3.5 0.8B on the RX 9060 XT, where a token takes 432 commands and hardly any time to compute:
+
+- **A `Plan` of Mibri's for a token**, which records its commands once and submits them again for every token. Replayed with nothing for the
+  host to do, those commands take 3.70 ms through Vulkan, and 4.7 through HIP. Generation takes 3.85 and 5.4: the host records while
+  the card computes. So 4% (12% with HIP) is all there is to gain with the smallest model, and less with
+  any other. For that every position would have to come from a buffer instead of an argument, all temporaries of a token
+  would stay allocated, and a plan would end with every new page of a cache.
+- **`Commands::finish` for each batch**, which moves independent commands together: 2% slower (259 against 264 tok/s). The operations are
+  in a good order already.
+- **Asking for the end of work instead of waiting for it**: an operation and the copy of its result take 49 instead of 60 microseconds
+  through Vulkan, and the same through HIP, for a core that is busy all the time.
+- Other limits than 48 and 6 commands (`Device::BATCH`, `Device::EAGER`): 241 to 258 tok/s against 255.
 
 #### Matrix products
 
@@ -686,8 +789,22 @@ have 8 tokens, on Apple's GPUs 2: longer ones need more registers than an M5 has
   nothing fails: the driver moves buffers to the host, and kernels that read
   them slow down several times. A limit (`--gpu-memory`) counts what every
   `GPU` on the device allocated, dropped buffers until the work that uses them
-  is over. Where the device uses the host's memory only the limit counts: what
-  Metal recommends unless one is given.
+  is over.
+- Where the device uses the host's memory, both count too. With the limit alone (what Metal recommends, or all
+  memory for the processor) 25 GiB of 32 were free while other programs left 17: caches could grow until
+  Linux ended the process, and the prefix cache never made room before. Weights that are read in place in
+  the model file are treated apart, as the system takes such pages back when it needs them. What it says about them
+  (measured on an M5 with a file of 6 GiB) differs:
+  - Pages that the processor has read count as available, before and after.
+  - Pages that a Metal kernel has read are fixed, count as taken, and stay so for more than two seconds after the last
+    use. So the bytes used in place are added to what the driver says (`Device::free`). While the pages are not fixed that is
+    too much, and the limit is what holds.
+  - Whether weights may be read in place depends on the limit alone (`Device::unclaimed`), so that a model
+    larger than what is free now stays in place.
+- An allocation that does not fit first gives the pooled temporaries back, then the memory that uploads go through (up to
+  192 MiB of a card's own with Vulkan), and only then asks for caches and experts (`Device::set_reclaim`). It asks
+  nobody if it is larger than the limit: a pass that was much too long took all experts from the device once,
+  and failed all the same.
 - With Vulkan, Mibri takes 64 MiB (`Device::BLOCK`) from the driver at a time for
   buffers of up to half of that, and a block goes back only when all of it is
   free. So blocks of experts that are smaller are sized to fill one, and are
@@ -865,7 +982,8 @@ ranges it pinned with a count of the registrations using each: a
 registration pins only the pages no other one has, pages are unpinned with
 their last user, and a copy from a registration is split where its source
 crosses from one pinned range to the next (HIP refused a source spanning
-two). Dropping a registration still waits for the copies from it. Refusing
+two). Dropping a registration still waits for the copies from it, and the driver lets go of its pages
+with the list of ranges locked: whoever registers them at that moment must find them either in use or free. Refusing
 overlapping ranges instead (the first fix) left the experts' tensors, which
 meet at shared pages, without their pinned memory.
 
@@ -1022,6 +1140,9 @@ architecture with a rope uses it.
   rotation, `Device::heads` and the GPU indexer keys. The inverse rotation
   divides by it.
 
+`Engine::exceeded_context` tells of a context longer than the one trained for (or than the scaling makes of it),
+which is allowed, as in llama.cpp, but makes answers worse: whoever loads a model can warn.
+
 Qwen3.5 files do not turn YaRN on, although Qwen documents it for contexts
 past 262,144 tokens (factor 4 for 1M). It changes short-context output, so
 Qwen asks to enable it only when needed. Rather than add a YaRN option of
@@ -1076,8 +1197,8 @@ cost more than the model's last layer:
 
 ### Chat render budgets
 
-`JinjaFormat` checks the 4 MiB source limit before parsing and gives
-each render 4,194,304 units of [MiniJinja fuel](https://github.com/mitsuhiko/minijinja/blob/3.1.0/minijinja/src/environment.rs#L547).
+`JinjaFormat` checks the 256 KiB source limit before parsing and gives
+each render 2,097,152 units of [MiniJinja fuel](https://github.com/mitsuhiko/minijinja/blob/3.1.0/minijinja/src/environment.rs#L547).
 The custom `tojson` filter charges for items and string bytes as it
 iterates, ignores iterator capacity hints, and bounds its own output
 before returning to the VM. The JSON conversion and message escaping
@@ -1086,7 +1207,43 @@ render at 64 MiB before placeholder decoding, and splitting that text
 into segments has its own limit of 1,048,576. A failed render discards
 its partial output. These budgets cover the render and selected
 intermediate values. They do not bound all allocations in dependencies
-or provide isolation for untrusted templates.
+or provide isolation for untrusted templates: a value that holds another
+twice, forty times over, costs little fuel and is compared or turned into a
+string in 2^40 steps, and a namespace put into itself is compared without end.
+
+MiniJinja also walks nested values (to print, compare, hash and drop them) and
+nested expressions (to parse, compile and drop them) by recursion, and bounds
+neither depth. On the 2 MiB stack of a server's thread, 40,000 lists in each
+other ended the process when they were dropped, and 10,000 when they were
+printed. A template is therefore compiled and rendered on a thread with a
+stack of its own (`limits::on_deep_stack`), large enough for all that the fuel
+and the source allow to be nested:
+
+| Bytes of stack a level | AArch64, development | release | x86-64, development | release |
+|---|---|---|---|---|
+| list printed (1.5 fuel a level) | 450 | 402 | 418 | 386 |
+| list compared (1.5, for both) | 386 | 402 | 370 | 402 |
+| list hashed, dropped | 306, 96 | 193, 129 | 289, 113 | 177, 129 |
+| map printed, compared (3) | 531 | 498, 563 | 482, 515 | 466, 547 |
+| lazy filters over each other (7.5) | 880 | 672 | | |
+| `-` or `not` before an expression (1 byte of source at least) | 432 | 432 | 416 | 384 |
+
+(What is blank was not measured.)
+
+The worst is 300 bytes for a unit of fuel, 600 MiB for all of it, and 440 for
+a byte of source, 110 MiB. The stack has 768 MiB, reserved as address space
+only, which is 384 a unit. A test nests as deep as a quarter more fuel allows.
+The fuel was twice as much, and the stack for it would have been 1.5 GiB; what
+is left renders 16,000 messages (1.3 million units with the templates of Qwen)
+or 4 MB of text in one message (1.9 million). The source was 4 MiB; real
+templates have some ten thousand bytes, and compiling a nested expression
+takes time with the square of its length. A thread for each render costs 40
+microseconds. One that cannot be made is an error for want of memory (503),
+not the client's. Set aside: a bound on the depth of values (MiniJinja has no
+place to put it: lists are built by its own instructions), rendering in a
+process of its own (a second program to ship and to talk to, for templates
+that are said to be trusted) and MiniJinja's `stacker` feature (it covers
+calls of macros and blocks, not values).
 
 ### Prompts and control tokens
 
@@ -1208,12 +1365,35 @@ special tokens only inside runs of scaffold:
   there was of its arguments (`rm -rf /` of a longer path, or without the
   parameter that was still to come), as valid JSON that only the finish
   reason told apart. A call is one once its function has ended, or its
-  JSON object is whole. Text that may still become a tag is held back; the white
+  JSON object is whole. A call that gives a parameter twice is none
+  either, in the XML form or as JSON (`ExactJSON`): `/tmp/a` and then `/` for one path was a call with the last. Text that may still become a tag is held back; the white
   space held back before a possible tool call, and the newlines before a
   possible end of reasoning, are not read again with each new piece (a
   model that wrote only white space cost time with the square of it: 27 s
   for 80,000 pieces of 16 spaces), and what follows a tag is not copied
   at each tag (one piece of 4 MB of tags took 51 s).
+- An end tag inside a value belongs to the value (`CallEnd`): a call that
+  writes a file with `</tool_call>` in it was text. So that a value the model
+  forgot to end does not take what follows for its own, the tag was the end
+  after all if a JSON string runs over its line, if what ends as an object is no JSON
+  (a quote in later text closes the string, too), if `<tool_call>` comes before
+  that, or if the output ends. The price is that a value with two
+  examples of calls in it is still no call. Each byte is read once.
+- Values are read by the type the schema gives, looked for in `anyOf`, `oneOf`,
+  `allOf`, `enum`, `const` and `$ref` too: Pydantic writes an optional string
+  as `anyOf` of a string and null, for which no type was found, so that `1.10`
+  became `1.1` and the hash `1234567e10` a number. The search reads each of at
+  most 256 schemas once, since schemas can refer to each other in circles.
+  `ExactJSON` reads JSON without changing a number: serde_json turns an integer
+  of more than 64 bits into the nearest float (an id of 23 digits into another
+  one), so those become strings of their digits. Set aside: serde_json's
+  `arbitrary_precision`, which keeps them numbers but changes `Number` for
+  every crate of the build, and most clients read them as floats again.
+- Mistral's parser looked for each marker through all the rest at every
+  marker, and went through what an unfinished call held once for each call
+  inside it (16,000 beginnings of calls took 2.5 s at the end of the output,
+  and time grew with the square). It reads the text once now, and what stood
+  in the arguments of a call that is none is text as a whole.
 - End-of-generation tokens are also found by their text among the control
   tokens (`<|im_end|>`, `<|endoftext|>`, `</s>` and DeepSeek's), as
   llama.cpp does: a file whose metadata names one of them does not stop at
@@ -1271,12 +1451,42 @@ combined size once while opening the files.
 Shapes follow ggml's reader,
 checked against its source: a tensor without dimensions has one element,
 one with a zero dimension none, and the element count must not overflow.
+Every tensor must begin where the one before ends, at the next multiple of
+the alignment, which ggml's reader asks for as well: any other offset inside
+the file was accepted, and a tensor with a damaged one had the weights of its
+neighbours without a word.
 The writer still refuses a tensor without dimensions. The loaders refuse
 empty matrices and vectors, so a zero-sized tensor never reaches a kernel.
 A file that is one shard of a split (by its `split.count`) under a name
 that is not a shard's is refused unless opened alone (`--single-file`):
 loaded as a whole model, most of its tensors would be missing with errors
 that do not say why. Errors from reading a file name the file.
+
+The mapping shows what is written to the file, and a read past the end of a
+file that was cut short is a signal that ends the process (`cp` over a model
+does both). No system lets a program forbid that, so users are told to replace
+a model by renaming (`docs/cli.md`), which leaves the mapped file as it was.
+`GGUFSplit::check_unchanged` compares the length and the time of the last
+change with those at opening. The engine asks it before each request
+(`Engine::check_files`): from then on every request fails, and
+`/api/v1/health` says so. Only the file with the same device and inode number is
+compared: another file at the path is a replacement. Set aside: keeping the
+files open to ask them (a descriptor for each of hundreds of shards, where
+macOS allows 256 by default), reading weights into memory of our own (a second
+copy of a model that may be larger than the RAM) and advisory locks (`cp` does
+not ask for them).
+
+### Tokenizer metadata
+
+A key that is there but makes no sense (token types that are no list of them, an
+id outside the vocabulary, a beginning token that is to be added and is not
+named) is an error when the model is loaded. Taken for missing, as they were,
+answers ran on past the end the file had named, and prompts went without
+their beginning. A file without token types does not say which tokens are
+control tokens: it is refused if it has a chat template, whose
+`<|im_start|>` would be a dozen tokens of plain text. A `tokenizer.json` with
+options that this tokenizer has none of (a prefix space, dropout, added tokens
+that take the white space beside them) is refused as well.
 
 ### Caches
 
@@ -1304,7 +1514,7 @@ size, which allocates 32 MiB chunks and keeps freed pages for reuse.
 - A chunk goes to device memory while more than the floor stays free
   (`--gpu-kv-floor`, 1.5 GiB by default, for work buffers). After that it
   goes to pinned host memory, which the attention kernels read across the
-  bus.
+  bus. (Not where that is the device's own: see "The reserve".)
 - A context the GPU cannot hold therefore gets slower rather than failing.
   The reference machine reads pinned memory at about 26 GB/s against
   318 GB/s from device memory (measured with a zero-copy kernel), so this
@@ -1347,7 +1557,8 @@ size, which allocates 32 MiB chunks and keeps freed pages for reuse.
     1% slower and 64K decode 5% slower (fewer experts resident), so the
     default stays.
 - The attention kernels read a table of page addresses, which is uploaded
-  again only when a page changes.
+  again only when a page changes. The chunks that they reach through it are named to Mibri with every
+  dispatch, from a list that is kept for the same reason (`ChunkList`): at 256K positions it is made of a thousand pages.
 - Keys and values are stored as int8 with an f16 scale per 32
   values (ggml's Q8_0 rounding), about half the bytes of f16, which `--kv-cache f16` asks for. F16 was the default
   until it was measured what it is good for: nothing (see "Defaults" in [testing.md](testing.md#defaults-2026-12-28)). Caches whose width
@@ -1402,7 +1613,7 @@ greedy request without penalties. A score row is duplicated before
 sampling. No random state or generated response is shared. The sequence
 after generation is also eligible for reuse on later turns.
 
-With room for at least three entries, one checkpoint inside a prompt can
+With room for at least three entries, one checkpoint inside a prompt (`Kind::Shared`) can
 cover repeated questions that branch from a long common prefix. A second
 ChatML message gives a possible branch point. For other inputs the
 engine can learn a shared prefix from previous token ids. It rounds the
@@ -1413,6 +1624,36 @@ checkpoint. When the oldest entry is a shared root of the incoming
 branch, the next oldest entry goes first. An unrelated request can evict
 any root. At this scale a linear scan is enough.
 
+A second checkpoint (`Kind::Turn`) can stand where the last message of a ChatML prompt begins, the header of the answer.
+The templates of Qwen3.5 and 3.6 open the model's reasoning there (`<think>`, or an empty one), and leave
+it out of the earlier answers. So the next prompt of a chat repeats the last one up to
+that header and no further: neither the state after the prompt nor that after the answer fits it, and
+every turn read the whole chat again but for its first message. Measured with Qwen3.5 0.8B on an M5, turns of
+600 tokens and answers of 200, prompt time of each turn:
+
+| Turn | Prompt | Reused before | Reused now | Time before | Time now |
+|---|---|---|---|---|---|
+| 4 | 3319 | 256 | 2496 | 1.50 s | 0.49 s |
+| 6 | 4927 | 256 | 4096 | 2.54 s | 0.59 s |
+| 8 | 6535 | 256 | 5696 | 3.64 s | 0.66 s |
+
+With Qwen3.6 27B Q4_K_M on the RX 9060 XT the first text of a fourth turn (3691 tokens) comes after 1.84 instead of 11.55 s.
+
+- **Only where templates do that** (`PrefixCache::learn`). Qwen4's repeats all of the last prompt, whose own end is the better place then. A checkpoint there
+  also made its prompts slower: the pass over the few tokens after it takes nearly as many experts to the card as a long one (first text of
+  turns of 900 tokens after 1.5 to 2.3 s instead of 1.3). What a template does shows when the second prompt of a chat comes: either
+  the state after the first fits it, or only what is before its header. The engine remembers which of them the last chat did. So the second
+  turn of the first chat reads all again, and nothing after it. Set aside: asking the template when the model is loaded, as it depends on what a request
+  says of reasoning.
+- The checkpoint costs a pass of its own over what follows it (5 to 25 ms there, 1 to 5% of a prompt) and a
+  snapshot. It is made only where it is at least 512 tokens after what the cache holds, a quarter of a second of
+  reading there. Shorter prompts run as before, and a chat of short turns gets one after some of them.
+- A prompt that ends less than 128 tokens after such a checkpoint keeps no state of its own end, from which
+  only the same prompt would go on, and which is a short pass away. So a request still adds three entries at most, and as many
+  chats fit as before. If the same prompt comes again, its end is kept then.
+- Its place is found by `<|im_start|>`. Prompts of other formats learn where they part from the prompt before
+  (above), one turn later.
+
 ### Serving
 
 `Engine::generate` serves any number of requests at once (the server admits
@@ -1420,17 +1661,22 @@ any root. At this scale a linear scan is enough.
 time (a prompt chunk, or one token); a lock granted in order of arrival
 (`FairLock`) lets the waiting requests step in turn, so a long generation
 does not stall the others and every request's output is what it would be
-alone. The steps (with the guesses and the copies of a step) run one at a
+alone. A long prompt does hold them up, by one pass for each of their tokens. So Qwen4's passes of up to 16384 tokens,
+seven seconds on the reference machine, are for a request that is alone (`Engine::running`), and those of the
+default 4096 for all others: long passes read a prompt 8% faster, and no more. The requests are
+counted because the lock cannot tell: whoever has just had a token does not wait for the next
+one yet when the prompt takes its turn. Passes shorter than the default would copy the experts
+that are not on the GPU more often than they are worth. The steps (with the guesses and the copies of a step) run one at a
 time: the backends' work (the GPU's stream,
 the CPU's worker pool) is not shared well by two forward passes at once.
 A step takes the lock once: the rewind a failed guess owes, the guess and
 the pass run in one turn (they used to take a turn each, and another
 request's step could run between a rewind and the pass that needed it).
 With caching disabled the last token is part of the regular prompt
-passes. Only prefix caching and suffix lookup need a private token history.
+passes.
 A cache hit supplies the length of the matching prefix along with its
-snapshot. History allocation failure disables both optimisations for that
-request. A sequence that cannot rewind or take a snapshot falls back to a
+snapshot. Failing to allocate the history of tokens disables prefix caching, suffix lookup, drafting and recovery
+for that request. A sequence that cannot rewind or take a snapshot falls back to a
 plain pass.
 
 SSE generation writes to a bounded 64 KiB buffer. Dropping the body
@@ -1543,7 +1789,8 @@ following known tokens the block reuses the trunk embeddings, updates
 its KV state and skips the feed-forward network. A layer with a sparse
 indexer also advances that indexer through the attention path. Guesses
 still run the full block. Its caches are truncated back after guessing.
-Rollback failure invalidates the sequence. Measured on Qwen4 35B A3B (UD-Q8_K_XL) on the reference GPU, 200
+Rollback failure invalidates the sequence. A model whose guesses fail once, its own block's or a separate one's, is not
+asked again for that answer: it would fail at every token, and take the time of a guess each time. Measured on Qwen4 35B A3B (UD-Q8_K_XL) on the reference GPU, 200
 greedy tokens (runs vary by about 10%): no guesses 8.2 to 8.6 tokens/s; one
 guess per step 8.5 to 9.4 (95 of 105 right); with two and three (measured
 before the block stopped running without guesses) more guesses were right
@@ -1577,6 +1824,13 @@ The HTTP layer decides a few things the APIs leave open:
 - `strict` of a tool and the effort of Anthropic's API are not refused although nothing enforces them: common clients
   always send them, and the answer is as good as the model's without them. What promises a form
   of the answer is refused.
+- A client that takes nothing of its answer for `ServerOptions::write_timeout` (30 s, `--write-timeout`) is let go. The library
+  always had this limit. It is an option because a client that pauses in the middle of a stream is cut off by it, and one that
+  never reads on would hold its place without it.
+- Consecutive messages of one role are one turn in the Anthropic API, as its reference says. It does not say how their texts are
+  joined. An empty line keeps the last word of one and the first of the next apart.
+- A challenge names an error (`invalid_token`) only if a bearer token was sent. RFC 6750 section 3.1 wants none for a request without
+  one, which `x-api-key` is to it.
 - `/api/v1/health` is a 503 once the device failed. It does not come back, and whoever watches the server has to know.
 - `GET /v1/models` exists in both the OpenAI and the Anthropic API with
   different shapes. A request with an `anthropic-version` header gets the
@@ -1611,8 +1865,8 @@ The HTTP layer decides a few things the APIs leave open:
   server sends no CORS fields, so pages of other origins could not read
   answers before either; only their requests ran).
 - A place among the admitted requests is taken before the request's body is
-  read (the library hands the handler a body of more than 64 KiB as a
-  stream), so what is refused for lack of a place costs no memory; and a
+  read (the library hands the handler a body as a stream, unless all of it came with the
+  head), so what is refused for lack of a place costs no memory; and a
   body may hold at most `ServerOptions::max_body_values` JSON values (four
   per token of the context, at least 65536), counted in one pass before
   parsing: each parsed value takes tens of bytes however small it is
@@ -1629,14 +1883,23 @@ The HTTP layer decides a few things the APIs leave open:
   Detokenization checks the sum of token byte lengths against
   `max_body_bytes` before allocating its output. Both token APIs
   serialize directly to the response string on the blocking thread.
+- JSON is read there too, by the task that holds the place: 31 MiB took 40 to 80 ms, in which a thread of the runtime
+  would have sent no event of any stream. A conversation is read only when its turn to be rendered has come: what waits is
+  smaller as it was sent than as messages.
 - A body has `ServerOptions::body_timeout` (60 s, `--body-timeout`) to
   arrive once the server turns to it; one that takes longer is answered
   408 and gives its place back. The library's own floor is 500 bytes a
-  second: at that rate a body of the largest size held a place for hours.
+  second: at that rate a body of the largest size held a place for hours. (With a limit
+  the floor and the library's 30 s for a pause are off, or they would end a body before it.)
+  The library reads bodies of up to `inline_body_size` before it calls the handler, and closes the connection without an
+  answer when one does not come. So that size is 0. This costs small requests nothing that could be measured (20 to 25 µs
+  for a round trip on loopback, 25 to 44 µs before), but the same number says which writes are gathered: an event of a stream takes 15 to 19 µs
+  instead of 7 to 9, in three writes instead of one. That is less than a hundredth of the time of a token. Set aside:
+  deriving the library's time limits from the option, which ends the connection in time, but without the 408.
   Set aside: reading bodies under places of their own and taking the
   generation's place afterwards (the slow body then holds a place of the
   other kind, and the limit in time is needed all the same).
-- A request refused on its head (no key, no such path, no place) while its
+- A request answered on its head (no key, no such path, no place, or a `GET`) while its
   client still sends a body: the server takes what the client sends and
   lets it go, for as long as a body has to arrive, before it answers. The
   library closes a connection whose body was not read, and a connection
@@ -1689,10 +1952,28 @@ with the message box in the middle, numbers and tools below each message.
 - Chats are trees: a message knows the one before it, and `leaf` is the end of the branch that is shown. They are kept in the browser.
   Several pages may have the same chat open, so each write takes in what is kept already, and deleted
   messages are remembered (`removed`): else they would come back from the other page.
+- A message has a `revision`, and so have the title and system message of a chat together. Every change sets it (`revise`), and of two copies the
+  higher one stays. An answer grows for minutes and is kept meanwhile: without revisions a page that had
+  seen half of it wrote that half over the whole. A revision is the time, or one more than the last if the clock says less, so that
+  two pages do not give the same number to two changes. Only the page that asked for an answer changes
+  it. Chats of earlier versions have no revisions, which counts as 0.
+- An answer is written again every 5 s, or after a hundred times what the last write took, up to a minute: a write
+  holds the whole chat with its files.
+- Markdown takes time in proportion to its length, whatever is written: a model that repeats itself without end would
+  otherwise stop the page, again each time the chat is opened. So nothing is searched for twice from
+  the same place on (`find`, `nextSolid`), no expression goes over the same white space again and again, and cells that a table's line leaves out are one.
 - While an answer is written only the blocks of Markdown that changed are made anew, once for each picture of the
   screen, and code is coloured when it is whole.
 - Not there, because the engine lacks them: pictures and sound, other models, MCP servers, a given form of answers.
   Formulas are shown as they are written: a library for them would be larger than all the rest.
+
+### The command
+
+- Text goes out through `Console` alone (clippy refuses the printing macros in the crate). They end the program when
+  nobody reads what they print: a server whose log reader had gone ended in a panic when it was asked to stop, instead of finishing its answers.
+- In a terminal control characters are written out, one by one. Recognising whole sequences would need state between
+  the pieces of an answer, and a list of what is harmless. To a file or a pipe the text goes as it is, as other programs expect the model's bytes.
+  Names from model files are escaped everywhere, line breaks too: they stand in lines of ErtLM's own.
 
 ## Decisions set aside
 

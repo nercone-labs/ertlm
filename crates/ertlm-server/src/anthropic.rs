@@ -67,6 +67,25 @@ impl Anthropic {
         }
     }
 
+    /// Add a message to a conversation. Consecutive ones of the user, or of
+    /// the assistant, are one turn, as in Anthropic's API; an empty line
+    /// keeps the texts of two apart.
+    fn add(out: &mut Vec<Message>, message: Message) {
+        let last: &mut Message = match out.last_mut() {
+            Some(last) if last.role == message.role && matches!(message.role, Role::User | Role::Assistant) => last,
+            _ => return out.push(message),
+        };
+        if !last.content.is_empty() && !message.content.is_empty() {
+            last.content.push(ContentPart::Text("\n\n".into()));
+        }
+        last.content.extend(message.content);
+        last.tool_calls.extend(message.tool_calls);
+        last.reasoning = match (last.reasoning.take(), message.reasoning) {
+            (Some(first), Some(second)) => Some(format!("{first}\n\n{second}")),
+            (first, second) => first.or(second),
+        };
+    }
+
     /// One API message, which may become several conversation messages
     /// (each `tool_result` block is a message of its own).
     fn messages(value: &Value, index: usize, out: &mut Vec<Message>) -> Result<(), APIError> {
@@ -80,7 +99,7 @@ impl Anthropic {
         };
         let blocks: &[Value] = match value.get("content") {
             Some(Value::String(s)) => {
-                out.push(Message::text(role, s));
+                Anthropic::add(out, Message::text(role, s));
                 return Ok(());
             }
             Some(Value::Array(a)) => a,
@@ -90,7 +109,8 @@ impl Anthropic {
         message.content.clear();
         let flush = |message: &mut Message, out: &mut Vec<Message>| {
             if !message.content.is_empty() || !message.tool_calls.is_empty() || message.reasoning.is_some() {
-                out.push(std::mem::replace(message, Message { content: Vec::new(), ..Message::text(role, "") }));
+                let empty: Message = Message { content: Vec::new(), ..Message::text(role, "") };
+                Anthropic::add(out, std::mem::replace(message, empty));
             }
         };
         for (k, block) in blocks.iter().enumerate() {

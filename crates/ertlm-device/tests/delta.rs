@@ -86,6 +86,9 @@ fn delta_net_in_chunks_equals_token_by_token() {
         delta_net_in_chunks(device, [1, 3, 64, 96], 3, 37);
         delta_net_in_chunks(device, [2, 2, 32, 200], 2, 64);
         delta_net_in_chunks(device, [1, 2, 48, 33], 3, 40);
+        // Keys of fewer values than sums are divided into, and of a number that is no multiple of it.
+        delta_net_in_chunks(device, [1, 2, 4, 40], 2, 40);
+        delta_net_in_chunks(device, [2, 2, 7, 9], 2, 33);
     });
 }
 

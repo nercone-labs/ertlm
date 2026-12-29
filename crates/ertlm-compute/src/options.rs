@@ -41,7 +41,9 @@ pub struct DeviceOptions {
     pub kv_type: KVType,
     /// Device memory that key/value cache pages leave free for work buffers:
     /// past it, pages go to pinned host memory, which the GPU reads across
-    /// its bus (slower, but a long context does not run out of memory).
+    /// its bus (slower, but a long context does not run out of memory). A device that
+    /// uses the host's memory has none beyond it, and this is half of [`ertlm_device::Device::margin`]
+    /// at most there. (What the margin keeps free comes on top.)
     pub kv_floor: usize,
     /// Positions of key/value cache that routed experts leave device memory
     /// for (see [`crate::Backend::plan_kv_cache`]), at most half of the memory

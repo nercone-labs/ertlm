@@ -52,6 +52,8 @@ struct Held {
     backend: BackendKind,
     index: usize,
     bytes: AtomicUsize,
+    /// Those of them that are pages of files, used in place.
+    in_place: AtomicUsize,
 }
 
 impl Held {
@@ -64,7 +66,12 @@ impl Held {
         if let Some(held) = known.into_iter().find(|h| h.backend == info.backend && h.index == info.index) {
             return held;
         }
-        let held = Arc::new(Held { backend: info.backend, index: info.index, bytes: AtomicUsize::new(0) });
+        let held = Arc::new(Held {
+            backend: info.backend,
+            index: info.index,
+            bytes: AtomicUsize::new(0),
+            in_place: AtomicUsize::new(0),
+        });
         open.push(Arc::downgrade(&held));
         held
     }
@@ -146,6 +153,11 @@ impl Account {
     fn held(&self) -> usize {
         self.hardware.bytes.load(Ordering::Relaxed)
     }
+
+    /// The part of [`Account::held`] that is used in place.
+    fn in_place(&self) -> usize {
+        self.hardware.in_place.load(Ordering::Relaxed)
+    }
 }
 
 /// Bytes on a device's account while held.
@@ -169,6 +181,24 @@ impl Counted {
 impl Drop for Counted {
     fn drop(&mut self) {
         self.account.give(self.bytes);
+    }
+}
+
+/// Bytes on a device's account that it uses in place while held.
+struct CountedInPlace {
+    counted: Counted,
+}
+
+impl CountedInPlace {
+    fn new(account: &Arc<Account>, bytes: usize) -> CountedInPlace {
+        account.hardware.in_place.fetch_add(bytes, Ordering::Relaxed);
+        CountedInPlace { counted: Counted::new(account, bytes) }
+    }
+}
+
+impl Drop for CountedInPlace {
+    fn drop(&mut self) {
+        self.counted.account.hardware.in_place.fetch_sub(self.counted.bytes, Ordering::Relaxed);
     }
 }
 
@@ -253,6 +283,21 @@ pub(crate) struct HostMemory {
     counted: Option<Counted>,
 }
 
+impl HostMemory {
+    /// Drop parts that are used in turn, unless a copy still reads one. `next` is the one whose turn it is.
+    fn release(parts: &mut Vec<(HostMemory, Option<Fence>)>, next: &mut usize) -> bool {
+        // (A copy that failed is over, too.)
+        let idle =
+            |(_, busy): &(HostMemory, Option<Fence>)| busy.as_ref().is_none_or(|fence| fence.is_done().unwrap_or(true));
+        if parts.is_empty() || !parts.iter().all(idle) {
+            return false;
+        }
+        parts.clear();
+        *next = 0;
+        true
+    }
+}
+
 /// Host memory through which large uploads go, in parts used in turn.
 #[derive(Default)]
 pub(crate) struct Staging {
@@ -265,6 +310,11 @@ impl Staging {
     const PART: usize = 16 << 20;
     /// Uploads up to this size go through Mibri's own staging memory.
     const SMALL: usize = 1 << 20;
+
+    /// Let go of the parts if nothing copies from them. Whether there were any.
+    fn release(&mut self) -> bool {
+        HostMemory::release(&mut self.parts, &mut self.next)
+    }
 }
 
 /// Host memory that [`Device::stream_behind`] fills and copies from, a part at a
@@ -277,6 +327,11 @@ pub(crate) struct Stream {
 
 impl Stream {
     const PARTS: usize = 4;
+
+    /// See [`Staging::release`].
+    fn release(&mut self) -> bool {
+        HostMemory::release(&mut self.parts, &mut self.next)
+    }
 }
 
 /// Host memory of a device's own that the device copies from at full speed, and
@@ -330,7 +385,7 @@ pub(crate) struct ImportedRange {
     memory: Buffer<u8>,
     /// Where the device's memory is the host's, imported pages count as
     /// allocated: it can only work with so many at a time.
-    _counted: Option<Counted>,
+    _counted: Option<CountedInPlace>,
     /// What keeps the pages mapped, for registrations that share them and
     /// outlive the first. Dropped after the memory.
     _owner: Option<Arc<dyn Any + Send + Sync>>,
@@ -429,17 +484,20 @@ impl Device {
         (self.free(), self.limit)
     }
 
+    /// What is left of the limit, whatever other programs hold: for files of the
+    /// host that the device uses in place, whose pages the system takes back when it needs them.
+    pub fn unclaimed(&self) -> usize {
+        self.limit.saturating_sub(self.account.held())
+    }
+
     /// What is left of the limit, as far as no program holds it.
     fn free(&self) -> usize {
-        let of_limit = self.limit.saturating_sub(self.account.held());
-        if self.info().unified_memory {
-            // The host's memory, which gives up what it caches of files when
-            // the device needs it, models in use among them.
-            return of_limit;
-        }
         // (A driver that does not tell leaves only the limit to go by.)
         let of_device = self.driver.memory().map_or(u64::MAX, |status| status.available);
-        of_limit.min(usize::try_from(of_device).unwrap_or(usize::MAX))
+        // Pages of files that a kernel has read stay fixed for some seconds and
+        // count as taken so long, though the system can have them back.
+        let of_device = usize::try_from(of_device).unwrap_or(usize::MAX).saturating_add(self.account.in_place());
+        self.unclaimed().min(of_device)
     }
 
     /// Bytes that can still be allocated: free memory and the pooled
@@ -462,10 +520,9 @@ impl Device {
     /// [`Device::fits`], given the time a driver takes to clear memory it just
     /// got back.
     fn fits_soon(&self, bytes: usize) -> bool {
-        let of_limit = self.limit.saturating_sub(self.account.held());
-        if self.info().unified_memory || of_limit < bytes.saturating_add(self.margin()) {
+        if self.unclaimed() < bytes.saturating_add(self.margin()) {
             // Waiting changes only what the driver says.
-            return self.fits(bytes);
+            return false;
         }
         const MOST: Duration = Duration::from_millis(10);
         let start = Instant::now();
@@ -481,7 +538,14 @@ impl Device {
     /// New memory of `size` bytes (a multiple of [`Device::ALIGNMENT`]), on
     /// the account already.
     fn allocate(&self, size: usize) -> Result<Buffer<u8>, DeviceError> {
+        if size.saturating_add(self.margin()) > self.limit {
+            // Nobody has to give anything up for what never fits.
+            return Err(DeviceError::OutOfMemory { bytes: size });
+        }
         if !self.fits(size) {
+            self.release_pools_above(0)?;
+        }
+        if !self.fits_soon(size) && self.release_uploads() {
             self.release_pools_above(0)?;
         }
         if !self.fits_soon(size) {
@@ -614,6 +678,16 @@ impl Device {
         Device::lock(&self.arena).tails.iter().map(Buffer::len).max().unwrap_or(0)
     }
 
+    /// Ask for the memory that caches can do without (see [`Device::set_reclaim`]), as far as `bytes`
+    /// are not available.
+    pub(crate) fn reclaim_for(&self, bytes: usize) -> Result<(), DeviceError> {
+        let reclaim = Device::lock(&self.reclaim).clone();
+        if let Some(reclaim) = reclaim {
+            reclaim(bytes.saturating_sub(self.available()));
+        }
+        self.release_pools_above(0)
+    }
+
     /// Set what an allocation that does not fit calls with the bytes
     /// missing, before it fails: it may drop buffers its owner can do
     /// without (a cache's). It must not wait on locks the allocating code
@@ -632,6 +706,15 @@ impl Device {
         let bytes = drained.iter().map(|(class, buffers)| class * buffers.len()).sum();
         drop(drained);
         self.account.give(bytes);
+    }
+
+    /// Let go of the memory that uploads go through, as far as it is idle: the next
+    /// ones take it again. Whether there was any.
+    fn release_uploads(&self) -> bool {
+        // (Whoever uploads now needs it.)
+        let staging = self.staging.try_lock().is_ok_and(|mut staging| staging.release());
+        let stream = self.stream.try_lock().is_ok_and(|mut stream| stream.release());
+        staging || stream
     }
 
     fn release_pools_above(&self, least: usize) -> Result<(), DeviceError> {
@@ -711,7 +794,6 @@ impl Device {
         let first = data.as_ptr() as usize;
         let (start, end) = (first / page * page, (first + data.len().max(1)).next_multiple_of(page));
         let mut imported = Device::lock(&self.imported);
-        imported.retain(|range| range.strong_count() > 0);
         let unified = self.driver.info().unified_memory;
         // What is imported already in [start, end), and the gaps between.
         // Copies can take a range in parts, but kernels read a buffer that
@@ -744,7 +826,7 @@ impl Device {
             // for as long as the registration holds the range.
             let memory = unsafe { self.driver.import(NonNull::slice_from_raw_parts(pointer, end - start)) }?;
             // (The processor pages a file in and out as it likes.)
-            let counted = (unified && !self.is_processor()).then(|| Counted::new(&self.account, end - start));
+            let counted = (unified && !self.is_processor()).then(|| CountedInPlace::new(&self.account, end - start));
             let range = Arc::new(ImportedRange { start, end, memory, _counted: counted, _owner: owner.clone() });
             imported.push(Arc::downgrade(&range));
             ranges.push(range);
@@ -1066,7 +1148,11 @@ impl Drop for Registration {
         // A failure of the work cannot be reported here; it is over then.
         let _ = self.device.synchronize_copies();
         let _ = self.device.synchronize();
+        // Until the driver has let go of a page it takes it from nobody else.
+        let mut imported = Device::lock(&self.device.imported);
         self.ranges.clear();
+        imported.retain(|range| range.strong_count() > 0);
+        drop(imported);
         self.owner.take();
     }
 }

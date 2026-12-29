@@ -102,15 +102,15 @@ const store = {
   },
   /** Another page changed a chat. */
   async changed(id) {
-    if (running.has(id) || !this.database) return;
+    if (!this.database) return;
     const kept = await this.run("readonly", (all) => all.get(id));
-    if (running.has(id)) return;
     if (kept) {
       this.known.add(id);
       const mine = chats.get(id);
-      if (mine) merge(mine, kept, true);
+      if (mine) merge(mine, kept);
       else chats.set(id, kept);
     } else if (chats.delete(id)) {
+      running.get(id)?.control.abort();
       tabs = tabs.filter((tab) => tab !== id);
       if (current === id) return show(null);
     }
@@ -118,13 +118,22 @@ const store = {
   },
 };
 
-/** Take messages into `chat` that another page added to it, and drop those deleted there. */
-function merge(chat, other, theirs = false) {
-  const removed = new Set([...(chat.removed ?? []), ...(other.removed ?? [])]);
-  chat.messages = { ...other.messages, ...chat.messages };
-  for (const id of removed) delete chat.messages[id];
-  chat.removed = [...removed];
-  if (theirs) Object.assign(chat, { title: other.title, system: other.system, updated: other.updated });
+/** How new a message is, or the title and system message of a chat. (Those of earlier versions do not say.) */
+const revisionOf = (kept) => kept.revision ?? 0;
+
+/** What was changed is newer than every copy of it: also than one that another page changed before. */
+function revise(changed) {
+  changed.revision = Math.max(Date.now(), revisionOf(changed) + 1);
+}
+
+/** Take into `chat` what another page added to it or changed later, and drop the messages deleted there. */
+function merge(chat, other) {
+  const mine = chat.messages;
+  const newer = Object.entries(other.messages).filter(([id, theirs]) => !Object.hasOwn(mine, id) || revisionOf(theirs) > revisionOf(mine[id]));
+  chat.messages = { ...mine, ...Object.fromEntries(newer) };
+  if (revisionOf(other) > revisionOf(chat)) Object.assign(chat, { title: other.title, system: other.system, revision: other.revision });
+  chat.updated = Math.max(chat.updated, other.updated);
+  for (const id of new Set([...(chat.removed ?? []), ...(other.removed ?? [])])) dropMessage(chat, id);
   if (chat.leaf && !chat.messages[chat.leaf]) chat.leaf = other.leaf && chat.messages[other.leaf] ? other.leaf : null;
 }
 store.channel?.addEventListener("message", ({ data }) => { store.changed(data).catch(() => {}); });
@@ -252,6 +261,7 @@ function leafBelow(chat, id) {
 
 function addMessage(chat, parent, message) {
   const added = { id: newId(), parent, created: Date.now(), ...message };
+  revise(added);
   // (Two of one moment keep their order.)
   while (Object.values(chat.messages).some((m) => m.parent === parent && m.created >= added.created)) added.created++;
   chat.messages[added.id] = added;
@@ -260,14 +270,19 @@ function addMessage(chat, parent, message) {
   return added;
 }
 
+/** Drop a message and all that follow it. It is remembered as deleted: another page may still have it. */
+function dropMessage(chat, id) {
+  Object.values(chat.messages).filter((m) => m.parent === id).forEach((m) => dropMessage(chat, m.id));
+  delete chat.messages[id];
+  chat.removed ??= [];
+  if (!chat.removed.includes(id)) chat.removed.push(id);
+}
+
 function removeMessage(chat, id) {
+  // (Another page may have deleted it meanwhile.)
+  if (!chat.messages[id]) return;
   const parent = chat.messages[id].parent;
-  const drop = (gone) => {
-    Object.values(chat.messages).filter((m) => m.parent === gone).forEach((m) => drop(m.id));
-    delete chat.messages[gone];
-    (chat.removed ??= []).push(gone);
-  };
-  drop(id);
+  dropMessage(chat, id);
   const other = Object.values(chat.messages).filter((m) => m.parent === parent).sort((a, b) => b.created - a.created)[0];
   chat.leaf = other ? leafBelow(chat, other.id) : parent;
 }
@@ -311,9 +326,18 @@ async function answer(chat, parent) {
   running.set(chat.id, live);
   if (chat.id === current) following = true;
   render();
-  store.put(chat);
-  // An answer that is long in the making is kept now and then.
-  const keeper = setInterval(() => store.put(chat), 5000);
+  // An answer that is long in the making is kept now and then, a chat that takes long to write less often.
+  let keeper = null;
+  let written = null;
+  const keep = async () => {
+    const began = performance.now();
+    if (written !== message.revision) {
+      written = message.revision;
+      await store.put(chat);
+    }
+    if (running.get(chat.id) === live) keeper = setTimeout(keep, Math.min(60_000, Math.max(5000, 100 * (performance.now() - began))));
+  };
+  keep();
   try {
     let ended = false;
     for await (const { name, data } of eventsOf(await ask("/api/v1/chat", requestOf(chat, path), control.signal))) {
@@ -323,14 +347,20 @@ async function answer(chat, parent) {
         live.first ??= performance.now();
         live.tokens = data.tokens;
         message[name === "content" ? "text" : "reasoning"] += data.text;
+        revise(message);
       } else if (name === "done") {
         Object.assign(message, { finish: data.finish_reason, timings: data.timings, context: data.usage.prompt_tokens + data.usage.completion_tokens });
         const question = chat.messages[parent];
-        if (question) question.prompt = { ...data.timings, total: data.usage.prompt_tokens };
+        if (question) {
+          question.prompt = { ...data.timings, total: data.usage.prompt_tokens };
+          revise(question);
+        }
         ended = true;
       } else if (name === "error") {
         throw new APIFailure(0, data.error.message);
       }
+      // (Another page deleted it: nobody will see the answer.)
+      if (!chat.messages[message.id]) control.abort();
       refreshLive(chat, message);
     }
     if (!ended) throw new APIFailure(0, "The connection ended before the answer did.");
@@ -347,8 +377,9 @@ async function answer(chat, parent) {
       if (error.status === 401) openSettings("The server asks for an API key.");
     }
   } finally {
-    clearInterval(keeper);
+    clearTimeout(keeper);
     running.delete(chat.id);
+    revise(message);
     if (!message.text && !message.reasoning && message.finish === "stopped") removeMessage(chat, message.id);
     chat.updated = Date.now();
     await store.put(chat);
@@ -721,6 +752,7 @@ function renderSidebar() {
       const title = prompt("Title of the chat", chat.title)?.trim();
       if (!title) return;
       chat.title = title.slice(0, 200);
+      revise(chat);
       store.put(chat);
       render();
     }), button("trash", "Delete", () => removeChat(chat)))),
@@ -786,6 +818,7 @@ function openSystem() {
       type: "button", className: "main", onclick: () => {
         if (chat) {
           chat.system = area.value;
+          revise(chat);
           store.put(chat);
         } else {
           draftSystem = area.value;

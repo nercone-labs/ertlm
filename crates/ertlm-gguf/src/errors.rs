@@ -17,7 +17,10 @@ pub enum GGUFError {
         value: u64,
         limit: u64,
     },
-    /// What is wrong with the file at this path (any of the above but `IO`).
+    /// The file was written to while it was open.
+    Changed(PathBuf),
+    /// What is wrong with the file at this path (any of the above but those
+    /// that name it themselves).
     File(PathBuf, Box<GGUFError>),
 }
 
@@ -29,6 +32,11 @@ impl fmt::Display for GGUFError {
             GGUFError::Invalid(s) => write!(f, "invalid GGUF: {s}"),
             GGUFError::Unsupported(s) => write!(f, "unsupported GGUF: {s}"),
             GGUFError::Limit { what, value, limit } => write!(f, "GGUF {what} {value} exceeds the limit {limit}"),
+            GGUFError::Changed(path) => write!(
+                f,
+                "{}: the file was written to while it was open (replace a model file by renaming another to it)",
+                path.display()
+            ),
             GGUFError::File(path, e) => write!(f, "{}: {e}", path.display()),
         }
     }

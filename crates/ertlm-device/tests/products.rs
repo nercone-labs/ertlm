@@ -91,6 +91,16 @@ fn decoding_reads_nothing_beyond_the_last_block() {
                 let mut out = device.alloc(expected.len() * 4).unwrap();
                 device.dequantize(f.element_type, &weights, count, &mut out).unwrap();
                 assert_eq!(out.download_f32(expected.len()).unwrap().len(), expected.len());
+                // Products of few tokens read weights in another way.
+                let columns = expected.len();
+                if columns.is_multiple_of(32) {
+                    for n in [1usize, 3, 40] {
+                        let x = device.upload_f32(&vec![1.0; n * columns]).unwrap();
+                        let mut out = device.alloc(n * 4).unwrap();
+                        device.matmul(f.element_type, &weights, 1, columns, blocks.len(), &x, n, &mut out).unwrap();
+                        assert_eq!(out.download_f32(n).unwrap().len(), n);
+                    }
+                }
             }
         }
     });
@@ -423,5 +433,37 @@ fn packed_products_cover_partial_groups_and_padded_rows() {
                 }
             }
         }
+    });
+}
+
+/// A product that would keep a device busy for too long at once is divided, which
+/// nobody sees: every row's results are those of a product of fewer rows.
+#[test]
+fn large_products_equal_those_of_their_parts() {
+    Fixture::each(|device| {
+        let (n, columns, rows): (usize, usize, usize) = (2048, 4096, 24576);
+        let layout = GGMLType::Q8_0.layout();
+        let row_bytes = columns / layout.elements * layout.bytes;
+        // (Rows of a few that lie one byte apart: enough to differ.)
+        let block =
+            |i: usize| (0x2C00u16).to_le_bytes().into_iter().chain((0..32).map(move |j| (i * 37 + j * 101) as u8));
+        let weights: Vec<u8> = (0..rows * columns / 32).flat_map(|i| block(i + i / 4099)).collect();
+        let weights = device.upload(&weights).unwrap();
+        let x = device.upload_f32(&Fixture::random(n * columns, 5)).unwrap();
+        let mut whole = device.alloc(n * rows * 4).unwrap();
+        device.matmul(GGMLType::Q8_0, &weights, rows, columns, row_bytes, &x, n, &mut whole).unwrap();
+        let mut parts = device.alloc(n * rows * 4).unwrap();
+        for (first, end) in [(0, 8192), (8192, rows)] {
+            let part = Product {
+                offset: first * row_bytes,
+                out_at: first,
+                out_row: rows,
+                ..Product::new(&weights, end - first, &mut parts)
+            };
+            device.products(GGMLType::Q8_0, &mut [part], columns, row_bytes, &x, n).unwrap();
+        }
+        let (whole, parts) = (whole.download_f32(n * rows).unwrap(), parts.download_f32(n * rows).unwrap());
+        assert!(whole.iter().any(|value| value.abs() > 1.0));
+        assert!(whole == parts);
     });
 }

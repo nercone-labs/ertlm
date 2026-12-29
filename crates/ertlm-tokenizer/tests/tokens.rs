@@ -1,7 +1,10 @@
 //! End tokens, pieces, streams of token bytes and vocabulary files.
 
 use ertlm_gguf::{GGUFArray, GGUFSplit, GGUFValue, GGUFWriter};
-use ertlm_tokenizer::{ByteLevel, PreTokenizer, SplitPattern, StreamDecoder, TokenKind, Tokenizer, TokenizerOptions};
+use ertlm_tokenizer::{
+    ByteLevel, PreTokenizer, SplitPattern, StreamDecoder, TokenKind, Tokenizer, TokenizerError, TokenizerOptions,
+};
+use serde_json::{Value, json};
 
 /// A GGUF vocabulary: the 256 bytes, then `extra` (text, GGUF token type).
 fn gguf_tokenizer(name: &str, extra: &[(&str, i32)], eos: u32) -> Tokenizer {
@@ -11,6 +14,13 @@ fn gguf_tokenizer(name: &str, extra: &[(&str, i32)], eos: u32) -> Tokenizer {
 /// A byte-level tokenizer with the tokens `extra` (text, GGUF token type)
 /// after its 256 bytes, and `merges` in their order of priority.
 fn gguf_tokenizer_with(name: &str, extra: &[(&str, i32)], eos: u32, merges: &[&str]) -> Tokenizer {
+    let mut w: GGUFWriter = gguf_vocabulary(extra, merges);
+    w.set("tokenizer.ggml.eos_token_id", GGUFValue::U32(eos));
+    read_tokenizer(name, &w).unwrap()
+}
+
+/// A file with the vocabulary of [`gguf_tokenizer_with`], without an end token.
+fn gguf_vocabulary(extra: &[(&str, i32)], merges: &[&str]) -> GGUFWriter {
     let map: [char; 256] = ByteLevel::byte_to_char();
     let mut tokens: Vec<String> = map.iter().map(|c| c.to_string()).collect();
     let mut kinds: Vec<i32> = vec![1; 256];
@@ -27,12 +37,15 @@ fn gguf_tokenizer_with(name: &str, extra: &[(&str, i32)], eos: u32, merges: &[&s
         .set(
             "tokenizer.ggml.merges",
             GGUFValue::Array(GGUFArray::String(merges.iter().map(|m| m.to_string()).collect())),
-        )
-        .set("tokenizer.ggml.eos_token_id", GGUFValue::U32(eos));
+        );
+    w
+}
+
+fn read_tokenizer(name: &str, w: &GGUFWriter) -> Result<Tokenizer, TokenizerError> {
     let path: std::path::PathBuf =
         std::env::temp_dir().join(format!("ertlm-tokens-{}-{name}.gguf", std::process::id()));
     w.write_to(&mut std::fs::File::create(&path).unwrap()).unwrap();
-    let tokenizer: Tokenizer = Tokenizer::from_gguf(&GGUFSplit::open(&path).unwrap()).unwrap();
+    let tokenizer: Result<Tokenizer, TokenizerError> = Tokenizer::from_gguf(&GGUFSplit::open(&path).unwrap());
     std::fs::remove_file(&path).unwrap();
     tokenizer
 }
@@ -50,6 +63,62 @@ fn a_model_ends_with_the_end_tokens_of_its_family() {
     assert!(!t.is_end(b'a' as u32));
     assert_eq!(t.control_token("<|im_end|>"), Some(258));
     assert_eq!(t.control_token("</s>"), None);
+}
+
+/// GGUF's specification: `token_type` lists a type (1 to 6) for each token,
+/// the ids are indices of tokens, and `add_bos_token` is a bool. A file that
+/// says something else there is damaged, and none of it can be guessed.
+#[test]
+fn tokenizer_metadata_that_makes_no_sense_is_refused() {
+    let file = || gguf_vocabulary(&[("<|im_start|>", 3), ("<|im_end|>", 3)], &[]);
+    let read = |name: &str, key: &str, value: GGUFValue| -> Result<Tokenizer, TokenizerError> {
+        let mut w: GGUFWriter = file();
+        w.set(key, value);
+        read_tokenizer(name, &w)
+    };
+    let integers = |values: Vec<i32>| GGUFValue::Array(GGUFArray::I32(values));
+    let kinds: &str = Tokenizer::KINDS_KEY;
+    for (name, key, value) in [
+        ("scalar-kinds", kinds, GGUFValue::U32(3)),
+        ("text-kinds", kinds, GGUFValue::Array(GGUFArray::String(vec!["control".into(); 258]))),
+        ("few-kinds", kinds, integers(vec![1; 257])),
+        ("unknown-kind", kinds, integers([vec![1; 257], vec![7]].concat())),
+        ("negative-kind", kinds, integers([vec![1; 257], vec![-1]].concat())),
+        ("far-eos", "tokenizer.ggml.eos_token_id", GGUFValue::U32(258)),
+        ("negative-eos", "tokenizer.ggml.eos_token_id", GGUFValue::I32(-1)),
+        ("huge-eot", "tokenizer.ggml.eot_token_id", GGUFValue::U64(1 << 32)),
+        ("text-eom", "tokenizer.ggml.eom_token_id", GGUFValue::String("<|im_end|>".into())),
+        ("float-bos", "tokenizer.ggml.bos_token_id", GGUFValue::F32(1.0)),
+        ("number-add-bos", "tokenizer.ggml.add_bos_token", GGUFValue::U32(1)),
+        ("no-bos", "tokenizer.ggml.add_bos_token", GGUFValue::Bool(true)),
+    ] {
+        let refused: Option<TokenizerError> = read(name, key, value).err();
+        assert!(matches!(refused, Some(TokenizerError::Invalid(_))), "{name}: {refused:?}");
+    }
+    // What does make sense: ids of every integer type, and no beginning
+    // token where none is asked for.
+    let t: Tokenizer = read("ids", "tokenizer.ggml.eos_token_id", GGUFValue::I64(257)).unwrap();
+    assert_eq!((t.eos, t.bos), (Some(257), None));
+    let mut w: GGUFWriter = file();
+    w.set("tokenizer.ggml.add_bos_token", GGUFValue::Bool(true)).set("tokenizer.ggml.bos_token_id", GGUFValue::U8(9));
+    let t: Tokenizer = read_tokenizer("bos", &w).unwrap();
+    assert!(t.bos == Some(9) && t.options().add_bos);
+}
+
+/// Without the kinds of its tokens a file does not say which are control
+/// tokens: a template could not write any.
+#[test]
+fn a_chat_template_needs_the_kinds_of_tokens() {
+    let tokens: Vec<String> = ByteLevel::byte_to_char().iter().map(|c| c.to_string()).collect();
+    let mut w: GGUFWriter = GGUFWriter::new();
+    w.set("tokenizer.ggml.model", GGUFValue::String("gpt2".into()))
+        .set("tokenizer.ggml.pre", GGUFValue::String("qwen35".into()))
+        .set("tokenizer.ggml.tokens", GGUFValue::Array(GGUFArray::String(tokens)))
+        .set("tokenizer.ggml.merges", GGUFValue::Array(GGUFArray::String(Vec::new())));
+    assert!(read_tokenizer("no-kinds", &w).is_ok(), "raw text needs none");
+    w.set("tokenizer.chat_template", GGUFValue::String("{{ messages }}".into()));
+    let refused: TokenizerError = read_tokenizer("no-kinds-chat", &w).err().expect("a template without kinds");
+    assert!(refused.to_string().contains(Tokenizer::KINDS_KEY), "{refused}");
 }
 
 #[test]
@@ -270,4 +339,44 @@ fn a_vocabulary_file_cannot_size_itself_by_an_id() {
         assert_eq!(t.vocabulary_size(), id as usize + 1);
     }
     let _ = TokenizerOptions::for_gguf_pre("qwen35");
+}
+
+/// What `tokenizers` does with an option, this crate does or refuses: read
+/// without it, the file would give other tokens.
+#[test]
+fn a_vocabulary_file_with_options_of_another_kind_is_refused() {
+    let vocab: serde_json::Map<String, Value> =
+        ByteLevel::byte_to_char().iter().enumerate().map(|(b, c)| (c.to_string(), b.into())).collect();
+    let file = json!({
+        "truncation": null, "padding": null, "normalizer": {"type": "NFC"}, "post_processor": null,
+        "model": {"type": "BPE", "dropout": null, "continuing_subword_prefix": "", "end_of_word_suffix": "",
+                  "vocab": vocab, "merges": []},
+        "added_tokens": [{"id": 256, "content": "<x>", "special": true, "single_word": false, "lstrip": false,
+                          "rstrip": false, "normalized": false}],
+        "pre_tokenizer": {"type": "ByteLevel", "add_prefix_space": false, "use_regex": false},
+    });
+    let read = |file: &Value| Tokenizer::from_tokenizer_json(&file.to_string());
+    assert_eq!(read(&file).unwrap().encode_with_specials("a<x>"), [97, 256]);
+    for (at, value) in [
+        ("/truncation", json!({"max_length": 8, "strategy": "LongestFirst", "stride": 0, "direction": "Right"})),
+        ("/padding", json!({"strategy": {"Fixed": 8}, "direction": "Right", "pad_id": 0})),
+        ("/model/dropout", json!(0.1)),
+        ("/model/continuing_subword_prefix", json!("##")),
+        ("/model/end_of_word_suffix", json!("</w>")),
+        ("/added_tokens/0/lstrip", json!(true)),
+        ("/added_tokens/0/rstrip", json!(true)),
+        ("/added_tokens/0/single_word", json!(true)),
+        ("/added_tokens/0/normalized", json!(true)),
+        ("/pre_tokenizer/add_prefix_space", json!(true)),
+        ("/pre_tokenizer/use_regex", json!(true)),
+    ] {
+        let mut changed: Value = file.clone();
+        *changed.pointer_mut(at).unwrap() = value;
+        assert!(matches!(read(&changed), Err(TokenizerError::Unsupported(_))), "{at}");
+    }
+    // Where nothing normalizes the text, both ways to look are one.
+    let mut plain: Value = file.clone();
+    plain["normalizer"] = Value::Null;
+    plain["added_tokens"][0]["normalized"] = json!(true);
+    assert_eq!(read(&plain).unwrap().encode_with_specials("a<x>"), [97, 256]);
 }

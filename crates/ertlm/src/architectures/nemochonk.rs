@@ -40,6 +40,8 @@ struct Config {
     gdp: DeltaProductConfig,
     shortcut: ShortcutConfig,
     layers: Vec<LayerConfig>,
+    /// Draft blocks after the layers (0 or 1).
+    draft: usize,
 }
 
 struct LayerConfig {
@@ -145,7 +147,7 @@ impl Config {
             }
             layers.push(LayerConfig { recurrent: kv[i] == 0, dense: dense[i], expert: expert[i] });
         }
-        Ok(Config { hidden, context, eps, attention, gdp, shortcut, layers })
+        Ok(Config { hidden, context, eps, attention, gdp, shortcut, layers, draft })
     }
 
     fn dimension(w: &Weights, key: &str, limit: usize) -> Result<usize, EngineError> {
@@ -330,6 +332,7 @@ impl NemoChonkModel {
         for (shortcut, placed) in shortcuts.zip(b.experts(experts)?) {
             shortcut.experts = Some(placed);
         }
+        w.check_unread(c.layers.len()..c.layers.len() + c.draft, |_, _| false)?;
         let info: ModelInfo = ModelInfo {
             architecture: ARCHITECTURE.to_string(),
             name: w.split().get("general.name").and_then(GGUFValue::as_str).map(str::to_string),

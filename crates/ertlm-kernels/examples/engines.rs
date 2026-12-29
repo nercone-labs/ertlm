@@ -1,9 +1,12 @@
-//! Compares products of bytes that are compiled at run time with products of floats that
-//! were compiled with the program, for few tokens on the processor:
+//! Compares products of bytes with products of floats, for few tokens on the processor. (Bytes
+//! were compiled with the program, floats only for the types that know nothing else.)
 //!
 //! ```bash
-//! cargo run --release -p ertlm-kernels --example engines -- [ROWS] [COLUMNS]
+//! cargo run --release -p ertlm-kernels --example engines -- [ROWS] [COLUMNS] [TYPES] [TOKENS]
 //! ```
+//!
+//! `TYPES` are ggml's names of element types with commas between them (default: all), and
+//! `TOKENS` the numbers of tokens (default: `1,2,3,4`). From 5 on both are floats.
 
 use std::time::Instant;
 
@@ -14,6 +17,10 @@ use ertlm_quant::GGMLType;
 fn main() -> Result<(), DeviceError> {
     let mut arguments = std::env::args().skip(1).filter_map(|a| a.parse::<usize>().ok());
     let (rows, columns) = (arguments.next().unwrap_or(4096), arguments.next().unwrap_or(2048));
+    let wanted: Option<Vec<GGMLType>> =
+        std::env::args().nth(3).map(|names| names.split(',').filter_map(GGMLType::from_name).collect());
+    let counts = std::env::args().nth(4).unwrap_or_else(|| "1,2,3,4".into());
+    let counts: Vec<usize> = counts.split(',').filter_map(|count| count.parse().ok()).collect();
     let info = Device::processor().expect("a processor");
     let open = |exact| {
         let settings = DeviceSettings { exact, precompiled: vec![&KERNELS], ..DeviceSettings::default() };
@@ -21,10 +28,10 @@ fn main() -> Result<(), DeviceError> {
     };
     let devices = [open(false)?, open(true)?];
     println!("{}: {rows} x {columns}, us for bytes / floats", info.name);
-    for element_type in GGMLType::ALL {
+    for element_type in GGMLType::ALL.into_iter().filter(|t| wanted.as_ref().is_none_or(|types| types.contains(t))) {
         let Some(row_bytes) = element_type.row_bytes(columns as u64).map(|bytes| bytes as usize) else { continue };
         let mut line = String::new();
-        for tokens in 1..=4usize {
+        for tokens in counts.iter().copied() {
             let mut best = [f64::INFINITY; 2];
             for _ in 0..3 {
                 for (device, best) in devices.iter().zip(&mut best) {
