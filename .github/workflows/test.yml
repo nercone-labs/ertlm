@@ -47,10 +47,6 @@ jobs:
     name: Test
     needs: build
     if: ${{ !cancelled() && (needs.build.result == 'success' || needs.build.result == 'skipped') }}
-    # security-events: write is for test-codeql, which uploads to code scanning.
-    permissions:
-      contents: read
-      security-events: write
     uses: nercone-dev/workflows/.github/workflows/test.yml@main
     with:
       platforms: x86_64-linux aarch64-linux aarch64-macos
@@ -61,8 +57,6 @@ jobs:
       # compiles or a driver.
       test-rust-miri: true
       rust-miri-args: -p ertlm-quant --lib --locked
-      test-codeql: true
-      codeql-languages: rust
       # The default --all-features: every GPU interface.
       rust-target-checks: |
         x86_64-linux aarch64-linux-android --workspace
@@ -72,3 +66,17 @@ jobs:
       rust-feature-sets: |
         --no-default-features
         --no-default-features --features ertlm-cli/vulkan
+
+  # A call of its own, for its variable: CodeQL compiles and reads what build scripts make, and
+  # the kernels, which it reports nothing about, take more memory than the runner has.
+  codeql:
+    name: CodeQL
+    # security-events: write is for the upload to code scanning.
+    permissions:
+      contents: read
+      security-events: write
+    uses: nercone-dev/workflows/.github/workflows/test.yml@main
+    with:
+      environment-variables: ERTLM_KERNEL_DEVICES=
+      test-codeql: true
+      codeql-languages: rust

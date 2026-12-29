@@ -31,8 +31,8 @@ adds about two minutes of processor time to each build that starts from nothing.
 ## `test.yml`
 
 Job `test` (Linux x86_64 and AArch64, macOS AArch64): `cargo fmt --check`,
-`cargo clippy -D warnings`, `cargo test`, the MSRV check, cargo-deny
-(`deny.toml`: licenses, advisories, sources: crates.io only) and CodeQL for Rust.
+`cargo clippy -D warnings`, `cargo test`, the MSRV check and cargo-deny
+(`deny.toml`: licenses, advisories, sources: crates.io only).
 
 It builds with `--all-features`: every GPU interface. The runners have no GPU, so this is where
 every kernel, and the whole backend under each architecture, is
@@ -44,6 +44,13 @@ copied as on a card.
 
 `test-rust-features` (Linux x86_64) builds and tests without any GPU interface and
 with Vulkan alone.
+
+Job `codeql`: CodeQL for Rust, with `ERTLM_KERNEL_DEVICES` empty, so that no kernels are compiled with the
+program. CodeQL runs `cargo check` and reads what build scripts write. With the
+65 MB of Rust of the kernels the runner stopped, without a message, as it does when its memory (16 GB) runs out: `cargo check`
+alone takes 6.8 GB with them, and 0.9 without (on an M5). Nothing is lost: CodeQL reports on the files of the repository only,
+and what writes the kernels is among them. The variable holds for every job of a call, and the tests need the kernels, so this
+is a call of its own.
 
 What CI cannot see is tested by hand on real devices: an RX 9060 XT through
 Vulkan, HIP and CUDA (ZLUDA), and an Apple M5 (see [testing.md](testing.md)).
