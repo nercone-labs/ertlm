@@ -12,6 +12,13 @@ categories = ["hardware-support","science"]
 # (The tests share the fixtures of ertlm-device, which are not in the package.)
 exclude = ["tests"]
 
+# Nothing but the kernels: with a harness of its own, `--all-targets` would compile all of
+# them twice at the same time, which takes some 14 GB of memory. (The tests are in tests/.)
+[lib]
+test = false
+bench = false
+doctest = false
+
 [dependencies]
 mibri.workspace = true
 

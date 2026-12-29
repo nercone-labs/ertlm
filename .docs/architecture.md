@@ -606,6 +606,12 @@ prompt and generation in tok/s, code forbidden by the system itself:
   processors compute. Compiled ahead a product with one token takes a third of the time (2048 x 2048 on the Ryzen: 50 instead of 153 us for
   IQ1_S, 70 instead of 221 for IQ2_XXS, 70 instead of 226 for IQ3_XXS). They make the build of this crate take 103 instead of 68 seconds there, and the
   program 6 MB larger. The interpreter's hundredth of the speed would be too slow for such models altogether.
+- **Rust's compiler needs more than 8 GB of memory for this crate** (7.8 to 8.6 on an M5, 5.4 before the types from IQ1_S to IQ3_S). The kernels are 800,000 lines of
+  Rust, and most of it is taken before any code is made: by the types and the borrow checker, for all kernels at once. So more
+  `codegen-units` change nothing (7.8, 7.5 and 7.6 GB with 16, 64 and 256). Several crates would not either, since Cargo compiles them at the
+  same time. Fewer types do (`ERTLM_KERNEL_TYPES`). The library has no test harness (`test = false` in its `Cargo.toml`): `--all-targets` compiled
+  every kernel a second time for it, at the same time, and 14 GB were too much for GitHub's ARM runners with 16. They stop then without a
+  message of the compiler. Keep tests of this crate in `tests/`.
 - With 16 `codegen-units`. (Each kernel has a file, and `precompiled!(static KERNELS)` a module for each. With all of them in one value, as in the
   first version of Mibri that could do this, the build took more than ten minutes.)
 - **Only AVX2 on x86-64.** Older processors would double the time of the build for everybody.

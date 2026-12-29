@@ -78,7 +78,8 @@ said by two variables when ErtLM is built:
 - Vulkan and CUDA are not on the list: their drivers compile all kernels themselves, and keep them.
 
 What is not compiled with the program is compiled when it is needed. A list of the types that you use
-makes the build faster and the program smaller:
+makes the build faster and the program smaller, and lets it do with less memory: Rust's compiler takes 8.6 GB for the types
+above, but 2.1 GB for those of this example. On a computer with 8 GB name the types, or leave out the feature `precompiled`.
 
 ```bash
 ERTLM_KERNEL_DEVICES=cpu,hip:gfx1200 ERTLM_KERNEL_TYPES=f32,q8_0,q4_k cargo build --release
