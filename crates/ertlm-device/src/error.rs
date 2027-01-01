@@ -31,9 +31,7 @@ impl DeviceError {
 impl From<mibri::Error> for DeviceError {
     fn from(error: mibri::Error) -> DeviceError {
         match error {
-            mibri::Error::OutOfMemory { bytes } => {
-                DeviceError::OutOfMemory { bytes: usize::try_from(bytes).unwrap_or(usize::MAX) }
-            }
+            mibri::Error::OutOfMemory { bytes } => DeviceError::OutOfMemory { bytes: usize::try_from(bytes).unwrap_or(usize::MAX) },
             error => DeviceError::Device(error),
         }
     }
@@ -57,23 +55,15 @@ pub(crate) struct Size;
 
 impl Size {
     pub fn product(factors: &[usize], what: &str) -> Result<usize, DeviceError> {
-        factors
-            .iter()
-            .try_fold(1usize, |product, factor| product.checked_mul(*factor))
-            .ok_or_else(|| DeviceError::argument(format!("{what}: size overflows")))
+        factors.iter().try_fold(1usize, |product, factor| product.checked_mul(*factor)).ok_or_else(|| DeviceError::argument(format!("{what}: size overflows")))
     }
 
     pub fn sum(terms: &[usize], what: &str) -> Result<usize, DeviceError> {
-        terms
-            .iter()
-            .try_fold(0usize, |sum, term| sum.checked_add(*term))
-            .ok_or_else(|| DeviceError::argument(format!("{what}: size overflows")))
+        terms.iter().try_fold(0usize, |sum, term| sum.checked_add(*term)).ok_or_else(|| DeviceError::argument(format!("{what}: size overflows")))
     }
 
     /// `value` as the kernels hold it: below 2^31, so that sums of two fit.
     pub fn index(value: usize, what: &str) -> Result<u32, DeviceError> {
-        i32::try_from(value)
-            .map(i32::cast_unsigned)
-            .map_err(|_| DeviceError::argument(format!("{what} = {value} is too large")))
+        i32::try_from(value).map(i32::cast_unsigned).map_err(|_| DeviceError::argument(format!("{what} = {value} is too large")))
     }
 }

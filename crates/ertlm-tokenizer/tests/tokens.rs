@@ -1,9 +1,7 @@
 //! End tokens, pieces, streams of token bytes and vocabulary files.
 
 use ertlm_gguf::{GGUFArray, GGUFSplit, GGUFValue, GGUFWriter};
-use ertlm_tokenizer::{
-    ByteLevel, PreTokenizer, SplitPattern, StreamDecoder, TokenKind, Tokenizer, TokenizerError, TokenizerOptions,
-};
+use ertlm_tokenizer::{ByteLevel, PreTokenizer, SplitPattern, StreamDecoder, TokenKind, Tokenizer, TokenizerError, TokenizerOptions};
 use serde_json::{Value, json};
 
 /// A GGUF vocabulary: the 256 bytes, then `extra` (text, GGUF token type).
@@ -34,16 +32,12 @@ fn gguf_vocabulary(extra: &[(&str, i32)], merges: &[&str]) -> GGUFWriter {
         .set("tokenizer.ggml.pre", GGUFValue::String("qwen35".into()))
         .set("tokenizer.ggml.tokens", GGUFValue::Array(GGUFArray::String(tokens)))
         .set("tokenizer.ggml.token_type", GGUFValue::Array(GGUFArray::I32(kinds)))
-        .set(
-            "tokenizer.ggml.merges",
-            GGUFValue::Array(GGUFArray::String(merges.iter().map(|m| m.to_string()).collect())),
-        );
+        .set("tokenizer.ggml.merges", GGUFValue::Array(GGUFArray::String(merges.iter().map(|m| m.to_string()).collect())));
     w
 }
 
 fn read_tokenizer(name: &str, w: &GGUFWriter) -> Result<Tokenizer, TokenizerError> {
-    let path: std::path::PathBuf =
-        std::env::temp_dir().join(format!("ertlm-tokens-{}-{name}.gguf", std::process::id()));
+    let path: std::path::PathBuf = std::env::temp_dir().join(format!("ertlm-tokens-{}-{name}.gguf", std::process::id()));
     w.write_to(&mut std::fs::File::create(&path).unwrap()).unwrap();
     let tokenizer: Result<Tokenizer, TokenizerError> = Tokenizer::from_gguf(&GGUFSplit::open(&path).unwrap());
     std::fs::remove_file(&path).unwrap();
@@ -54,8 +48,7 @@ fn read_tokenizer(name: &str, w: &GGUFWriter) -> Result<Tokenizer, TokenizerErro
 fn a_model_ends_with_the_end_tokens_of_its_family() {
     // GGUF token types: 3 is control, 4 user-defined. The file names
     // `<|im_end|>`; a Qwen model also ends a text with `<|endoftext|>`.
-    let t: Tokenizer =
-        gguf_tokenizer("ends", &[("<|endoftext|>", 3), ("<|im_start|>", 3), ("<|im_end|>", 3), ("</s>", 4)], 258);
+    let t: Tokenizer = gguf_tokenizer("ends", &[("<|endoftext|>", 3), ("<|im_start|>", 3), ("<|im_end|>", 3), ("</s>", 4)], 258);
     assert!(t.is_end(258), "the end token the file names");
     assert!(t.is_end(256), "<|endoftext|>");
     assert!(!t.is_end(257), "<|im_start|> ends nothing");
@@ -124,9 +117,7 @@ fn a_chat_template_needs_the_kinds_of_tokens() {
 #[test]
 fn a_stream_of_token_bytes_decodes_like_the_whole() {
     // Characters split across tokens, invalid bytes, and a cut-off end.
-    let bytes: Vec<u8> =
-        ["aé東京🎌".as_bytes(), &[0xFF, 0xFE, b'z', 0xC3], "ok".as_bytes(), &[0xE6, 0x9D], &[0xB1], &[0xF0, 0x9F]]
-            .concat();
+    let bytes: Vec<u8> = ["aé東京🎌".as_bytes(), &[0xFF, 0xFE, b'z', 0xC3], "ok".as_bytes(), &[0xE6, 0x9D], &[0xB1], &[0xF0, 0x9F]].concat();
     let whole: String = String::from_utf8_lossy(&bytes).into_owned();
     for size in 1..=bytes.len() {
         let mut decoder: StreamDecoder = StreamDecoder::new();
@@ -156,9 +147,8 @@ fn an_empty_piece_has_no_tokens() {
 fn qwen2_words_have_no_combining_marks() {
     // Qwen2's pattern takes letters, with one other character before them;
     // Qwen3.5's takes letters and marks. Devanagari has both.
-    let pieces = |name: &str| -> Vec<String> {
-        PreTokenizer::from_gguf_name(name).unwrap().split("हिन्दी").into_iter().map(str::to_string).collect()
-    };
+    let pieces =
+        |name: &str| -> Vec<String> { PreTokenizer::from_gguf_name(name).unwrap().split("हिन्दी").into_iter().map(str::to_string).collect() };
     assert_eq!(pieces("qwen2"), ["ह", "िन", "्द", "ी"]);
     assert_eq!(pieces("qwen35"), ["हिन्दी"]);
     assert_eq!(pieces("qwen2").concat(), "हिन्दी");
@@ -202,11 +192,8 @@ fn a_run_of_white_space_of_any_length_is_split_as_the_pattern_says() {
         let run: String = "\t\u{3000} ".repeat(400_000);
         let text: String = format!("a{run}1");
         let pieces: Vec<&str> = pre.split(&text);
-        let expected: Vec<&str> = if matches!(name, "deepseek-v3" | "joyai-llm") {
-            vec!["a", run.as_str(), "1"]
-        } else {
-            vec!["a", &run[..run.len() - 1], " ", "1"]
-        };
+        let expected: Vec<&str> =
+            if matches!(name, "deepseek-v3" | "joyai-llm") { vec!["a", run.as_str(), "1"] } else { vec!["a", &run[..run.len() - 1], " ", "1"] };
         assert!(pieces == expected, "{name}, before a digit: pieces of {:?}", lengths(&pieces));
         // A line break inside a run ends a piece of its own.
         let text: String = format!("a{run}\n{run}b");
@@ -223,8 +210,8 @@ fn the_split_is_what_the_patterns_give_an_engine_that_looks_ahead() {
     // holds where white space or the end follows), which is given to the
     // regex engine as it is: the pieces are the same for any text.
     let alphabet: [&str; 26] = [
-        " ", " ", " ", "\t", "\n", "\r", "a", "b", "B", "é", "1", "2", "٣", ".", ",", "'", "s", "t", "\u{200B}",
-        "\u{301}", "漢", "ひ", "\u{3000}", "\u{A0}", "-", "/",
+        " ", " ", " ", "\t", "\n", "\r", "a", "b", "B", "é", "1", "2", "٣", ".", ",", "'", "s", "t", "\u{200B}", "\u{301}", "漢", "ひ", "\u{3000}", "\u{A0}",
+        "-", "/",
     ];
     let mut seed: u64 = 3;
     let mut random = move |n: usize| -> usize {
@@ -259,8 +246,7 @@ fn a_piece_of_any_length_is_merged_in_bounded_parts() {
     // Letters without a space are one piece to the patterns, however many.
     // Merged in parts of at most MAX_PIECE bytes: each part as a piece of
     // its own, nothing lost, no character cut.
-    let t: Tokenizer =
-        gguf_tokenizer_with("long", &[("aa", 1), ("aaaa", 1), ("<|im_end|>", 3)], 258, &["a a", "aa aa"]);
+    let t: Tokenizer = gguf_tokenizer_with("long", &[("aa", 1), ("aaaa", 1), ("<|im_end|>", 3)], 258, &["a a", "aa aa"]);
     let (a, aa, aaaa): (u32, u32, u32) = (b'a' as u32, 256, 257);
     assert_eq!(t.encode("aaaaaaa"), [aaaa, aa, a]);
     let parts: usize = 3;
@@ -317,10 +303,7 @@ fn the_matches_of_a_pattern_are_in_order_and_none_is_empty() {
 #[test]
 fn a_vocabulary_file_cannot_size_itself_by_an_id() {
     let json = |id: u64| -> String {
-        let vocab: String = (0..256)
-            .map(|b| format!("{:?}: {b}", ByteLevel::byte_to_char()[b].to_string()))
-            .collect::<Vec<_>>()
-            .join(", ");
+        let vocab: String = (0..256).map(|b| format!("{:?}: {b}", ByteLevel::byte_to_char()[b].to_string())).collect::<Vec<_>>().join(", ");
         format!(
             r#"{{"model": {{"type": "BPE", "vocab": {{{vocab}}}, "merges": []}},
                 "added_tokens": [{{"id": {id}, "content": "<x>", "special": true}}],
@@ -345,8 +328,7 @@ fn a_vocabulary_file_cannot_size_itself_by_an_id() {
 /// without it, the file would give other tokens.
 #[test]
 fn a_vocabulary_file_with_options_of_another_kind_is_refused() {
-    let vocab: serde_json::Map<String, Value> =
-        ByteLevel::byte_to_char().iter().enumerate().map(|(b, c)| (c.to_string(), b.into())).collect();
+    let vocab: serde_json::Map<String, Value> = ByteLevel::byte_to_char().iter().enumerate().map(|(b, c)| (c.to_string(), b.into())).collect();
     let file = json!({
         "truncation": null, "padding": null, "normalizer": {"type": "NFC"}, "post_processor": null,
         "model": {"type": "BPE", "dropout": null, "continuing_subword_prefix": "", "end_of_word_suffix": "",

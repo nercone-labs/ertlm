@@ -262,14 +262,8 @@ fn the_most_likely_tokens_are_found_in_any_order_of_the_logits() {
         .collect();
     let few: Vec<f32> = (0..n).map(|i| if i % 400 == 7 { i as f32 } else { f32::NEG_INFINITY }).collect();
     let mut kept: Vec<(u32, f32)> = Vec::new();
-    for (name, logits) in [
-        ("scattered", &scattered),
-        ("ascending", &ascending),
-        ("descending", &descending),
-        ("tied", &tied),
-        ("holes", &holes),
-        ("few", &few),
-    ] {
+    for (name, logits) in [("scattered", &scattered), ("ascending", &ascending), ("descending", &descending), ("tied", &tied), ("holes", &holes), ("few", &few)]
+    {
         for top_k in [1, 2, 3, 39, 40, 41, 255, 256, 257, 1000, 1499, 1500, 1501, 2999] {
             Sampler::most_likely(logits, top_k, &mut kept);
             let mut ids: Vec<u32> = kept.iter().map(|(id, _)| *id).collect();
@@ -450,11 +444,7 @@ fn a_model_file_says_how_to_sample() {
     assert_eq!(of("some", &given).unwrap(), expected);
     // Zero and less keep every token.
     assert_eq!(of("all", &[("top_k", GGUFValue::I32(-1))]).unwrap(), SamplerConfig::default());
-    for (name, key, value) in [
-        ("p", "top_p", GGUFValue::F32(1.5)),
-        ("t", "temp", GGUFValue::F32(f32::NAN)),
-        ("s", "top_k", GGUFValue::String("20".into())),
-    ] {
+    for (name, key, value) in [("p", "top_p", GGUFValue::F32(1.5)), ("t", "temp", GGUFValue::F32(f32::NAN)), ("s", "top_k", GGUFValue::String("20".into()))] {
         assert!(of(name, &[(key, value)]).is_err(), "{key}");
     }
 }

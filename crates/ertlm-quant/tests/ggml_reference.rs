@@ -26,12 +26,7 @@ impl Record {
             at += 16;
             let blocks: Vec<u8> = data[at..at + n_blocks * block_bytes].to_vec();
             at += n_blocks * block_bytes;
-            let expected: Vec<f32> = data[at..at + n_elements * 4]
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .map(|c: &[u8; 4]| f32::from_le_bytes(*c))
-                .collect();
+            let expected: Vec<f32> = data[at..at + n_elements * 4].as_chunks::<4>().0.iter().map(|c: &[u8; 4]| f32::from_le_bytes(*c)).collect();
             at += n_elements * 4;
             let element_type: GGMLType = GGMLType::from_id(id).expect("ggml type known to ErtLM");
             let layout: BlockLayout = element_type.layout();
@@ -109,10 +104,7 @@ fn a_block_of_subnormal_values_is_encoded_by_the_definition() {
                 let exact: f64 = (f64::from(*value) / f64::from(scale)).clamp(-127.0, 127.0);
                 let code: i8 = *code as i8;
                 assert!(code >= -127, "{t}, pattern {p}, value {i}: code {code}");
-                assert!(
-                    (f64::from(code) - exact).abs() <= 0.5 + 1e-6,
-                    "{t}, pattern {p}, value {i}: {code} for {exact}"
-                );
+                assert!((f64::from(code) - exact).abs() <= 0.5 + 1e-6, "{t}, pattern {p}, value {i}: {code} for {exact}");
             }
             let mut back: [f32; 32] = [1.0; 32];
             t.dequantize(&block, &mut back).unwrap();
@@ -123,8 +115,7 @@ fn a_block_of_subnormal_values_is_encoded_by_the_definition() {
 
 #[test]
 fn a_value_that_is_no_number_is_not_read_back_as_one() {
-    let types: [GGMLType; 7] =
-        [GGMLType::F32, GGMLType::F16, GGMLType::BF16, GGMLType::Q8_0, GGMLType::Q8_1, GGMLType::Q8_K, GGMLType::Q4_0];
+    let types: [GGMLType; 7] = [GGMLType::F32, GGMLType::F16, GGMLType::BF16, GGMLType::Q8_0, GGMLType::Q8_1, GGMLType::Q8_K, GGMLType::Q4_0];
     for t in types {
         let block: usize = t.layout().elements;
         let n: usize = 3 * block.max(32);
@@ -145,8 +136,7 @@ fn a_value_that_is_no_number_is_not_read_back_as_one() {
                 let back: Vec<f32> = encode(&x);
                 assert!(!back[at].is_finite(), "{t}: {bad} at {at} became {}", back[at]);
                 // The other blocks are what they were.
-                for (i, (got, want)) in back.iter().zip(&expected).enumerate().filter(|(i, _)| i / block != at / block)
-                {
+                for (i, (got, want)) in back.iter().zip(&expected).enumerate().filter(|(i, _)| i / block != at / block) {
                     assert_eq!(got, want, "{t}: value {i} with {bad} at {at}");
                 }
             }

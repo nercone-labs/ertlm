@@ -49,12 +49,7 @@ impl Output {
     }
 
     /// Give text to whoever takes it, who may take long. Whether they want more.
-    fn pass_on(
-        text: &str,
-        request: &GenerationRequest,
-        usage: &mut Usage,
-        emit: &mut dyn FnMut(GenerationEvent<'_>) -> bool,
-    ) -> bool {
+    fn pass_on(text: &str, request: &GenerationRequest, usage: &mut Usage, emit: &mut dyn FnMut(GenerationEvent<'_>) -> bool) -> bool {
         if text.is_empty() {
             return true;
         }
@@ -130,11 +125,7 @@ struct Generation<'a> {
 impl Engine {
     /// Run `request`, passing each piece of generated text to `emit`, which
     /// returns `false` to cancel.
-    pub fn generate(
-        &self,
-        request: &GenerationRequest,
-        emit: &mut dyn FnMut(&str) -> bool,
-    ) -> Result<GenerationResult, EngineError> {
+    pub fn generate(&self, request: &GenerationRequest, emit: &mut dyn FnMut(&str) -> bool) -> Result<GenerationResult, EngineError> {
         self.generate_events(request, &mut |event| match event {
             GenerationEvent::Prompt { .. } => true,
             GenerationEvent::Text { text, .. } => emit(text),
@@ -142,18 +133,10 @@ impl Engine {
     }
 
     /// [`Engine::generate`] that also tells how far the prompt is.
-    pub fn generate_events(
-        &self,
-        request: &GenerationRequest,
-        emit: &mut dyn FnMut(GenerationEvent<'_>) -> bool,
-    ) -> Result<GenerationResult, EngineError> {
+    pub fn generate_events(&self, request: &GenerationRequest, emit: &mut dyn FnMut(GenerationEvent<'_>) -> bool) -> Result<GenerationResult, EngineError> {
         request.validate().map_err(EngineError::Request)?;
         if request.prompt.len() >= self.context_length {
-            return Err(EngineError::Request(format!(
-                "the prompt has {} tokens; the context length is {}",
-                request.prompt.len(),
-                self.context_length
-            )));
+            return Err(EngineError::Request(format!("the prompt has {} tokens; the context length is {}", request.prompt.len(), self.context_length)));
         }
         // Reject a bad suffix before consuming or caching even the first chunk.
         if let Some(id) = request.prompt.iter().find(|&&id| id as usize >= self.info().vocabulary_size) {
@@ -227,13 +210,7 @@ impl Runner<'_> {
     /// One step, one turn: what the last guesses left to undo, those of
     /// `lookup` or at most `room` of a model, and the pass over them (or over the token alone). `None` if
     /// the request was cancelled before its turn.
-    fn step(
-        &mut self,
-        token: u32,
-        lookup: Option<Vec<u32>>,
-        room: usize,
-        waited: &mut f64,
-    ) -> Result<Option<Step>, EngineError> {
+    fn step(&mut self, token: u32, lookup: Option<Vec<u32>>, room: usize, waited: &mut f64) -> Result<Option<Step>, EngineError> {
         let engine = self.engine;
         let _turn = engine.steps.lock_timed(waited);
         if self.request.cancelled() {
@@ -375,8 +352,7 @@ impl Generation<'_> {
         // Guesses of the tokens after `token`, checked in one pass: of all
         // that the answer still takes but its last, which is sampled from
         // what the pass leaves and, as above, not run.
-        let room =
-            (request.max_tokens - self.usage.completion_tokens - 1).min(self.engine.context_length - position - 1);
+        let room = (request.max_tokens - self.usage.completion_tokens - 1).min(self.engine.context_length - position - 1);
         let lookup = self.runner.history.as_deref().and_then(|tokens| self.proposer.window(tokens, token, room));
         match self.runner.step(token, lookup, room, &mut self.usage.waiting_seconds) {
             Ok(None) => Ok(Some(FinishReason::Cancelled)),

@@ -38,10 +38,7 @@ impl Vocabulary {
     }
 
     fn specials(tokenizer: &Tokenizer, tokens: &[u32]) -> usize {
-        tokens
-            .iter()
-            .filter(|t| matches!(tokenizer.kind(**t), Some(TokenKind::Control | TokenKind::UserDefined)))
-            .count()
+        tokens.iter().filter(|t| matches!(tokenizer.kind(**t), Some(TokenKind::Control | TokenKind::UserDefined))).count()
     }
 }
 
@@ -97,17 +94,13 @@ fn ordinary_text_is_encoded_as_a_whole_wherever_segments_meet() {
     for cut in 1..text.len() {
         for second in cut..text.len() {
             let (a, b, c) = (&text[..cut], &text[cut..second], &text[second..]);
-            let segments: [Segment; 3] =
-                [Segment::Scaffold(a.into()), Segment::Data(b.into()), Segment::Scaffold(c.into())];
+            let segments: [Segment; 3] = [Segment::Scaffold(a.into()), Segment::Data(b.into()), Segment::Scaffold(c.into())];
             assert_eq!(t.encode_segments(&segments), whole, "{a:?} + {b:?} + {c:?}");
         }
     }
     // Around special tokens too: the text between them is one text.
-    let prompt: Vec<u32> = t.encode_segments(&[
-        Segment::Scaffold("<|im_start|>He".into()),
-        Segment::Data("llo".into()),
-        Segment::Scaffold("<|im_end|>".into()),
-    ]);
+    let prompt: Vec<u32> =
+        t.encode_segments(&[Segment::Scaffold("<|im_start|>He".into()), Segment::Data("llo".into()), Segment::Scaffold("<|im_end|>".into())]);
     assert_eq!(prompt, t.encode_with_specials("<|im_start|>Hello<|im_end|>"));
     assert!(t.encode_segments(&[]).is_empty());
 }

@@ -4,9 +4,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use serde_json::{Map, Value, json};
-use soyokaze::{
-    Body, Handler, Headers, JSONResponse, Method, Port, Request, Response, Server, ServerConfig, ServerHandle, Version,
-};
+use soyokaze::{Body, Handler, Headers, JSONResponse, Method, Port, Request, Response, Server, ServerConfig, ServerHandle, Version};
 
 use ertlm::{Engine, GenerationResult, SamplerConfig};
 use ertlm_chat::{Conversation, PlainParser};
@@ -154,11 +152,7 @@ impl ServerOptions {
             return Err("max_pending must be at least 1".into());
         }
         if !(self.heartbeat == 0.0 || (self.heartbeat.is_finite() && self.heartbeat >= ServerOptions::MIN_HEARTBEAT)) {
-            return Err(format!(
-                "heartbeat {} must be 0 or a finite number of seconds >= {}",
-                self.heartbeat,
-                ServerOptions::MIN_HEARTBEAT
-            ));
+            return Err(format!("heartbeat {} must be 0 or a finite number of seconds >= {}", self.heartbeat, ServerOptions::MIN_HEARTBEAT));
         }
         if !(self.body_timeout.is_finite() && self.body_timeout >= 0.0) {
             return Err(format!("body_timeout {} must be a finite number of seconds >= 0", self.body_timeout));
@@ -258,9 +252,7 @@ impl ServerOptions {
         match body.get("model") {
             None | Some(Value::Null) => Ok(()),
             Some(Value::String(m)) if *m == self.model_id => Ok(()),
-            Some(Value::String(m)) => {
-                Err(APIError::not_found(format!("model {m:?} is not served here (serving {:?})", self.model_id)))
-            }
+            Some(Value::String(m)) => Err(APIError::not_found(format!("model {m:?} is not served here (serving {:?})", self.model_id))),
             Some(_) => Err(APIError::invalid("model must be a string")),
         }
     }
@@ -285,8 +277,7 @@ impl APIServer {
 
     pub fn new(engine: Arc<Engine>, options: ServerOptions) -> Result<APIServer, String> {
         options.validate()?;
-        let max_values: usize =
-            options.max_body_values.unwrap_or_else(|| engine.context_length().saturating_mul(4).max(65536));
+        let max_values: usize = options.max_body_values.unwrap_or_else(|| engine.context_length().saturating_mul(4).max(65536));
         Ok(APIServer {
             engine,
             options: Arc::new(options),
@@ -388,9 +379,7 @@ impl APIServer {
     pub fn dialect(path: &str, headers: &Headers) -> Dialect {
         if path.starts_with("/api/") {
             Dialect::ErtLM
-        } else if path.starts_with("/v1/messages")
-            || (path.starts_with("/v1/models") && headers.get("anthropic-version").is_some())
-        {
+        } else if path.starts_with("/v1/messages") || (path.starts_with("/v1/models") && headers.get("anthropic-version").is_some()) {
             Dialect::Anthropic
         } else {
             Dialect::OpenAI
@@ -448,11 +437,7 @@ impl APIServer {
         // Every field of the name is read: one that is not text, or a
         // second one, is not what a browser sends, and is no way around
         // the first.
-        let unreadable = |name: &str| {
-            APIError::forbidden(format!(
-                "this server has no API keys and does not answer a request whose {name} is not text"
-            ))
-        };
+        let unreadable = |name: &str| APIError::forbidden(format!("this server has no API keys and does not answer a request whose {name} is not text"));
         let hosts: Vec<&str> = headers.get_all_utf8("host").ok_or_else(|| unreadable("Host"))?.collect();
         if let Some(host) = hosts.iter().find(|host| !self.options.host_allowed(host)) {
             return Err(APIError::forbidden(format!(
@@ -511,8 +496,7 @@ impl APIServer {
             Some(body) => body,
         };
         body.read_in(limit as u64).await.map_err(failed)?;
-        let bytes =
-            body.bytes().await.map_err(|e| APIError::invalid(format!("the request body could not be read: {e}")))?;
+        let bytes = body.bytes().await.map_err(|e| APIError::invalid(format!("the request body could not be read: {e}")))?;
         if bytes.len() > limit {
             return Err(APIError::too_large(limit));
         }
@@ -550,9 +534,7 @@ impl APIServer {
         while let Some((first, tail)) = rest.split_first() {
             if *first == b'%' {
                 let digits: &str = std::str::from_utf8(tail.get(..2)?).ok()?;
-                bytes.push(
-                    u8::from_str_radix(digits, 16).ok().filter(|_| digits.bytes().all(|b| b.is_ascii_hexdigit()))?,
-                );
+                bytes.push(u8::from_str_radix(digits, 16).ok().filter(|_| digits.bytes().all(|b| b.is_ascii_hexdigit()))?);
                 rest = &tail[2..];
             } else {
                 bytes.push(*first);
@@ -592,9 +574,7 @@ impl APIServer {
         };
         // What takes GET takes HEAD (RFC 9110 section 9.3.2): the same
         // answer, which goes out without its content.
-        let takes = |method: Method, asked: Method| -> bool {
-            asked == method || (method == Method::GET && asked == Method::HEAD)
-        };
+        let takes = |method: Method, asked: Method| -> bool { asked == method || (method == Method::GET && asked == Method::HEAD) };
         let allow = |method: Method| -> &'static str { if method == Method::GET { "GET, HEAD" } else { "POST" } };
         if path == "/api/v1/health" || file.is_some() {
             if !takes(Method::GET, request.method) {
@@ -620,9 +600,7 @@ impl APIServer {
         let id: &str = &self.options.model_id;
         let anthropic: bool = request.headers.get("anthropic-version").is_some();
         match path {
-            "/api/v1/model" => {
-                Ok(APIServer::json(Native::info(id, self.engine.info(), &self.engine, &self.options.sampler)))
-            }
+            "/api/v1/model" => Ok(APIServer::json(Native::info(id, self.engine.info(), &self.engine, &self.options.sampler))),
             "/api/v1/status" => {
                 let mut status: Value = self.generations.statistics().json();
                 status["pending"] = json!(self.pending.load(Ordering::Relaxed));
@@ -633,11 +611,7 @@ impl APIServer {
             "/api/v1/detokenize" => self.detokenize(request).await,
             "/api/v1/generate" => self.native_generate(request).await,
             "/api/v1/chat" => self.native_chat(request).await,
-            "/v1/models" => Ok(APIServer::json(if anthropic {
-                Anthropic::models(id, self.created)
-            } else {
-                OpenAI::models(id, self.created)
-            })),
+            "/v1/models" => Ok(APIServer::json(if anthropic { Anthropic::models(id, self.created) } else { OpenAI::models(id, self.created) })),
             "/v1/chat/completions" => self.openai_chat(request).await,
             "/v1/completions" => self.openai_completion(request).await,
             "/v1/messages" => self.anthropic_messages(request).await,
@@ -648,11 +622,7 @@ impl APIServer {
                 if APIServer::decoded(wanted).as_deref() != Some(id) {
                     return Err(APIError::not_found(format!("model {wanted:?} is not served here")));
                 }
-                Ok(APIServer::json(if anthropic {
-                    Anthropic::model(id, self.created)
-                } else {
-                    OpenAI::model(id, self.created)
-                }))
+                Ok(APIServer::json(if anthropic { Anthropic::model(id, self.created) } else { OpenAI::model(id, self.created) }))
             }
         }
     }
@@ -793,11 +763,9 @@ impl APIServer {
             r.options.cache_scope = scope;
             let prepared: Prepared = match r.prompt {
                 NativePrompt::Text { text, specials } => Runner::raw_task(engine, text, specials, r.options)()?,
-                NativePrompt::Tokens(tokens) => Prepared {
-                    request: Runner::request(&engine, tokens, &r.options)?,
-                    parser: Box::new(PlainParser),
-                    single_call: false,
-                },
+                NativePrompt::Tokens(tokens) => {
+                    Prepared { request: Runner::request(&engine, tokens, &r.options)?, parser: Box::new(PlainParser), single_call: false }
+                }
             };
             Ok((prepared, r.stream.then(|| Box::new(NativeStream) as Box<dyn StreamFormat>)))
         };
@@ -819,8 +787,7 @@ impl APIServer {
         let read = move |body: &Map<String, Value>, options: &ServerOptions| -> Result<ChatRequest, APIError> {
             options.check_model(body)?;
             let r: OpenAIChatRequest = OpenAI::chat_request(body, &options.sampler, max_values)?;
-            let format =
-                || Box::new(OpenAIChatStream::new(&options.model_id, r.include_usage)) as Box<dyn StreamFormat>;
+            let format = || Box::new(OpenAIChatStream::new(&options.model_id, r.include_usage)) as Box<dyn StreamFormat>;
             Ok((r.conversation, r.options, r.stream.then(format)))
         };
         let prepared = self.prepare_chat(request, "call_", read).await?;
@@ -836,8 +803,7 @@ impl APIServer {
             let mut r: OpenAICompletionRequest = OpenAI::completion_request(&body, &options.sampler)?;
             drop(body);
             r.options.cache_scope = scope;
-            let format =
-                || Box::new(OpenAICompletionStream::new(&options.model_id, r.include_usage)) as Box<dyn StreamFormat>;
+            let format = || Box::new(OpenAICompletionStream::new(&options.model_id, r.include_usage)) as Box<dyn StreamFormat>;
             Ok((Runner::raw_task(engine, r.prompt, true, r.options)()?, r.stream.then(format)))
         };
         let prepared = self.prepare(request, self.admit()?, task).await?;

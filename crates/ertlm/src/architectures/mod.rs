@@ -37,15 +37,10 @@ impl Architectures {
             qwen35::Qwen35Config::ARCHITECTURE => Arc::new(qwen35::Qwen35Model::load(weights, backend)?),
             qwen4exp::Qwen4ExpConfig::ARCHITECTURE => Arc::new(qwen4exp::Qwen4ExpModel::load(weights, backend)?),
             deepseek4::DeepSeek4Config::ARCHITECTURE => Arc::new(deepseek4::DeepSeek4Model::load(weights, backend)?),
-            deepseek41::DeepSeek41Config::ARCHITECTURE => {
-                Arc::new(deepseek41::DeepSeek41Model::load(weights, backend)?)
-            }
+            deepseek41::DeepSeek41Config::ARCHITECTURE => Arc::new(deepseek41::DeepSeek41Model::load(weights, backend)?),
             nemochonk::ARCHITECTURE => Arc::new(nemochonk::NemoChonkModel::load(weights, backend)?),
             other => {
-                return Err(EngineError::Unsupported(format!(
-                    "architecture {other:?} (supported: {})",
-                    Architectures::SUPPORTED.join(", ")
-                )));
+                return Err(EngineError::Unsupported(format!("architecture {other:?} (supported: {})", Architectures::SUPPORTED.join(", "))));
             }
         })
     }

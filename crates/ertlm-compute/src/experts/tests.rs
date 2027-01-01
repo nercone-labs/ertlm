@@ -108,9 +108,7 @@ impl Fixture {
                 })
             })
             .collect();
-        let product = |m: &[f32], x: &[f32]| -> Vec<f32> {
-            m.chunks(x.len()).map(|row| row.iter().zip(x).map(|(a, b)| a * b).sum()).collect()
-        };
+        let product = |m: &[f32], x: &[f32]| -> Vec<f32> { m.chunks(x.len()).map(|row| row.iter().zip(x).map(|(a, b)| a * b).sum()).collect() };
         let of_token = |(x, logits): (&[f32], &[f32])| {
             let mut out = vec![0.0; hidden];
             for (e, weight) in routing.route(logits) {
@@ -221,8 +219,7 @@ fn concurrent_calls_equal_the_definition_wherever_experts_are() {
                     for layer in 0..layers.len() {
                         let seed = thread * 1000 + step * 10 + layer as u64;
                         let x = Fixture::values(n * Fixture::HIDDEN, seed);
-                        let logits: Vec<f32> =
-                            Fixture::values(n * Fixture::EXPERTS, seed + 77).iter().map(|v| v * 3.0).collect();
+                        let logits: Vec<f32> = Fixture::values(n * Fixture::EXPERTS, seed + 77).iter().map(|v| v * 3.0).collect();
                         let exact = Fixture::exact(&layers[layer], &x, &logits);
                         b.prepare_experts(&experts[layer], n, false).unwrap();
                         if let Some(next) = experts.get(layer + 1) {

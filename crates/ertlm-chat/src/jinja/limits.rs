@@ -107,10 +107,7 @@ pub(super) fn json(state: &State<'_, '_>, value: &JinjaValue, depth: usize) -> R
         }
         ValueKind::Map => {
             let mut out = Map::new();
-            let pairs = value
-                .as_object()
-                .and_then(|v| v.try_iter_pairs())
-                .ok_or_else(|| invalid("cannot iterate tojson map"))?;
+            let pairs = value.as_object().and_then(|v| v.try_iter_pairs()).ok_or_else(|| invalid("cannot iterate tojson map"))?;
             for (key, x) in pairs {
                 charge(state, &key)?;
                 let name = match key.kind() {
@@ -119,10 +116,7 @@ pub(super) fn json(state: &State<'_, '_>, value: &JinjaValue, depth: usize) -> R
                         // Follow serde_json's conversion of non-string keys.
                         let one = std::collections::BTreeMap::from([(key, ())]);
                         let obj = serde_json::to_value(one).map_err(|e| invalid(e.to_string()))?;
-                        obj.as_object()
-                            .and_then(|m| m.keys().next())
-                            .cloned()
-                            .ok_or_else(|| invalid("invalid tojson key"))?
+                        obj.as_object().and_then(|m| m.keys().next()).cloned().ok_or_else(|| invalid("invalid tojson key"))?
                     }
                     _ => return Err(invalid("tojson object keys must be strings or numbers")),
                 };
@@ -136,10 +130,7 @@ pub(super) fn json(state: &State<'_, '_>, value: &JinjaValue, depth: usize) -> R
 }
 
 /// Read only the two separators and check that there is no third one.
-pub(super) fn separators(
-    state: &State<'_, '_>,
-    value: Option<JinjaValue>,
-) -> Result<Option<(String, String)>, JinjaError> {
+pub(super) fn separators(state: &State<'_, '_>, value: Option<JinjaValue>) -> Result<Option<(String, String)>, JinjaError> {
     let Some(v) = value else { return Ok(None) };
     let mut it = v.try_iter()?;
     let bad = || invalid("tojson separators must be two strings");

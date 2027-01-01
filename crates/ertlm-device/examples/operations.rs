@@ -12,8 +12,8 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use ertlm_device::{
-    Activation, AttentionShape, BackendKind, DeltaNetArguments, DeltaNetShape, Device, DeviceBuffer, DeviceError,
-    ExpertGate, ExpertJob, ExpertShape, ExpertWeights, GateActivation, KVType, PagePool, PagedKV,
+    Activation, AttentionShape, BackendKind, DeltaNetArguments, DeltaNetShape, Device, DeviceBuffer, DeviceError, ExpertGate, ExpertJob, ExpertShape,
+    ExpertWeights, GateActivation, KVType, PagePool, PagedKV,
 };
 use ertlm_quant::GGMLType;
 
@@ -60,9 +60,7 @@ impl Bench {
         let (mut x, mut out) = (self.values(size)?, self.values(size)?);
         self.time(&format!("add, {n} tokens"), || self.device.add(&mut x, &y, n * hidden))?;
         self.time(&format!("activate, {n} tokens"), || self.device.activate(&mut x, n * 320, 0.25, Activation::SiLU))?;
-        self.time(&format!("rms_norm, {n} tokens"), || {
-            self.device.rms_norm(&y, &norm, 1e-6, n * streams, hidden, streams, &mut out)
-        })?;
+        self.time(&format!("rms_norm, {n} tokens"), || self.device.rms_norm(&y, &norm, 1e-6, n * streams, hidden, streams, &mut out))?;
         self.time(&format!("hyper_combine_norm, {n} tokens"), || {
             self.device.hyper_combine_norm(&mut x, &y, &weights, n, streams, hidden, &norm, 1e-6, &mut out)
         })
@@ -114,9 +112,7 @@ impl Bench {
         let query_gate = self.values(n * heads * 2 * head_dim)?;
         let mut out = self.device.alloc(n * heads * head_dim * 4)?;
         let shape = AttentionShape { n, start, heads, kv_heads, head_dim };
-        self.time(&format!("attention, {n} of {positions}, {heads}/{kv_heads} heads of {head_dim}"), || {
-            cache.attention(&query_gate, shape, None, &mut out)
-        })
+        self.time(&format!("attention, {n} of {positions}, {heads}/{kv_heads} heads of {head_dim}"), || cache.attention(&query_gate, shape, None, &mut out))
     }
 
     fn experts(&self, n: usize, count: usize, routed: usize) -> Result<(), DeviceError> {
@@ -160,9 +156,7 @@ impl Bench {
             };
             self.device.stream_behind(&target, &pieces, None, fill)?.synchronize()
         })?;
-        self.time("stream_behind, 512 MiB, filled by nothing", || {
-            self.device.stream_behind(&target, &pieces, None, |_| ())?.synchronize()
-        })
+        self.time("stream_behind, 512 MiB, filled by nothing", || self.device.stream_behind(&target, &pieces, None, |_| ())?.synchronize())
     }
 
     fn run(&self) -> Result<(), DeviceError> {
@@ -174,28 +168,10 @@ impl Bench {
             self.delta_net(n, heads)?;
         }
         let (small, large) = ([8, 2, 256], [24, 4, 256]);
-        for (n, start, shape) in [
-            (1usize, 1024usize, small),
-            (1, 16384, small),
-            (1, 4096, large),
-            (512, 0, small),
-            (4096, 4096, small),
-            (2048, 0, large),
-        ] {
+        for (n, start, shape) in [(1usize, 1024usize, small), (1, 16384, small), (1, 4096, large), (512, 0, small), (4096, 4096, small), (2048, 0, large)] {
             self.attention(n, start, shape)?;
         }
-        for (n, count) in [
-            (1usize, 128usize),
-            (2, 128),
-            (4, 16),
-            (8, 16),
-            (8, 11),
-            (8, 8),
-            (64, 128),
-            (512, 128),
-            (1024, 128),
-            (4096, 128),
-        ] {
+        for (n, count) in [(1usize, 128usize), (2, 128), (4, 16), (8, 16), (8, 11), (8, 8), (64, 128), (512, 128), (1024, 128), (4096, 128)] {
             self.experts(n, count, 8)?;
         }
         Ok(())

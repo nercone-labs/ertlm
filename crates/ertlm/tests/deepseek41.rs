@@ -81,13 +81,11 @@ impl Model4 {
         let (h, d, s) = (Shape::HIDDEN, Shape::HEAD_DIM, Shape::STREAMS);
         let mut w: GGUFWriter = GGUFWriter::new();
         let tokens: Vec<String> = (0..Shape::VOCAB).map(|i| format!("t{i}")).collect();
-        let offsets: Vec<u64> =
-            Shape::ENGRAM_SIZES.iter().scan(0, |at, s| Some(std::mem::replace(at, *at + s))).collect();
+        let offsets: Vec<u64> = Shape::ENGRAM_SIZES.iter().scan(0, |at, s| Some(std::mem::replace(at, *at + s))).collect();
         let table_rows: usize = Shape::ENGRAM_SIZES.iter().sum::<u64>() as usize;
         // Tokens 40.. are unmapped (-1); token 2 pads.
         let token_map: Vec<i32> = (0..Shape::VOCAB as i32).map(|t| if t >= 40 { -1 } else { (t * 7) % 40 }).collect();
-        let multipliers: Vec<u64> =
-            (0..2 * Shape::NGRAM as u64).map(|i| 0x9E37_79B9_7F4A_7C15u64.wrapping_mul(i + 3)).collect();
+        let multipliers: Vec<u64> = (0..2 * Shape::NGRAM as u64).map(|i| 0x9E37_79B9_7F4A_7C15u64.wrapping_mul(i + 3)).collect();
         w.set("general.architecture", GGUFValue::String("deepseek41".into()))
             .set("general.name", GGUFValue::String("ertlm-test".into()))
             .set("tokenizer.ggml.model", GGUFValue::String("gpt2".into()))
@@ -125,10 +123,7 @@ impl Model4 {
             .set(&arch("hyper_connection.epsilon"), GGUFValue::F32(1e-6))
             .set(&arch("hash_layer_count"), GGUFValue::U32(0))
             .set(&arch("attention.kv_source_layers"), GGUFValue::Array(GGUFArray::U32(Shape::KV_SOURCES.to_vec())))
-            .set(
-                &arch("attention.indexer.source_layers"),
-                GGUFValue::Array(GGUFArray::U32(Shape::INDEX_SOURCES.to_vec())),
-            )
+            .set(&arch("attention.indexer.source_layers"), GGUFValue::Array(GGUFArray::U32(Shape::INDEX_SOURCES.to_vec())))
             .set(&arch("attention.indexer.candidate_source_layer"), GGUFValue::I32(Shape::CANDIDATE_SOURCE as i32))
             .set(&arch("attention.indexer.candidate_top_k_blocks"), GGUFValue::U32(Shape::CANDIDATE_BLOCKS))
             .set(&arch("attention.indexer.candidate_block_size"), GGUFValue::U32(Shape::CANDIDATE_SIZE))
@@ -172,30 +167,12 @@ impl Model4 {
             put(&mut w, &n("attn_sinks.weight"), &[Shape::HEADS as u64], 1.0, r);
             put(&mut w, &n("attn_q_a.weight"), &[h64, Shape::Q_RANK as u64], lin(h), r);
             near_one(&mut w, &n("attn_q_a_norm.weight"), Shape::Q_RANK, r);
-            put(
-                &mut w,
-                &n("attn_q_b.weight"),
-                &[Shape::Q_RANK as u64, (Shape::HEADS * d) as u64],
-                lin(Shape::Q_RANK),
-                r,
-            );
+            put(&mut w, &n("attn_q_b.weight"), &[Shape::Q_RANK as u64, (Shape::HEADS * d) as u64], lin(Shape::Q_RANK), r);
             put(&mut w, &n("attn_kv.weight"), &[h64, d64], lin(h), r);
             near_one(&mut w, &n("attn_kv_a_norm.weight"), d, r);
             let group: u64 = (Shape::HEADS * d / Shape::GROUPS) as u64;
-            put(
-                &mut w,
-                &n("attn_output_a.weight"),
-                &[group, (Shape::OUT_RANK * Shape::GROUPS) as u64],
-                lin(group as usize),
-                r,
-            );
-            put(
-                &mut w,
-                &n("attn_output_b.weight"),
-                &[(Shape::GROUPS * Shape::OUT_RANK) as u64, h64],
-                lin(Shape::GROUPS * Shape::OUT_RANK),
-                r,
-            );
+            put(&mut w, &n("attn_output_a.weight"), &[group, (Shape::OUT_RANK * Shape::GROUPS) as u64], lin(group as usize), r);
+            put(&mut w, &n("attn_output_b.weight"), &[(Shape::GROUPS * Shape::OUT_RANK) as u64, h64], lin(Shape::GROUPS * Shape::OUT_RANK), r);
             for part in ["hc_attn", "hc_ffn"] {
                 put(&mut w, &n(&format!("{part}_fn.weight")), &[s64 * h64, mix], lin(s * h), r);
                 put(&mut w, &n(&format!("{part}_base.weight")), &[mix], 0.5, r);
@@ -307,10 +284,7 @@ fn logits_match_llama_cpp() {
             for (p, token) in TOKENS.iter().enumerate() {
                 let got: Vec<f32> = one.forward(&[*token]).unwrap();
                 let difference: f32 = max_difference(&got, &reference[p * v..(p + 1) * v]);
-                assert!(
-                    difference < 2e-3,
-                    "{name}, experts on the device at most {limit:?}, position {p}: logits differ by {difference}"
-                );
+                assert!(difference < 2e-3, "{name}, experts on the device at most {limit:?}, position {p}: logits differ by {difference}");
             }
             for split in [5, 64, TOKENS.len()] {
                 let mut chunked: Box<dyn Sequence> = Arc::clone(&model).new_sequence(TOKENS.len()).unwrap();
@@ -319,10 +293,7 @@ fn logits_match_llama_cpp() {
                     got = chunked.forward(chunk).unwrap();
                 }
                 let difference: f32 = max_difference(&got, &reference[(TOKENS.len() - 1) * v..]);
-                assert!(
-                    difference < 2e-3,
-                    "{name}, experts on the device at most {limit:?}, chunks of {split}: logits differ by {difference}"
-                );
+                assert!(difference < 2e-3, "{name}, experts on the device at most {limit:?}, chunks of {split}: logits differ by {difference}");
             }
         });
     }
@@ -365,11 +336,7 @@ fn a_changed_file_is_refused_or_runs() {
 
 #[test]
 fn a_model_with_weights_nothing_reads_is_refused() {
-    ModelFile::takes_only(
-        &Model4::bytes(),
-        &["blk.1.attn_compressor_gate.weight"],
-        &["blk.0.attn_q_a.bias", "blk.2.nextn.eh_proj.weight", "x"],
-    );
+    ModelFile::takes_only(&Model4::bytes(), &["blk.1.attn_compressor_gate.weight"], &["blk.0.attn_q_a.bias", "blk.2.nextn.eh_proj.weight", "x"]);
 }
 
 #[test]

@@ -72,29 +72,19 @@ impl Native {
             .ok_or_else(|| APIError::invalid(format!("{key} must hold token ids")))
     }
 
-    pub fn generate_request(
-        body: &Map<String, Value>,
-        sampler: &SamplerConfig,
-    ) -> Result<NativeGenerateRequest, APIError> {
+    pub fn generate_request(body: &Map<String, Value>, sampler: &SamplerConfig) -> Result<NativeGenerateRequest, APIError> {
         let p: Params<'_> = Params::new(body);
         let prompt: NativePrompt = match (p.get("prompt"), p.get("tokens")) {
-            (Some(Value::String(text)), None) => {
-                NativePrompt::Text { text: text.clone(), specials: p.bool("specials")?.unwrap_or(true) }
-            }
+            (Some(Value::String(text)), None) => NativePrompt::Text { text: text.clone(), specials: p.bool("specials")?.unwrap_or(true) },
             (None, Some(tokens)) => NativePrompt::Tokens(Native::tokens(tokens, "tokens")?),
             _ => return Err(APIError::invalid("give either prompt (a string) or tokens")),
         };
-        Ok(NativeGenerateRequest {
-            prompt,
-            options: Native::options(&p, sampler)?,
-            stream: p.bool("stream")?.unwrap_or(false),
-        })
+        Ok(NativeGenerateRequest { prompt, options: Native::options(&p, sampler)?, stream: p.bool("stream")?.unwrap_or(false) })
     }
 
     fn message(value: &Value, index: usize) -> Result<Message, APIError> {
         let what: String = format!("messages[{index}]");
-        let object: &Map<String, Value> =
-            value.as_object().ok_or_else(|| APIError::invalid(format!("{what} must be an object")))?;
+        let object: &Map<String, Value> = value.as_object().ok_or_else(|| APIError::invalid(format!("{what} must be an object")))?;
         let p: Params<'_> = Params::new(object);
         let role: Role = match p.string("role")? {
             Some("system") => Role::System,
@@ -106,16 +96,10 @@ impl Native {
         };
         let mut tool_calls: Vec<ToolCall> = Vec::new();
         for (k, call) in p.array("tool_calls")?.into_iter().flatten().enumerate() {
-            let c: Params<'_> = Params::new(
-                call.as_object()
-                    .ok_or_else(|| APIError::invalid(format!("{what}.tool_calls[{k}] must be an object")))?,
-            );
+            let c: Params<'_> = Params::new(call.as_object().ok_or_else(|| APIError::invalid(format!("{what}.tool_calls[{k}] must be an object")))?);
             tool_calls.push(ToolCall {
                 id: c.string("id")?.unwrap_or_default().to_string(),
-                name: c
-                    .string("name")?
-                    .ok_or_else(|| APIError::invalid(format!("{what}.tool_calls[{k}] needs a name")))?
-                    .to_string(),
+                name: c.string("name")?.ok_or_else(|| APIError::invalid(format!("{what}.tool_calls[{k}] needs a name")))?.to_string(),
                 arguments: c.object("arguments")?.cloned().unwrap_or_default(),
             });
         }
@@ -140,24 +124,16 @@ impl Native {
             .collect::<Result<_, _>>()?;
         let mut tools: Vec<Tool> = Vec::new();
         for (i, tool) in p.array("tools")?.into_iter().flatten().enumerate() {
-            let t: Params<'_> = Params::new(
-                tool.as_object().ok_or_else(|| APIError::invalid(format!("tools[{i}] must be an object")))?,
-            );
+            let t: Params<'_> = Params::new(tool.as_object().ok_or_else(|| APIError::invalid(format!("tools[{i}] must be an object")))?);
             tools.push(Tool {
-                name: t
-                    .string("name")?
-                    .ok_or_else(|| APIError::invalid(format!("tools[{i}] needs a name")))?
-                    .to_string(),
+                name: t.string("name")?.ok_or_else(|| APIError::invalid(format!("tools[{i}] needs a name")))?.to_string(),
                 description: t.string("description")?.map(str::to_string),
                 parameters: t.get("parameters").cloned().unwrap_or_else(|| json!({"type": "object", "properties": {}})),
             });
         }
         let reasoning_effort: Option<ReasoningEffort> = match p.string("reasoning_effort")? {
             None => None,
-            Some(s) => Some(
-                ReasoningEffort::parse(s)
-                    .ok_or_else(|| APIError::invalid(format!("unknown reasoning_effort {s:?}")))?,
-            ),
+            Some(s) => Some(ReasoningEffort::parse(s).ok_or_else(|| APIError::invalid(format!("unknown reasoning_effort {s:?}")))?),
         };
         Ok(NativeChatRequest {
             conversation: Conversation {

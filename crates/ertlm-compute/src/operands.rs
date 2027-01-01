@@ -4,10 +4,7 @@ use crate::backend::{Backend, Tensor};
 use crate::error::ComputeError;
 use crate::rope::Rope;
 use crate::weights::Weight;
-pub use ertlm_device::{
-    Activation, AttentionShape, BlockSelection, DeltaNetShape, ExpertGate, GateActivation, Gating, HeadLayout, KVType,
-    NgramShape,
-};
+pub use ertlm_device::{Activation, AttentionShape, BlockSelection, DeltaNetShape, ExpertGate, GateActivation, Gating, HeadLayout, KVType, NgramShape};
 
 /// The norm of [`Backend::heads`].
 pub enum HeadNorm<'a> {
@@ -178,14 +175,7 @@ pub struct SharedExpert<'a> {
 impl SharedExpert<'_> {
     /// `out += shared(x)` for `n` rows of `hidden`, with the backend's
     /// general operations.
-    pub fn add_to(
-        &self,
-        b: &Backend,
-        x: &Tensor,
-        n: usize,
-        hidden: usize,
-        out: &mut Tensor,
-    ) -> Result<(), ComputeError> {
+    pub fn add_to(&self, b: &Backend, x: &Tensor, n: usize, hidden: usize, out: &mut Tensor) -> Result<(), ComputeError> {
         let mut y: Tensor = b.output(n * hidden)?;
         b.dense_swiglu(x, n, [self.gate, self.up, self.down], self.width, self.limit, &mut y)?;
         if let Some(logits) = self.gate_logits {

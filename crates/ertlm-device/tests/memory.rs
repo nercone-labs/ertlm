@@ -6,8 +6,7 @@ use std::sync::Arc;
 
 use common::Fixture;
 use ertlm_device::{
-    Device, DeviceBuffer, DeviceError, DeviceEvent, DeviceRoutes, ExpertGate, ExpertLists, ExpertRouting, ExpertShape,
-    ExpertWeights, Gating, PinnedSource,
+    Device, DeviceBuffer, DeviceError, DeviceEvent, DeviceRoutes, ExpertGate, ExpertLists, ExpertRouting, ExpertShape, ExpertWeights, Gating, PinnedSource,
 };
 use ertlm_quant::GGMLType;
 
@@ -29,9 +28,7 @@ fn bad_sizes_are_refused_before_launching() {
         assert!(device.matmul(q4_0, &weights, 8, 64, 0, &x, 1, &mut y).is_err());
         // Sizes whose products overflow.
         assert!(device.matmul(q4_0, &weights, usize::MAX / 2, 64, 36, &x, 1, &mut y).is_err());
-        for (n, k, shared, host) in
-            [(usize::MAX, 2, false, false), (usize::MAX, 1, true, false), (usize::MAX, 1, false, true)]
-        {
+        for (n, k, shared, host) in [(usize::MAX, 2, false, false), (usize::MAX, 1, true, false), (usize::MAX, 1, false, true)] {
             assert!(device.moe_combine(&weights, &x, shared, host, n, k, 1, &mut y).is_err());
         }
         // A failed call leaves no error behind for the next one.
@@ -59,12 +56,7 @@ fn sizes_no_memory_holds_are_refused() {
 }
 
 /// A copy of `bytes` to the start of `target` beside the main queue.
-fn copy_behind(
-    device: &Arc<Device>,
-    target: &DeviceBuffer,
-    bytes: &[u8],
-    after: Option<&DeviceEvent>,
-) -> Result<DeviceEvent, DeviceError> {
+fn copy_behind(device: &Arc<Device>, target: &DeviceBuffer, bytes: &[u8], after: Option<&DeviceEvent>) -> Result<DeviceEvent, DeviceError> {
     let whole = 0..bytes.len();
     device.stream_behind(target, std::slice::from_ref(&whole), after, |parts| {
         parts.iter_mut().for_each(|(_, part)| part.copy_from_slice(bytes));
@@ -279,35 +271,17 @@ fn buffers_of_another_gpu_are_refused() {
         let Err(error) = b.expert_lists(&theirs) else { panic!("routes of another device were taken") };
         refused(error);
         let shape = ExpertShape { hidden, ff, gate_type: GGMLType::F32, down_type: GGMLType::F32 };
-        let (their_lists, my_lists): (ExpertLists, ExpertLists) =
-            (a.expert_lists(&theirs).unwrap(), b.expert_lists(&mine).unwrap());
-        let stored: Vec<[DeviceBuffer; 3]> = (0..experts)
-            .map(|_| {
-                [
-                    b.zeros(ff * hidden * 4).unwrap(),
-                    b.zeros(ff * hidden * 4).unwrap(),
-                    b.zeros(hidden * ff * 4).unwrap(),
-                ]
-            })
-            .collect();
-        let weights: Vec<ExpertWeights<'_>> =
-            stored.iter().map(|[g, u, d]| ExpertWeights { gate: g, up: u, down: d, offsets: [0, 0, 0] }).collect();
+        let (their_lists, my_lists): (ExpertLists, ExpertLists) = (a.expert_lists(&theirs).unwrap(), b.expert_lists(&mine).unwrap());
+        let stored: Vec<[DeviceBuffer; 3]> =
+            (0..experts).map(|_| [b.zeros(ff * hidden * 4).unwrap(), b.zeros(ff * hidden * 4).unwrap(), b.zeros(hidden * ff * 4).unwrap()]).collect();
+        let weights: Vec<ExpertWeights<'_>> = stored.iter().map(|[g, u, d]| ExpertWeights { gate: g, up: u, down: d, offsets: [0, 0, 0] }).collect();
         let x: DeviceBuffer = b.zeros(n * hidden * 4).unwrap();
         let mut out: DeviceBuffer = b.zeros(n * k * hidden * 4).unwrap();
-        let Err(error) = b.moe_experts_listed(
-            shape,
-            &weights,
-            &their_lists,
-            &x,
-            ExpertGate::SwiGLU { limit: None },
-            &mut out,
-            n * k,
-        ) else {
+        let Err(error) = b.moe_experts_listed(shape, &weights, &their_lists, &x, ExpertGate::SwiGLU { limit: None }, &mut out, n * k) else {
             panic!("lists of another device were taken")
         };
         refused(error);
-        b.moe_experts_listed(shape, &weights, &my_lists, &x, ExpertGate::SwiGLU { limit: None }, &mut out, n * k)
-            .unwrap();
+        b.moe_experts_listed(shape, &weights, &my_lists, &x, ExpertGate::SwiGLU { limit: None }, &mut out, n * k).unwrap();
         b.synchronize().unwrap();
     });
 }

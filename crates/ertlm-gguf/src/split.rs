@@ -93,9 +93,7 @@ impl GGUFSplit {
                 entries = entries.checked_add(n).ok_or_else(|| GGUFError::Invalid("too many tensors".into()))?;
             }
             for t in file.header().tensors() {
-                bytes = bytes
-                    .checked_add(t.bytes)
-                    .ok_or_else(|| GGUFError::Invalid("total tensor size overflows".into()))?;
+                bytes = bytes.checked_add(t.bytes).ok_or_else(|| GGUFError::Invalid("total tensor size overflows".into()))?;
             }
             files.push(file);
         }
@@ -165,10 +163,7 @@ impl GGUFSplit {
         if let [file] = self.files.as_slice() {
             return Some(GGUFTensor { file, info: file.header().tensor(name)? });
         }
-        let at = self
-            .locations
-            .binary_search_by(|&(f, i)| self.files[f].header().tensors()[i].name.as_str().cmp(name))
-            .ok()?;
+        let at = self.locations.binary_search_by(|&(f, i)| self.files[f].header().tensors()[i].name.as_str().cmp(name)).ok()?;
         let (f, t) = self.locations[at];
         let file: &GGUFFile = &self.files[f];
         Some(GGUFTensor { file, info: &file.header().tensors()[t] })
@@ -176,9 +171,7 @@ impl GGUFSplit {
 
     /// Every tensor, shard by shard, in file order.
     pub fn tensors(&self) -> impl Iterator<Item = GGUFTensor<'_>> {
-        self.files
-            .iter()
-            .flat_map(|file: &GGUFFile| file.header().tensors().iter().map(move |info| GGUFTensor { file, info }))
+        self.files.iter().flat_map(|file: &GGUFFile| file.header().tensors().iter().map(move |info| GGUFTensor { file, info }))
     }
 
     /// Total bytes of tensor data.

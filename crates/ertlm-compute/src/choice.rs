@@ -21,12 +21,10 @@ impl DeviceChoice {
     pub const CPU: DeviceChoice = DeviceChoice::Interface(BackendKind::CPU, 0);
 
     /// The interfaces devices are reached through.
-    pub const INTERFACES: [BackendKind; 5] =
-        [BackendKind::CPU, BackendKind::Vulkan, BackendKind::CUDA, BackendKind::HIP, BackendKind::Metal];
+    pub const INTERFACES: [BackendKind; 5] = [BackendKind::CPU, BackendKind::Vulkan, BackendKind::CUDA, BackendKind::HIP, BackendKind::Metal];
 
     pub fn parse(text: &str) -> Result<DeviceChoice, String> {
-        let unknown =
-            || format!("unknown device {text:?} (auto, cpu, gpu, vulkan, cuda, hip or metal; :N for number N)");
+        let unknown = || format!("unknown device {text:?} (auto, cpu, gpu, vulkan, cuda, hip or metal; :N for number N)");
         let (name, number) = match text.split_once(':') {
             Some((name, number)) => (name, Some(number.parse::<usize>().map_err(|_| unknown())?)),
             None => (text, None),
@@ -68,11 +66,7 @@ impl DeviceChoice {
             }
             _ => {}
         }
-        let names: Vec<String> = devices
-            .iter()
-            .filter(is_gpu)
-            .map(|d| format!("{} ({})", d.name, DeviceChoice::name_of(d.backend)))
-            .collect();
+        let names: Vec<String> = devices.iter().filter(is_gpu).map(|d| format!("{} ({})", d.name, DeviceChoice::name_of(d.backend))).collect();
         let names = if names.is_empty() { "none".to_string() } else { names.join(", ") };
         Err(ComputeError::Unsupported(format!("there is no device {self}; GPUs with a driver here: {names}")))
     }

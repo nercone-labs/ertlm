@@ -12,13 +12,12 @@ use std::sync::{Arc, Mutex};
 use common::engine::Fixture;
 use common::files::ModelFile;
 use ertlm::{
-    DeviceChoice, Engine, EngineConfig, EngineError, FinishReason, GenerationEvent, GenerationRequest,
-    MetadataOverride, Model, ModelInfo, SamplerConfig, Sequence,
+    DeviceChoice, Engine, EngineConfig, EngineError, FinishReason, GenerationEvent, GenerationRequest, MetadataOverride, Model, ModelInfo, SamplerConfig,
+    Sequence,
 };
 use ertlm_gguf::{GGUFArray, GGUFValue};
 
-const PROMPT: [u32; 23] =
-    [72, 101, 108, 108, 111, 44, 32, 119, 111, 114, 108, 100, 33, 32, 84, 104, 105, 115, 32, 105, 115, 32, 97];
+const PROMPT: [u32; 23] = [72, 101, 108, 108, 111, 44, 32, 119, 111, 114, 108, 100, 33, 32, 84, 104, 105, 115, 32, 105, 115, 32, 97];
 
 #[test]
 fn a_continued_prompt_reuses_the_earlier_one_and_answers_the_same() {
@@ -95,8 +94,7 @@ fn refusing_the_final_stop_prefix_cancels_the_stream() {
     std::fs::remove_file(&path).unwrap();
     let text = Fixture::run(&engine, &PROMPT, 3).0;
     assert!(!text.is_empty());
-    let mut request =
-        GenerationRequest::new(PROMPT.to_vec(), 3, SamplerConfig { temperature: 0.0, ..SamplerConfig::default() });
+    let mut request = GenerationRequest::new(PROMPT.to_vec(), 3, SamplerConfig { temperature: 0.0, ..SamplerConfig::default() });
     request.ignore_end = true;
     request.stop = vec![format!("{text}more")];
     let mut seen = String::new();
@@ -385,9 +383,7 @@ impl FaultySequence {
         let before = faults.passes.len();
         faults.passes.push(tokens.len());
         match faults.memory {
-            Some(fails) if fails(before, self.sequence.len(), tokens.len()) => {
-                Err(EngineError::OutOfMemory("injected".into()))
-            }
+            Some(fails) if fails(before, self.sequence.len(), tokens.len()) => Err(EngineError::OutOfMemory("injected".into())),
             _ => Ok(()),
         }
     }
@@ -558,18 +554,13 @@ fn a_prompt_without_memory_ends_with_a_prefix_cache_too() {
         let (engine, faults) = Faulty::engine(4, 256, 0);
         static ROOM: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         ROOM.store(room, std::sync::atomic::Ordering::Relaxed);
-        faults.lock().unwrap().memory =
-            Some(|_, length, tokens| length + tokens > ROOM.load(std::sync::atomic::Ordering::Relaxed));
+        faults.lock().unwrap().memory = Some(|_, length, tokens| length + tokens > ROOM.load(std::sync::atomic::Ordering::Relaxed));
         let request = GenerationRequest::new(prompt, 1, SamplerConfig::greedy());
         // (An endless loop would take the memory of the test with it: stop it.)
         let cancel = Arc::clone(&request.cancel);
         let done = std::sync::mpsc::channel::<()>();
         let watch = std::thread::spawn(move || {
-            if done
-                .1
-                .recv_timeout(std::time::Duration::from_secs(20))
-                .is_err_and(|e| e == std::sync::mpsc::RecvTimeoutError::Timeout)
-            {
+            if done.1.recv_timeout(std::time::Duration::from_secs(20)).is_err_and(|e| e == std::sync::mpsc::RecvTimeoutError::Timeout) {
                 cancel.store(true, std::sync::atomic::Ordering::Relaxed);
             }
         });
@@ -643,11 +634,10 @@ fn events_and_usage_describe_the_request() {
     }
     // Whoever is told of the prompt can stop the request there.
     let mut told = 0;
-    let result =
-        engine.generate_events(&GenerationRequest::new(vec![9; 60], 6, SamplerConfig::greedy()), &mut |event| {
-            told += 1;
-            !matches!(event, GenerationEvent::Prompt { processed: 1.., .. })
-        });
+    let result = engine.generate_events(&GenerationRequest::new(vec![9; 60], 6, SamplerConfig::greedy()), &mut |event| {
+        told += 1;
+        !matches!(event, GenerationEvent::Prompt { processed: 1.., .. })
+    });
     // What was not reached does not count.
     let result = result.unwrap();
     assert_eq!((result.finish_reason, told), (FinishReason::Cancelled, 2));
@@ -736,9 +726,7 @@ fn a_prompt_runs_in_long_passes_only_while_it_is_alone() {
 /// where its last message begins. All before that is there already.
 #[test]
 fn a_chat_continues_from_where_the_last_answer_began() {
-    let engine = |prefix_cache: usize| {
-        Faulty::with(|config| (config.context_length, config.prefix_cache) = (Some(4000), prefix_cache)).0
-    };
+    let engine = |prefix_cache: usize| Faulty::with(|config| (config.context_length, config.prefix_cache) = (Some(4000), prefix_cache)).0;
     let fresh = engine(0);
     let start = fresh.tokenizer().special("<|im_start|>").unwrap();
     let text = |seed: u32, length: u32| (0..length).map(move |i| (i * 31 + seed * 17) % 256);
@@ -767,12 +755,7 @@ fn a_chat_continues_from_where_the_last_answer_began() {
             chat.extend(text(turn + 50, 100));
         }
         // Another chat with the same system message finds that one still.
-        let other: Vec<u32> = chat[..system as usize + usize::from(system > 0)]
-            .iter()
-            .copied()
-            .chain([start])
-            .chain(text(7, 300))
-            .collect();
+        let other: Vec<u32> = chat[..system as usize + usize::from(system > 0)].iter().copied().chain([start]).chain(text(7, 300)).collect();
         let reused = Fixture::run(&cached, &other, 1).1.usage.cached_tokens;
         assert_eq!(reused, system as usize / 64 * 64, "cache {cache}");
     }
@@ -863,11 +846,7 @@ fn a_context_beyond_the_trained_one_is_told() {
     assert_eq!(exceeded(None, &[]), None);
     assert_eq!(exceeded(Some(512), &[]), None);
     assert_eq!(exceeded(Some(513), &[]), Some(512));
-    let yarn = [
-        "qwen35.rope.scaling.type=str:yarn",
-        "qwen35.rope.scaling.factor=float:4",
-        "qwen35.rope.scaling.original_context_length=int:512",
-    ];
+    let yarn = ["qwen35.rope.scaling.type=str:yarn", "qwen35.rope.scaling.factor=float:4", "qwen35.rope.scaling.original_context_length=int:512"];
     assert_eq!(exceeded(Some(2048), &yarn), None);
     assert_eq!(exceeded(Some(2049), &yarn), Some(2048));
     std::fs::remove_file(path).unwrap();

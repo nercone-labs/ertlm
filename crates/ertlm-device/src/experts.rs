@@ -264,21 +264,18 @@ fn few_gate_up<const N: usize>(
     let products = FewProducts::<N>::new(format, shape.columns, share, lanes);
     // Tokens the tile does not have read its first again.
     let starts: [Expr<u32>; N] = std::array::from_fn(|t| {
-        let slot =
-            Language::lt(host!(t as u32).constant(), tile.count).select::<u32>(tile.first + t as u32, tile.first);
+        let slot = Language::lt(host!(t as u32).constant(), tile.count).select::<u32>(tile.first + t as u32, tile.first);
         rows.at(slot).get() * products.stride()
     });
     // SAFETY: as above.
-    let sums =
-        unsafe { Language::unchecked(|| host!(products.compute(&weights, x, starts, Language::lt(row, shape.rows)))) };
+    let sums = unsafe { Language::unchecked(|| host!(products.compute(&weights, x, starts, Language::lt(row, shape.rows)))) };
     // (Without a gate both are the same, and only one is used.)
     let (gates, ups) = host!((sums[0], sums[sums.len() - 1]));
     if part == 0 && row < shape.rows {
         #[unroll]
         for (t, (gate, up)) in (0u32..).zip(gates.0.into_iter().zip(ups.0)) {
             if t < tile.count {
-                scratch[(tile.first + t) * shape.rows + row] =
-                    if gated { Activations::swiglu(gate, up, limit) } else { Activations::clamped_square(up) };
+                scratch[(tile.first + t) * shape.rows + row] = if gated { Activations::swiglu(gate, up, limit) } else { Activations::clamped_square(up) };
             }
         }
     }
@@ -309,14 +306,11 @@ fn few_down<const N: usize>(
         .collect();
     let products = FewProducts::<N>::new(format, shape.columns, share, lanes);
     let starts: [Expr<u32>; N] = std::array::from_fn(|t| {
-        let slot =
-            Language::lt(host!(t as u32).constant(), tile.count).select::<u32>(tile.first + t as u32, tile.first);
+        let slot = Language::lt(host!(t as u32).constant(), tile.count).select::<u32>(tile.first + t as u32, tile.first);
         slot * products.stride()
     });
     // SAFETY: as above.
-    let sums = unsafe {
-        Language::unchecked(|| host!(products.compute(&weights, scratch, starts, Language::lt(first_row, shape.rows))))
-    };
+    let sums = unsafe { Language::unchecked(|| host!(products.compute(&weights, scratch, starts, Language::lt(first_row, shape.rows)))) };
     #[unroll]
     for (r, sums) in (0u32..).zip(sums) {
         if part == 0 && first_row + r < shape.rows {
@@ -333,10 +327,7 @@ fn few_down<const N: usize>(
 /// Whether a tile names an expert and slots that exist.
 #[function]
 fn is_valid(tile: ExpertTile, limits: TileLimits) -> bool {
-    tile.expert < limits.experts
-        && tile.count > 0
-        && tile.count <= limits.slots
-        && tile.first <= limits.slots - tile.count
+    tile.expert < limits.experts && tile.count > 0 && tile.count <= limits.slots && tile.first <= limits.slots - tile.count
 }
 
 /// [`few_gate_up`] for experts with many tokens, from the packed input rows
@@ -380,9 +371,7 @@ fn many_gate_up<S: Float>(
                             format,
                             plan,
                             plan.depth(32, 2),
-                            |t, row, [gate, up]| {
-                                scratch[(tile.first + t) * shape.rows + row] = Activations::swiglu(gate, up, limit)
-                            },
+                            |t, row, [gate, up]| scratch[(tile.first + t) * shape.rows + row] = Activations::swiglu(gate, up, limit),
                         );
                     } else {
                         products_of_tile::<S, 1>(
@@ -396,9 +385,7 @@ fn many_gate_up<S: Float>(
                             format,
                             plan,
                             plan.depth(32, 1),
-                            |t, row, [up]| {
-                                scratch[(tile.first + t) * shape.rows + row] = Activations::clamped_square(up)
-                            },
+                            |t, row, [up]| scratch[(tile.first + t) * shape.rows + row] = Activations::clamped_square(up),
                         );
                     }
                 });
@@ -509,17 +496,12 @@ fn choose_experts(
     // Each lane's experts and the logits they have.
     let own: Vec<Expr<u32>> = (0..per_lane).map(|i| lane + i * lanes).collect();
     let exists: Vec<Expr<bool>> = own.iter().copied().map(|e| e < kind.experts).collect();
-    let found: Vec<Expr<f32>> = own
-        .iter()
-        .copied()
-        .zip(exists.iter())
-        .map(|(e, exists)| exists.select::<f32>(logits.at(row + e).get(), f32::NEG_INFINITY))
-        .collect();
+    let found: Vec<Expr<f32>> =
+        own.iter().copied().zip(exists.iter()).map(|(e, exists)| exists.select::<f32>(logits.at(row + e).get(), f32::NEG_INFINITY)).collect();
     let scores: Vec<Expr<f32>> = host!(match kind.gating {
         Gating::Softmax => {
             let top = Subgroup::max(found.iter().fold(f32::NEG_INFINITY.constant(), |top, v| top.max(*v)));
-            let powers: Vec<Expr<f32>> =
-                found.iter().zip(&exists).map(|(v, e)| e.select::<f32>((*v - top).exp(), 0.0)).collect();
+            let powers: Vec<Expr<f32>> = found.iter().zip(&exists).map(|(v, e)| e.select::<f32>((*v - top).exp(), 0.0)).collect();
             let sum = Subgroup::add(powers.iter().fold(0.0f32.constant(), |sum, v| sum + *v));
             powers.iter().map(|v| *v / sum).collect()
         }
@@ -581,8 +563,7 @@ fn choose_experts(
             weights[token * kind.top_k + slot] = chosen[slot] / divisor * rule.scale;
         }
         if kind.shared {
-            weights[tokens * kind.top_k + token] =
-                if kind.shared_logits { Activations::sigmoid(shared_logits[token]) } else { 1.0f32.constant() };
+            weights[tokens * kind.top_k + token] = if kind.shared_logits { Activations::sigmoid(shared_logits[token]) } else { 1.0f32.constant() };
         }
     }
 }
@@ -636,8 +617,7 @@ fn sort_by_expert(
     for e in (me..experts).step_by(threads) {
         for j in 0..counts[e].div_ceil(tile) {
             // (Beyond the last tile nothing is written.)
-            tiles[first_tiles[e] + j] =
-                ExpertTile { expert: e, first: next[e] + j * tile, count: (counts[e] - j * tile).min(tile) };
+            tiles[first_tiles[e] + j] = ExpertTile { expert: e, first: next[e] + j * tile, count: (counts[e] - j * tile).min(tile) };
         }
     }
     Group::barrier();
@@ -947,36 +927,10 @@ impl Device {
         let gate_up_of = |limits: TileLimits| {
             if inputs.halves {
                 let values = inputs.values.typed::<half::f16>(inputs.values.bytes() / 2)?;
-                Ok(many_gate_up(
-                    experts,
-                    &tiles,
-                    &live,
-                    limits,
-                    &values,
-                    &scales,
-                    gate_up,
-                    limit,
-                    &middle,
-                    gated,
-                    layout.gate,
-                    plan,
-                ))
+                Ok(many_gate_up(experts, &tiles, &live, limits, &values, &scales, gate_up, limit, &middle, gated, layout.gate, plan))
             } else {
                 let values = inputs.values.floats()?;
-                Ok(many_gate_up(
-                    experts,
-                    &tiles,
-                    &live,
-                    limits,
-                    &values,
-                    &scales,
-                    gate_up,
-                    limit,
-                    &middle,
-                    gated,
-                    layout.gate,
-                    plan,
-                ))
+                Ok(many_gate_up(experts, &tiles, &live, limits, &values, &scales, gate_up, limit, &middle, gated, layout.gate, plan))
             }
         };
         let matrices = if gated { 2 } else { 1 };
@@ -989,14 +943,10 @@ impl Device {
         let down_of = |limits: TileLimits| {
             if inputs.halves {
                 let values = inputs.values.typed::<half::f16>(inputs.values.bytes() / 2)?;
-                Ok(many_down(
-                    experts, &tiles, &live, limits, &targets, &values, &scales, down, &output, format, plan, depth,
-                ))
+                Ok(many_down(experts, &tiles, &live, limits, &targets, &values, &scales, down, &output, format, plan, depth))
             } else {
                 let values = inputs.values.floats()?;
-                Ok(many_down(
-                    experts, &tiles, &live, limits, &targets, &values, &scales, down, &output, format, plan, depth,
-                ))
+                Ok(many_down(experts, &tiles, &live, limits, &targets, &values, &scales, down, &output, format, plan, depth))
             }
         };
         self.run_by_rows(lists, layout.hidden, &[layout.ff, slots], across, down_of)
@@ -1037,8 +987,7 @@ impl Device {
         shared: Option<Option<&DeviceBuffer>>,
     ) -> Result<DeviceRoutes, DeviceError> {
         let (experts, k) = (routing.experts, routing.top_k);
-        if n == 0 || experts == 0 || experts > Device::ROUTE_EXPERTS || k == 0 || k > experts || k > Device::ROUTE_TOP_K
-        {
+        if n == 0 || experts == 0 || experts > Device::ROUTE_EXPERTS || k == 0 || k > experts || k > Device::ROUTE_TOP_K {
             return Err(DeviceError::argument("moe_route: unsupported tokens, experts or top_k"));
         }
         let values = Size::product(&[n, experts], "moe_route")?;
@@ -1245,8 +1194,7 @@ impl Device {
         let routed = Size::product(&[n, k], "moe_combine")?;
         let weighted = Size::sum(&[routed, if shared { n } else { 0 }], "moe_combine")?;
         let rows = Size::sum(&[weighted, if extra { n } else { 0 }], "moe_combine")?;
-        let (values, results) =
-            (Size::product(&[rows, width], "moe_combine")?, Size::product(&[n, width], "moe_combine")?);
+        let (values, results) = (Size::product(&[rows, width], "moe_combine")?, Size::product(&[n, width], "moe_combine")?);
         if values == 0 || k == 0 {
             return Err(DeviceError::argument("moe_combine: sizes"));
         }
@@ -1290,25 +1238,13 @@ impl Device {
     }
 
     /// `out[i] = x[rows[i]]` for the rows of `width`; `x` has `rows.limit` rows.
-    pub fn gather_rows(
-        &self,
-        x: &DeviceBuffer,
-        rows: &RowIndices,
-        width: usize,
-        out: &mut DeviceBuffer,
-    ) -> Result<(), DeviceError> {
+    pub fn gather_rows(&self, x: &DeviceBuffer, rows: &RowIndices, width: usize, out: &mut DeviceBuffer) -> Result<(), DeviceError> {
         self.move_rows((x, rows.limit), (out, rows.count), rows, width, gather)
     }
 
     /// `out[rows[i]] = y[i]` for the rows of `width`; `out` has `rows.limit`
     /// rows. No row may be written twice.
-    pub fn scatter_rows(
-        &self,
-        y: &DeviceBuffer,
-        rows: &RowIndices,
-        width: usize,
-        out: &mut DeviceBuffer,
-    ) -> Result<(), DeviceError> {
+    pub fn scatter_rows(&self, y: &DeviceBuffer, rows: &RowIndices, width: usize, out: &mut DeviceBuffer) -> Result<(), DeviceError> {
         if !rows.distinct {
             return Err(DeviceError::argument("scatter_rows: duplicate destination"));
         }

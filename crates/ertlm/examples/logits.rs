@@ -82,18 +82,15 @@ impl Compare {
     /// `ERTLM_KV_CACHE` is what key/value caches store (`f16`, `q8`).
     fn device() -> Backend {
         let exact: bool = std::env::var_os("ERTLM_EXACT").is_some();
-        let choice: DeviceChoice =
-            DeviceChoice::parse(&std::env::var("ERTLM_DEVICE").unwrap_or_else(|_| "cpu".into())).expect("ERTLM_DEVICE");
+        let choice: DeviceChoice = DeviceChoice::parse(&std::env::var("ERTLM_DEVICE").unwrap_or_else(|_| "cpu".into())).expect("ERTLM_DEVICE");
         let threads = std::env::var("ERTLM_LOGITS_THREADS").ok().map(|s| s.parse().expect("ERTLM_LOGITS_THREADS"));
         let options: DeviceOptions = DeviceOptions {
             threads,
             exact,
             compact_weights: std::env::var_os("ERTLM_GPU_FULL").is_none(),
-            keep_bytes: std::env::var("ERTLM_GPU_KEEP_MIB").map_or(0, |v| {
-                v.parse::<usize>().ok().and_then(|mib| mib.checked_mul(1 << 20)).expect("ERTLM_GPU_KEEP_MIB")
-            }),
-            kv_type: std::env::var("ERTLM_KV_CACHE")
-                .map_or(DeviceOptions::default().kv_type, |v| KVType::parse(&v).expect("ERTLM_KV_CACHE")),
+            keep_bytes: std::env::var("ERTLM_GPU_KEEP_MIB")
+                .map_or(0, |v| v.parse::<usize>().ok().and_then(|mib| mib.checked_mul(1 << 20)).expect("ERTLM_GPU_KEEP_MIB")),
+            kv_type: std::env::var("ERTLM_KV_CACHE").map_or(DeviceOptions::default().kv_type, |v| KVType::parse(&v).expect("ERTLM_KV_CACHE")),
             ..DeviceOptions::default()
         };
         Backend::open(choice, options).expect("device")
@@ -110,8 +107,7 @@ impl Compare {
     fn report(&mut self, label: &str, reference: &[f32], ours: &[f32], next: Option<u32>) {
         assert_eq!(reference.len(), ours.len(), "{label} vocabulary size");
         assert!(reference.iter().chain(ours).all(|x| x.is_finite()), "{label} non-finite logits");
-        let difference =
-            reference.iter().zip(ours).map(|(&a, &b)| (f64::from(a) - f64::from(b)).abs()).fold(0.0, f64::max);
+        let difference = reference.iter().zip(ours).map(|(&a, &b)| (f64::from(a) - f64::from(b)).abs()).fold(0.0, f64::max);
         let (r, o) = (Sampler::argmax(reference), Sampler::argmax(ours));
         let lp = Self::normalized(reference, r);
         let lq = Self::normalized(ours, o);
@@ -132,10 +128,7 @@ impl Compare {
             self.nll[1] -= lq(ours[i]);
             self.scored += 1;
         }
-        println!(
-            "{label}: top-1 {r} vs {o} {} | max |diff| {difference:.4} | KL {kl:.7e}",
-            if r == o { "ok" } else { "DIFFERENT" }
-        );
+        println!("{label}: top-1 {r} vs {o} {} | max |diff| {difference:.4} | KL {kl:.7e}", if r == o { "ok" } else { "DIFFERENT" });
         self.rows += 1;
         self.matches += usize::from(r == o);
         self.total_kl += kl;
@@ -146,21 +139,11 @@ impl Compare {
         if self.scored > 0 {
             for (i, name) in ["reference", "candidate"].iter().enumerate() {
                 let loss = self.nll[i] / self.scored as f64;
-                println!(
-                    "{name} over {label}: next token {}/{} | mean NLL {loss:.9} | perplexity {:.6}",
-                    self.correct[i],
-                    self.scored,
-                    loss.exp()
-                );
+                println!("{name} over {label}: next token {}/{} | mean NLL {loss:.9} | perplexity {:.6}", self.correct[i], self.scored, loss.exp());
             }
         }
         println!("worst KL over {label}: {:.2e}", self.worst);
-        println!(
-            "top-1 matches over {label}: {}/{} | mean KL {:.7e}",
-            self.matches,
-            self.rows,
-            self.total_kl / self.rows as f64
-        );
+        println!("top-1 matches over {label}: {}/{} | mean KL {:.7e}", self.matches, self.rows, self.total_kl / self.rows as f64);
     }
 }
 
@@ -189,11 +172,7 @@ fn write_rows<W: Write>(mut out: W, model: Arc<dyn Model>, ids: &[u32], chunk: u
 }
 
 fn token_ids() -> Vec<u32> {
-    let ids: Vec<u32> = std::fs::read_to_string("ids.txt")
-        .expect("ids.txt")
-        .split_whitespace()
-        .map(|s| s.parse().expect("id"))
-        .collect();
+    let ids: Vec<u32> = std::fs::read_to_string("ids.txt").expect("ids.txt").split_whitespace().map(|s| s.parse().expect("id")).collect();
     assert!(!ids.is_empty(), "empty ids.txt");
     ids
 }

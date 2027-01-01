@@ -13,10 +13,9 @@
 use std::sync::Arc;
 
 use ertlm_device::{
-    Activation, AttentionShape, AttentionSource, BlockSelection, Compression, DeltaNetArguments, DeltaNetShape, Device,
-    DeviceBuffer, DeviceError, ExpertGate, ExpertJob, ExpertRouting, ExpertShape, ExpertWeights, GateActivation,
-    Gating, HeadLayout, HeadNorm, KVType, KeyGroups, KeyQuery, NgramShape, PagePool, PagedIndexer, PagedKV, PagedKeys,
-    Rotation, Turn,
+    Activation, AttentionShape, AttentionSource, BlockSelection, Compression, DeltaNetArguments, DeltaNetShape, Device, DeviceBuffer, DeviceError, ExpertGate,
+    ExpertJob, ExpertRouting, ExpertShape, ExpertWeights, GateActivation, Gating, HeadLayout, HeadNorm, KVType, KeyGroups, KeyQuery, NgramShape, PagePool,
+    PagedIndexer, PagedKV, PagedKeys, Rotation, Turn,
 };
 use ertlm_quant::GGMLType;
 
@@ -232,11 +231,9 @@ impl Rehearsal {
         for width in [32usize, 64, 128, 256, 512] {
             let heads = 4usize;
             let layout = HeadLayout { n, heads, row: heads * width, stride: width, offset: 0, width };
-            let (mut x, weight, table) =
-                (self.values(n * heads * width)?, self.values(width)?, self.values(width / 2)?);
+            let (mut x, weight, table) = (self.values(n * heads * width)?, self.values(width)?, self.values(width / 2)?);
             for interleaved in [false, true] {
-                let rotation =
-                    Rotation { inverse_frequencies: &table, pairs: width / 2, offset: 0, interleaved, magnitude: 1.0 };
+                let rotation = Rotation { inverse_frequencies: &table, pairs: width / 2, offset: 0, interleaved, magnitude: 1.0 };
                 for turn in [None, Some(Turn { rotation, start: 0, step: 1, inverse: false })] {
                     for norm in [HeadNorm::None, HeadNorm::Plain(1e-6), HeadNorm::Weighted(&weight, 1e-6)] {
                         if turn.is_some() || !matches!(norm, HeadNorm::None) {
@@ -265,24 +262,12 @@ impl Rehearsal {
 
     fn delta_nets(&self) -> Done {
         // Qwen3.5 to 3.8 with 16, 32 or 48 heads, Qwen4 with Qwen3.8 Flash Next, and Mistral 5.
-        for (gate, updates, decay_min, value_dim) in [
-            (GateActivation::SiLU, 1usize, None, 128usize),
-            (GateActivation::Sigmoid, 1, None, 128),
-            (GateActivation::SiLUFirst, 3, Some(-10.0f32), 64),
-        ] {
+        for (gate, updates, decay_min, value_dim) in
+            [(GateActivation::SiLU, 1usize, None, 128usize), (GateActivation::Sigmoid, 1, None, 128), (GateActivation::SiLUFirst, 3, Some(-10.0f32), 64)]
+        {
             for value_heads in [16usize, 32, 48] {
                 let (key_heads, key_dim) = (if updates == 1 { 16usize } else { value_heads }, 128usize);
-                let shape = DeltaNetShape {
-                    key_heads,
-                    value_heads,
-                    key_dim,
-                    value_dim,
-                    conv_kernel: 4,
-                    updates,
-                    decay_min,
-                    eps: 1e-6,
-                    gate,
-                };
+                let shape = DeltaNetShape { key_heads, value_heads, key_dim, value_dim, conv_kernel: 4, updates, decay_min, eps: 1e-6, gate };
                 let channels = shape.channels();
                 let (conv, norm) = (self.values(4 * channels)?, self.values(shape.norm_values())?);
                 let per_head = self.values(value_heads)?;
@@ -358,8 +343,7 @@ impl Rehearsal {
     fn sparse_attention(&self) -> Done {
         let (kv_heads, head_dim, choosers, dim, block, top) = (2usize, 256usize, 4usize, 128usize, 4usize, 512usize);
         let table = self.values(dim / 2)?;
-        let rotation =
-            Rotation { inverse_frequencies: &table, pairs: dim / 2, offset: 0, interleaved: false, magnitude: 1.0 };
+        let rotation = Rotation { inverse_frequencies: &table, pairs: dim / 2, offset: 0, interleaved: false, magnitude: 1.0 };
         // In long contexts little is chosen, which goes other ways.
         for length in [4096usize, 16384] {
             let pool = PagePool::new(&self.device, PagedKeys::page_bytes(dim), 0)?;
@@ -409,8 +393,7 @@ impl Rehearsal {
             let mut out = self.values(n * heads * head_dim)?;
             let shape = AttentionShape { n, start, heads, kv_heads: 1, head_dim };
             let mut attend = |selection: Option<&BlockSelection>| {
-                let window =
-                    AttentionSource { cache: &mut window, per_row: 1, window: 128, selection: None, tails: false };
+                let window = AttentionSource { cache: &mut window, per_row: 1, window: 128, selection: None, tails: false };
                 let rows = AttentionSource { cache: &mut rows, per_row, window: usize::MAX, selection, tails: false };
                 self.device.attention(&attended, false, Some(&sinks), shape, &mut [window, rows], &mut out)
             };

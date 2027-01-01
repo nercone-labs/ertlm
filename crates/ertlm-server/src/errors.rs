@@ -46,11 +46,9 @@ impl APIErrorKind {
     /// The OpenAI `error.type`.
     pub fn openai(self) -> &'static str {
         match self {
-            APIErrorKind::InvalidRequest
-            | APIErrorKind::MethodNotAllowed
-            | APIErrorKind::NotImplemented
-            | APIErrorKind::Timeout
-            | APIErrorKind::TooLarge => "invalid_request_error",
+            APIErrorKind::InvalidRequest | APIErrorKind::MethodNotAllowed | APIErrorKind::NotImplemented | APIErrorKind::Timeout | APIErrorKind::TooLarge => {
+                "invalid_request_error"
+            }
             APIErrorKind::Authentication => "authentication_error",
             APIErrorKind::Forbidden => "permission_error",
             APIErrorKind::NotFound => "not_found_error",
@@ -62,10 +60,7 @@ impl APIErrorKind {
     /// The Anthropic `error.type`.
     pub fn anthropic(self) -> &'static str {
         match self {
-            APIErrorKind::InvalidRequest
-            | APIErrorKind::MethodNotAllowed
-            | APIErrorKind::NotImplemented
-            | APIErrorKind::Timeout => "invalid_request_error",
+            APIErrorKind::InvalidRequest | APIErrorKind::MethodNotAllowed | APIErrorKind::NotImplemented | APIErrorKind::Timeout => "invalid_request_error",
             APIErrorKind::Authentication => "authentication_error",
             APIErrorKind::Forbidden => "permission_error",
             APIErrorKind::NotFound => "not_found_error",
@@ -127,10 +122,8 @@ impl APIError {
     /// `rejected`: a bearer token was sent, and is none of the keys; a client
     /// that sent none is told of no error (RFC 6750 section 3.1).
     pub fn unauthorized(rejected: bool) -> APIError {
-        let challenge: &str =
-            if rejected { "Bearer realm=\"ertlm\", error=\"invalid_token\"" } else { "Bearer realm=\"ertlm\"" };
-        APIError::new(401, APIErrorKind::Authentication, "a valid API key is required")
-            .with_field("www-authenticate", challenge)
+        let challenge: &str = if rejected { "Bearer realm=\"ertlm\", error=\"invalid_token\"" } else { "Bearer realm=\"ertlm\"" };
+        APIError::new(401, APIErrorKind::Authentication, "a valid API key is required").with_field("www-authenticate", challenge)
     }
 
     /// 403: a request a server without API keys does not answer, because a
@@ -142,8 +135,7 @@ impl APIError {
     /// 408: the request's body did not arrive in the time it has. The
     /// connection closes after it, and the answer says so (RFC 9112 section 9.6).
     pub fn timeout() -> APIError {
-        APIError::new(408, APIErrorKind::Timeout, "the request body did not arrive in time")
-            .with_field("connection", "close")
+        APIError::new(408, APIErrorKind::Timeout, "the request body did not arrive in time").with_field("connection", "close")
     }
 
     pub fn too_large(limit: usize) -> APIError {

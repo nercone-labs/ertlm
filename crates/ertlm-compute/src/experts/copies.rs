@@ -62,17 +62,14 @@ impl Copier {
         Copier { name, thread: Mutex::new(None) }
     }
 
-    pub(super) fn start(
-        &self,
-        copy: impl FnOnce() -> Result<DeviceEvent, ComputeError> + Send + 'static,
-    ) -> Result<Copying, ComputeError> {
+    pub(super) fn start(&self, copy: impl FnOnce() -> Result<DeviceEvent, ComputeError> + Send + 'static) -> Result<Copying, ComputeError> {
         let copying = Copying::default();
         let report = copying.clone();
         let job: Job = Box::new(move || {
             // (What the copy holds, the device among it, is let go of before
             // those who wait hear of it.)
-            let outcome = std::panic::catch_unwind(AssertUnwindSafe(copy))
-                .unwrap_or_else(|_| Err(ComputeError::Device("copying experts to the device panicked".into())));
+            let outcome =
+                std::panic::catch_unwind(AssertUnwindSafe(copy)).unwrap_or_else(|_| Err(ComputeError::Device("copying experts to the device panicked".into())));
             report.0.get_or_init(|| outcome);
         });
         let mut thread = self.thread.locked();
@@ -266,12 +263,7 @@ impl CopyRing {
     /// waits for (`None`: all the work queued so far). None when every slot
     /// is taken, or without memory (for a copy `ahead`: free now).
     #[allow(clippy::type_complexity)]
-    fn take(
-        &self,
-        device: &Arc<Device>,
-        bytes: usize,
-        ahead: bool,
-    ) -> Option<(Arc<RingSlot>, Arc<DeviceBuffer>, Option<DeviceEvent>)> {
+    fn take(&self, device: &Arc<Device>, bytes: usize, ahead: bool) -> Option<(Arc<RingSlot>, Arc<DeviceBuffer>, Option<DeviceEvent>)> {
         let mut slots = self.slots.locked();
         let free = slots.iter().find(|slot| !slot.0.locked().busy).cloned();
         let slot = match free {
@@ -304,13 +296,7 @@ impl CopyRing {
     /// The bytes of the largest free slot.
     pub fn spare(&self) -> usize {
         let slots = self.slots.locked();
-        slots
-            .iter()
-            .map(|slot| slot.0.locked())
-            .filter(|state| !state.busy)
-            .map(|state| state.bytes())
-            .max()
-            .unwrap_or(0)
+        slots.iter().map(|slot| slot.0.locked()).filter(|state| !state.busy).map(|state| state.bytes()).max().unwrap_or(0)
     }
 
     /// Let go of the memory of free slots.
@@ -471,13 +457,7 @@ impl Backend {
     }
 
     /// A copy of `chosen` of `experts` to their places.
-    pub(super) fn expert_copy(
-        &self,
-        experts: &Experts,
-        chosen: Vec<(usize, ExpertLayout)>,
-        after: Arc<DeviceEvent>,
-        parallel: bool,
-    ) -> ExpertCopy {
+    pub(super) fn expert_copy(&self, experts: &Experts, chosen: Vec<(usize, ExpertLayout)>, after: Arc<DeviceEvent>, parallel: bool) -> ExpertCopy {
         ExpertCopy {
             device: Arc::clone(&self.device),
             pinned: Arc::clone(&experts.pinned),
@@ -552,11 +532,7 @@ impl Backend {
         // What the pass itself needs comes first: the copy takes what is left
         // of the budget after the pass's temporaries. (A free slot of the
         // ring holds memory the copy can take too.)
-        let left = self
-            .device
-            .available()
-            .saturating_sub(n.saturating_mul(Backend::TEMPORARY_PER_TOKEN))
-            .saturating_add(self.ring.spare());
+        let left = self.device.available().saturating_sub(n.saturating_mul(Backend::TEMPORARY_PER_TOKEN)).saturating_add(self.ring.spare());
         let all = wanted.iter().map(|e| &experts.matrices[*e]);
         let (layouts, bytes) = self.packed_layout(all, self.stream_budget().min(left));
         if layouts.is_empty() {
@@ -598,11 +574,7 @@ impl Backend {
         // passes), less the copies of a layer's experts and the next's
         // (all of them, when they have given theirs up) and some to spare.
         let (held, layer) = self.expert_caches.sizes();
-        let room = self
-            .device
-            .available()
-            .saturating_add(held)
-            .saturating_sub(layer.saturating_mul(2).saturating_add(Backend::PASS_SPARE));
+        let room = self.device.available().saturating_add(held).saturating_sub(layer.saturating_mul(2).saturating_add(Backend::PASS_SPARE));
         // A short tail may join the pass (an eighth more; Engine::pass_length).
         let fits = room / (Backend::PASS_PER_TOKEN + Backend::PASS_PER_TOKEN / 8) / chunk * chunk;
         fits.clamp(chunk, most / chunk * chunk)

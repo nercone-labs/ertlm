@@ -121,9 +121,8 @@ impl Qwen4ExpConfig {
         // Multi-axis rope: for text every axis holds the token's position, so
         // the sections only have to cover the rotated pairs.
         if w.get("rope.dimension_sections").is_some() {
-            let sections: Vec<i64> = w
-                .integers("rope.dimension_sections")
-                .ok_or_else(|| invalid("rope.dimension_sections is not a list of integers".into()))?;
+            let sections: Vec<i64> =
+                w.integers("rope.dimension_sections").ok_or_else(|| invalid("rope.dimension_sections is not a list of integers".into()))?;
             // (A sum that does not fit is no number of pairs either.)
             let pairs: Option<i64> = sections.iter().try_fold(0i64, |sum, s| sum.checked_add(*s));
             if sections.iter().any(|s| *s < 0) || pairs != Some((rope_dimensions / 2) as i64) {
@@ -184,15 +183,12 @@ impl Qwen4ExpConfig {
                 };
                 let layer: usize = layer as usize;
                 if layer >= layers || !recurrent[layer] {
-                    return Err(invalid(format!(
-                        "n-gram embedding in layer {layer}, which is not a Gated DeltaNet layer"
-                    )));
+                    return Err(invalid(format!("n-gram embedding in layer {layer}, which is not a Gated DeltaNet layer")));
                 }
                 let hash: NgramHash = NgramHash {
                     ngram: w.usize("ple.ngram_size")?,
                     heads_per_ngram: w.usize("ple.heads_per_ngram")?,
-                    eos: u32::try_from(w.usize("ple.eos_token_id")?)
-                        .map_err(|_| invalid("ple.eos_token_id is out of range".into()))?,
+                    eos: u32::try_from(w.usize("ple.eos_token_id")?).map_err(|_| invalid("ple.eos_token_id is out of range".into()))?,
                     multipliers: w.unsigneds("ple.layer_multipliers")?,
                     offsets: w.unsigneds("ple.head_offsets")?,
                     sizes: w.unsigneds("ple.head_vocab_sizes")?,
@@ -203,8 +199,7 @@ impl Qwen4ExpConfig {
                 Some((layer, NgramConfig { hash, dim, conv_kernel }))
             }
         };
-        let embedding: &ertlm_gguf::GGUFTensorInfo =
-            w.split().tensor("token_embd.weight").ok_or_else(|| invalid("missing token_embd.weight".into()))?.info;
+        let embedding: &ertlm_gguf::GGUFTensorInfo = w.split().tensor("token_embd.weight").ok_or_else(|| invalid("missing token_embd.weight".into()))?.info;
         let config: Qwen4ExpConfig = Qwen4ExpConfig {
             layers,
             blocks_total,
@@ -278,20 +273,12 @@ impl Qwen4ExpConfig {
             return Err(EngineError::Invalid(format!("an n-gram convolution of {} taps", n.conv_kernel)));
         }
         if self.indexer_top_k > Qwen4ExpConfig::MAX_DIMENSION || self.rope_dimensions > self.indexer_dim {
-            return Err(EngineError::Invalid(format!(
-                "indexer keeping {} positions with keys of {}",
-                self.indexer_top_k, self.indexer_dim
-            )));
+            return Err(EngineError::Invalid(format!("indexer keeping {} positions with keys of {}", self.indexer_top_k, self.indexer_dim)));
         }
         if let Some((_, n)) = &self.ngram
             && n.hash.heads() * n.dim != self.hidden
         {
-            return Err(EngineError::Invalid(format!(
-                "{} n-gram heads of {} values for a hidden size of {}",
-                n.hash.heads(),
-                n.dim,
-                self.hidden
-            )));
+            return Err(EngineError::Invalid(format!("{} n-gram heads of {} values for a hidden size of {}", n.hash.heads(), n.dim, self.hidden)));
         }
         Ok(self.delta_net_shape().check().map_err(ComputeError::from)?)
     }

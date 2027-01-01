@@ -58,10 +58,7 @@ impl RotationShapeValue {
     /// Where the two values of pair `i` are in a head.
     pub fn places(self, i: mibri::kernel::Expr<u32>) -> [mibri::kernel::Expr<u32>; 2] {
         let interleaved = Language::ne(self.interleaved, 0u32);
-        [
-            self.offset + interleaved.select::<u32>(i * 2, i),
-            self.offset + interleaved.select::<u32>(i * 2 + 1, i + self.pairs),
-        ]
+        [self.offset + interleaved.select::<u32>(i * 2, i), self.offset + interleaved.select::<u32>(i * 2 + 1, i + self.pairs)]
     }
 }
 
@@ -122,15 +119,7 @@ fn copy_values(from: &[f32], from_row: u32, from_at: u32, to: &mut [f32], to_row
 }
 
 #[kernel(workgroup = threads)]
-fn normalize_rows(
-    x: &[f32],
-    weight: &[f32],
-    eps: f32,
-    width: u32,
-    groups: u32,
-    out: &mut [f32],
-    #[constant] threads: u32,
-) {
+fn normalize_rows(x: &[f32], weight: &[f32], eps: f32, width: u32, groups: u32, out: &mut [f32], #[constant] threads: u32) {
     let (row, me) = (Group::id().x, Local::index());
     let (start, weights) = (row * width, row % groups * width);
     let mut squares = 0.0f32;
@@ -228,15 +217,7 @@ fn mix_streams(x: &[f32], weights: &[f32], width: u32, out: &mut [f32], #[consta
 
 /// `out[t, d] = post[t, d] * block[t] + sum_s comb[t, d, s] * x[t, s]`.
 #[kernel]
-fn spread_streams(
-    block: &[f32],
-    x: &[f32],
-    post: &[f32],
-    comb: &[f32],
-    width: u32,
-    out: &mut [f32],
-    #[constant] streams: u32,
-) {
+fn spread_streams(block: &[f32], x: &[f32], post: &[f32], comb: &[f32], width: u32, out: &mut [f32], #[constant] streams: u32) {
     let (i, row) = (Global::id().x, Global::id().y);
     let token = row / streams;
     let mut sum = post[row] * block[token * width + i];
@@ -315,14 +296,7 @@ fn score_order(score: f32) -> u32 {
 /// The first largest score of each part of a row (`parts` of them), then,
 /// when `merges`, of the parts' results.
 #[kernel(workgroup = 256)]
-fn first_largest(
-    logits: &[f32],
-    columns: u32,
-    parts: u32,
-    found: &mut [UInt2],
-    out: &mut [u32],
-    #[constant] merges: bool,
-) {
+fn first_largest(logits: &[f32], columns: u32, parts: u32, found: &mut [UInt2], out: &mut [u32], #[constant] merges: bool) {
     let (part, row, me) = (Group::id().x, Group::id().y, Local::index());
     let mut best = 0u32;
     let mut index = u32::MAX.constant();
@@ -386,13 +360,7 @@ impl Device {
     }
 
     /// `x[r] *= s[r]` for `rows` rows of `width`.
-    pub fn scale_rows(
-        &self,
-        x: &mut DeviceBuffer,
-        s: &DeviceBuffer,
-        rows: usize,
-        width: usize,
-    ) -> Result<(), DeviceError> {
+    pub fn scale_rows(&self, x: &mut DeviceBuffer, s: &DeviceBuffer, rows: usize, width: usize) -> Result<(), DeviceError> {
         let length = Size::product(&[rows, width], "scale_rows")?;
         self.check_f32(x, length, "scale_rows x")?;
         self.check_f32(s, rows, "scale_rows s")?;
@@ -405,13 +373,7 @@ impl Device {
 
     /// `gate = silu(gate) * up`; with a limit, the gate is first clamped to
     /// at most `limit` and `up` to `-limit ..= limit`.
-    pub fn swiglu(
-        &self,
-        gate: &mut DeviceBuffer,
-        up: &DeviceBuffer,
-        length: usize,
-        limit: Option<f32>,
-    ) -> Result<(), DeviceError> {
+    pub fn swiglu(&self, gate: &mut DeviceBuffer, up: &DeviceBuffer, length: usize, limit: Option<f32>) -> Result<(), DeviceError> {
         self.check_f32(gate, length, "swiglu gate")?;
         self.check_f32(up, length, "swiglu up")?;
         let limit = ExpertGate::SwiGLU { limit }.limit()?;
@@ -445,14 +407,7 @@ impl Device {
         self.check_f32(to, to_length, "copy_columns destination")?;
         let index = |value: usize| Size::index(value, "copy_columns");
         index(from_length.max(to_length))?;
-        let kernel = copy_values(
-            &from.typed(from_length)?,
-            index(from_row)?,
-            index(from_at)?,
-            &to.typed(to_length)?,
-            index(to_row)?,
-            index(to_at)?,
-        );
+        let kernel = copy_values(&from.typed(from_length)?, index(from_row)?, index(from_at)?, &to.typed(to_length)?, index(to_row)?, index(to_at)?);
         self.run(kernel, [index(width)?, index(n)?].into())
     }
 
@@ -492,15 +447,7 @@ impl Device {
 
     /// Layer normalization in place: `rows` rows of `width` values, each
     /// `x = (x - mean) / sqrt(variance + eps) * weight + bias`.
-    pub fn layer_norm(
-        &self,
-        x: &mut DeviceBuffer,
-        weight: &DeviceBuffer,
-        bias: &DeviceBuffer,
-        eps: f32,
-        rows: usize,
-        width: usize,
-    ) -> Result<(), DeviceError> {
+    pub fn layer_norm(&self, x: &mut DeviceBuffer, weight: &DeviceBuffer, bias: &DeviceBuffer, eps: f32, rows: usize, width: usize) -> Result<(), DeviceError> {
         let values = Size::product(&[rows, width], "layer_norm")?;
         if values == 0 {
             return Err(DeviceError::argument("layer_norm: sizes"));
@@ -606,15 +553,7 @@ impl Device {
     }
 
     /// `out[t] = sum_s w[t, s] * x[t, s]` for `n` tokens of `streams` rows of `width`.
-    pub fn stream_mix(
-        &self,
-        x: &DeviceBuffer,
-        w: &DeviceBuffer,
-        n: usize,
-        streams: usize,
-        width: usize,
-        out: &mut DeviceBuffer,
-    ) -> Result<(), DeviceError> {
+    pub fn stream_mix(&self, x: &DeviceBuffer, w: &DeviceBuffer, n: usize, streams: usize, width: usize, out: &mut DeviceBuffer) -> Result<(), DeviceError> {
         let [tokens, all] = Device::streams(n, streams, width)?;
         self.check_f32(x, all, "stream_mix x")?;
         self.check_f32(w, n * streams, "stream_mix weights")?;
@@ -646,20 +585,13 @@ impl Device {
         self.check_f32(out, all, "stream_post output")?;
         let (width, count) = (Size::index(width, "width")?, Size::index(streams, "streams")?);
         let (post, comb) = (post.typed(n * streams)?, comb.typed(pairs)?);
-        let kernel =
-            spread_streams(&block.typed(tokens)?, &x.typed(all)?, &post, &comb, width, &out.typed(all)?, count);
+        let kernel = spread_streams(&block.typed(tokens)?, &x.typed(all)?, &post, &comb, width, &out.typed(all)?, count);
         self.run(kernel, [width, Size::index(n * streams, "rows")?].into())
     }
 
     /// Normalize the heads of `x` in place, then rotate token `t` for
     /// position `start + t * step`, or undo that rotation.
-    pub fn heads(
-        &self,
-        x: &mut DeviceBuffer,
-        layout: HeadLayout,
-        norm: HeadNorm<'_>,
-        turn: Option<Turn<'_>>,
-    ) -> Result<(), DeviceError> {
+    pub fn heads(&self, x: &mut DeviceBuffer, layout: HeadLayout, norm: HeadNorm<'_>, turn: Option<Turn<'_>>) -> Result<(), DeviceError> {
         let l = layout;
         let count = Size::product(&[l.n, l.heads], "heads")?;
         if count == 0 || l.width == 0 {
@@ -731,12 +663,7 @@ impl Device {
     /// The first largest logit of each row; NaN and negative infinity are
     /// never chosen, and a row without a choice gives `None`. Returns false
     /// without writing the output if there is no memory to work in.
-    pub fn greedy(
-        self: &std::sync::Arc<Device>,
-        logits: &DeviceBuffer,
-        columns: usize,
-        output: &mut [Option<u32>],
-    ) -> Result<bool, DeviceError> {
+    pub fn greedy(self: &std::sync::Arc<Device>, logits: &DeviceBuffer, columns: usize, output: &mut [Option<u32>]) -> Result<bool, DeviceError> {
         let rows = output.len();
         if columns == 0 || rows == 0 {
             return Err(DeviceError::argument("greedy dimensions"));

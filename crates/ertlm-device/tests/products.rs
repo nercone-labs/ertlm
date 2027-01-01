@@ -35,15 +35,7 @@ fn wide_floats_become_the_nearest() {
     Fixture::each(|device| {
         let mut values: Vec<f64> = Fixture::random(200, 5).iter().map(|v| f64::from(*v) / 3.0).collect();
         // Ties to even, a carry into the exponent, overflow, and what is no number.
-        values.extend([
-            0.0,
-            -0.0,
-            1.0 + 2f64.powi(-24),
-            1.0 + 3.0 * 2f64.powi(-24),
-            2.0 - 2f64.powi(-30),
-            1e39,
-            -1e300,
-        ]);
+        values.extend([0.0, -0.0, 1.0 + 2f64.powi(-24), 1.0 + 3.0 * 2f64.powi(-24), 2.0 - 2f64.powi(-30), 1e39, -1e300]);
         values.extend([f64::INFINITY, f64::NEG_INFINITY, f64::NAN, 1e-300, f64::from(f32::MIN_POSITIVE)]);
         let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
         let mut out = device.alloc(values.len() * 4).unwrap();
@@ -167,11 +159,7 @@ fn products_equal_the_exact_sum() {
                         } else {
                             0.0
                         };
-                        assert!(
-                            (g - exact).abs() <= relative * magnitude + quantized + 1e-6,
-                            "{} n={n} t={t} r={r}: {g} vs {exact}",
-                            f.element_type
-                        );
+                        assert!((g - exact).abs() <= relative * magnitude + quantized + 1e-6, "{} n={n} t={t} r={r}: {g} vs {exact}", f.element_type);
                     }
                 }
             }
@@ -222,10 +210,7 @@ fn products_of_very_large_or_small_activations_equal_the_exact_sum() {
                     let magnitude: f64 = terms.map(|(a, b)| (*a as f64 * *b as f64).abs()).sum();
                     let g: f64 = got[t * rows + r] as f64;
                     // Both inputs rounded to f16 at worst: 2^-11 each.
-                    assert!(
-                        g.is_finite() && (g - exact).abs() <= 1e-3 * magnitude,
-                        "{element_type} x{scale} n={n} t={t} r={r}: {g} vs {exact}"
-                    );
+                    assert!(g.is_finite() && (g - exact).abs() <= 1e-3 * magnitude, "{element_type} x{scale} n={n} t={t} r={r}: {g} vs {exact}");
                 }
             }
         }
@@ -239,9 +224,7 @@ fn dense_f32_projections_preserve_small_score_differences() {
     Fixture::each(|device| {
         let (rows, columns) = (131, 64);
         let step = 1.0f32 / 8192.0;
-        let weights = (0..rows * columns)
-            .map(|i| if i % 2 == 0 && (i / columns) % 2 == 0 { 1.0 + step } else { 1.0 })
-            .collect::<Vec<_>>();
+        let weights = (0..rows * columns).map(|i| if i % 2 == 0 && (i / columns) % 2 == 0 { 1.0 + step } else { 1.0 }).collect::<Vec<_>>();
         let weights = device.upload_f32(&weights).unwrap();
         for n in [1, 16, 64, 140, 256, 512] {
             let values = (0..n * columns).map(|i| if i % 2 == 0 { 1.0 } else { -1.0 }).collect::<Vec<_>>();
@@ -299,14 +282,11 @@ fn processors_read_floats_at_any_address() {
                 let (aligned, anywhere) = (device.upload(&matrix).unwrap(), device.upload(&bytes).unwrap());
                 for n in [1usize, 3, 20] {
                     let x = device.upload_f32(&Fixture::random(n * columns, 4)).unwrap();
-                    let results =
-                        [(&aligned, 0, row_bytes), (&anywhere, offset, stride)].map(|(weights, at, stride)| {
-                            let mut out = device.alloc(4 * n * rows).unwrap();
-                            device
-                                .matmul_at(element_type, weights, at, rows, columns, stride, &x, n, &mut out)
-                                .unwrap();
-                            out.download_f32(n * rows).unwrap()
-                        });
+                    let results = [(&aligned, 0, row_bytes), (&anywhere, offset, stride)].map(|(weights, at, stride)| {
+                        let mut out = device.alloc(4 * n * rows).unwrap();
+                        device.matmul_at(element_type, weights, at, rows, columns, stride, &x, n, &mut out).unwrap();
+                        out.download_f32(n * rows).unwrap()
+                    });
                     assert_eq!(results[0], results[1], "{element_type} at {offset} with rows of {stride}, {n} tokens");
                 }
             }
@@ -348,11 +328,7 @@ fn q8_odd_addresses_match_the_cpu_including_grouped_and_short_rows() {
                     for (t, input) in x.chunks_exact(cols).enumerate() {
                         for (r, row) in w.chunks_exact(cols).enumerate() {
                             let expected: f32 = input.iter().zip(row).map(|(a, b)| a * b).sum();
-                            assert_eq!(
-                                got[t * rows + r],
-                                expected,
-                                "offset={offset} stride={stride} n={n} r={r} t={t}"
-                            );
+                            assert_eq!(got[t * rows + r], expected, "offset={offset} stride={stride} n={n} r={r} t={t}");
                         }
                     }
                     if offset == 0 {
@@ -445,8 +421,7 @@ fn large_products_equal_those_of_their_parts() {
         let layout = GGMLType::Q8_0.layout();
         let row_bytes = columns / layout.elements * layout.bytes;
         // (Rows of a few that lie one byte apart: enough to differ.)
-        let block =
-            |i: usize| (0x2C00u16).to_le_bytes().into_iter().chain((0..32).map(move |j| (i * 37 + j * 101) as u8));
+        let block = |i: usize| (0x2C00u16).to_le_bytes().into_iter().chain((0..32).map(move |j| (i * 37 + j * 101) as u8));
         let weights: Vec<u8> = (0..rows * columns / 32).flat_map(|i| block(i + i / 4099)).collect();
         let weights = device.upload(&weights).unwrap();
         let x = device.upload_f32(&Fixture::random(n * columns, 5)).unwrap();
@@ -454,12 +429,7 @@ fn large_products_equal_those_of_their_parts() {
         device.matmul(GGMLType::Q8_0, &weights, rows, columns, row_bytes, &x, n, &mut whole).unwrap();
         let mut parts = device.alloc(n * rows * 4).unwrap();
         for (first, end) in [(0, 8192), (8192, rows)] {
-            let part = Product {
-                offset: first * row_bytes,
-                out_at: first,
-                out_row: rows,
-                ..Product::new(&weights, end - first, &mut parts)
-            };
+            let part = Product { offset: first * row_bytes, out_at: first, out_row: rows, ..Product::new(&weights, end - first, &mut parts) };
             device.products(GGMLType::Q8_0, &mut [part], columns, row_bytes, &x, n).unwrap();
         }
         let (whole, parts) = (whole.download_f32(n * rows).unwrap(), parts.download_f32(n * rows).unwrap());

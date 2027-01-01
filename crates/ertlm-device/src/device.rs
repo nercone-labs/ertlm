@@ -3,14 +3,11 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
 use mibri::{
-    BackendKind, Buffer, Commands, DeviceInfo, DeviceKind, DeviceOptions, DeviceQueue, Dispatch, Engines, Fence,
-    FileCache, Invocation, Precompiled, QueueKind,
+    BackendKind, Buffer, Commands, DeviceInfo, DeviceKind, DeviceOptions, DeviceQueue, Dispatch, Engines, Fence, FileCache, Invocation, Precompiled, QueueKind,
 };
 
 use crate::error::DeviceError;
-use crate::memory::{
-    Account, Arena, BufferPool, DeviceBuffer, DeviceEvent, HostMemory, ImportedRange, Reclaim, Staging, Stream,
-};
+use crate::memory::{Account, Arena, BufferPool, DeviceBuffer, DeviceEvent, HostMemory, ImportedRange, Reclaim, Staging, Stream};
 use crate::products::ProductPlan;
 
 /// One device (a GPU, or the processor through Mibri) and the work queued on it. Operations take effect in the order
@@ -197,10 +194,7 @@ impl Device {
     }
 
     /// Add commands to the work of this device.
-    pub(crate) fn record(
-        &self,
-        add: impl FnOnce(&mut Commands) -> Result<(), mibri::Error>,
-    ) -> Result<(), DeviceError> {
+    pub(crate) fn record(&self, add: impl FnOnce(&mut Commands) -> Result<(), mibri::Error>) -> Result<(), DeviceError> {
         self.check()?;
         let mut work = Device::lock(&self.work);
         add(work.commands.get_or_insert_with(|| self.driver.commands()))?;
@@ -375,9 +369,7 @@ mod tests {
     #[test]
     fn portions_are_whole_steps_and_none_is_much_too_heavy() {
         let heavy = usize::try_from(Device::HEAVY).unwrap();
-        for (count, step, each) in
-            [(1, 1, 1), (1000, 64, heavy / 1000), (1001, 64, heavy / 1000), (4096, 128, heavy / 100)]
-        {
+        for (count, step, each) in [(1, 1, 1), (1000, 64, heavy / 1000), (1001, 64, heavy / 1000), (4096, 128, heavy / 100)] {
             let portions: Vec<_> = Device::portions(count, step, &[each]).collect();
             assert_eq!(portions.iter().cloned().flatten().collect::<Vec<_>>(), (0..count).collect::<Vec<_>>());
             assert!(portions.iter().all(|portion| portion.start.is_multiple_of(step)));

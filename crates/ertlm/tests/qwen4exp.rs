@@ -142,26 +142,8 @@ struct Indexer {
 }
 
 enum Mixer {
-    Attention {
-        qg: Linear,
-        k: Linear,
-        v: Linear,
-        o: Linear,
-        q_norm: Vec<f64>,
-        k_norm: Vec<f64>,
-        indexer: Option<Indexer>,
-    },
-    DeltaNet {
-        qkv: Linear,
-        z: Linear,
-        beta: Linear,
-        alpha: Linear,
-        conv: Vec<f64>,
-        dt_bias: Vec<f64>,
-        a: Vec<f64>,
-        norm: Vec<f64>,
-        out: Linear,
-    },
+    Attention { qg: Linear, k: Linear, v: Linear, o: Linear, q_norm: Vec<f64>, k_norm: Vec<f64>, indexer: Option<Indexer> },
+    DeltaNet { qkv: Linear, z: Linear, beta: Linear, alpha: Linear, conv: Vec<f64>, dt_bias: Vec<f64>, a: Vec<f64>, norm: Vec<f64>, out: Linear },
 }
 
 struct Expert {
@@ -301,15 +283,10 @@ impl Reference {
             shared_router: Linear::random(r, 1, h),
         };
         let layers: Vec<Layer> = (0..Shape::LAYERS).map(|i| make(r, i)).collect();
-        let multipliers: Vec<u64> =
-            (0..Shape::NGRAM).map(|i| 0x9E37_79B9_7F4A_7C15u64.wrapping_mul(i as u64 + 3)).collect();
+        let multipliers: Vec<u64> = (0..Shape::NGRAM).map(|i| 0x9E37_79B9_7F4A_7C15u64.wrapping_mul(i as u64 + 3)).collect();
         Reference {
             embed: Linear::random(r, Shape::VOCAB, h),
-            table: Linear {
-                rows: Shape::table_rows(),
-                columns: Shape::NGRAM_DIM,
-                w: r.values(Shape::table_rows() * Shape::NGRAM_DIM, 1.0),
-            },
+            table: Linear { rows: Shape::table_rows(), columns: Shape::NGRAM_DIM, w: r.values(Shape::table_rows() * Shape::NGRAM_DIM, 1.0) },
             multipliers,
             layers,
             head: hyper(r, false),
@@ -329,12 +306,7 @@ impl Reference {
     /// This model with its matrices as `to_gguf(t, _)` stores them (the
     /// routers stay f32).
     fn rounded(&self, t: GGMLType) -> Reference {
-        let hyper = |x: &Hyper| Hyper {
-            norm: x.norm.clone(),
-            down: x.down.rounded(t),
-            up: x.up.rounded(t),
-            inject: x.inject.as_ref().map(|i| i.rounded(t)),
-        };
+        let hyper = |x: &Hyper| Hyper { norm: x.norm.clone(), down: x.down.rounded(t), up: x.up.rounded(t), inject: x.inject.as_ref().map(|i| i.rounded(t)) };
         let expert = |e: &Expert| Expert { gate: e.gate.rounded(t), up: e.up.rounded(t), down: e.down.rounded(t) };
         let layers: Vec<Layer> = self
             .layers
@@ -429,10 +401,7 @@ impl Reference {
             layers: (0..Shape::LAYERS)
                 .map(|i| {
                     if Shape::recurrent(i) {
-                        State::DeltaNet {
-                            past: vec![vec![0.0; channels]; Shape::CONV - 1],
-                            state: vec![0.0; Shape::VALUE_HEADS * Shape::STATE * Shape::STATE],
-                        }
+                        State::DeltaNet { past: vec![vec![0.0; channels]; Shape::CONV - 1], state: vec![0.0; Shape::VALUE_HEADS * Shape::STATE * Shape::STATE] }
                     } else {
                         State::Attention { keys: Vec::new(), values: Vec::new(), raw: Vec::new(), blocks: Vec::new() }
                     }
@@ -440,12 +409,7 @@ impl Reference {
                 .collect(),
             tokens: Vec::new(),
             ngram_inputs: Vec::new(),
-            mtp: self.mtp.as_ref().map(|_| State::Attention {
-                keys: Vec::new(),
-                values: Vec::new(),
-                raw: Vec::new(),
-                blocks: Vec::new(),
-            }),
+            mtp: self.mtp.as_ref().map(|_| State::Attention { keys: Vec::new(), values: Vec::new(), raw: Vec::new(), blocks: Vec::new() }),
             previous: vec![0.0; Shape::STREAMS * Shape::HIDDEN],
         }
     }
@@ -458,10 +422,7 @@ impl Reference {
     /// `(block input, stream weights)`.
     fn mix(w: &Hyper, residual: &[f64]) -> (Vec<f64>, Option<Vec<f64>>) {
         let s: f64 = Shape::STREAMS as f64;
-        let normed: Vec<f64> = Reference::streams(residual)
-            .zip(Reference::streams(&w.norm))
-            .flat_map(|(x, g)| Reference::rms_norm(x, g))
-            .collect();
+        let normed: Vec<f64> = Reference::streams(residual).zip(Reference::streams(&w.norm)).flat_map(|(x, g)| Reference::rms_norm(x, g)).collect();
         let low: Vec<f64> = w.down.apply(&normed).iter().map(|v| Reference::silu(v / s)).collect();
         let gate: Vec<f64> = w.up.apply(&low);
         let mut mixed: Vec<f64> = vec![0.0; Shape::HIDDEN];
@@ -506,9 +467,7 @@ impl Reference {
     }
 
     fn attention(mixer: &Mixer, state: &mut State, x: &[f64], position: usize) -> Vec<f64> {
-        let (Mixer::Attention { qg, k, v, o, q_norm, k_norm, indexer }, State::Attention { keys, values, raw, blocks }) =
-            (mixer, state)
-        else {
+        let (Mixer::Attention { qg, k, v, o, q_norm, k_norm, indexer }, State::Attention { keys, values, raw, blocks }) = (mixer, state) else {
             unreachable!()
         };
         let d: usize = Shape::HEAD_DIM;
@@ -529,8 +488,7 @@ impl Reference {
                 raw.push(ix.k.apply(x));
                 if raw.len().is_multiple_of(b) {
                     let first: usize = raw.len() - b;
-                    let mean: Vec<f64> =
-                        (0..id).map(|i| raw[first..].iter().map(|r| r[i]).sum::<f64>() / b as f64).collect();
+                    let mean: Vec<f64> = (0..id).map(|i| raw[first..].iter().map(|r| r[i]).sum::<f64>() / b as f64).collect();
                     let mut pooled: Vec<f64> = Reference::rms_norm(&mean, &ix.k_norm);
                     Reference::rope(&mut pooled, first);
                     blocks.push(pooled);
@@ -548,10 +506,7 @@ impl Reference {
                                 n
                             })
                             .collect();
-                    let score = |block: usize| -> f64 {
-                        queries.iter().map(|q| Reference::dot(q, &blocks[block]).max(0.0)).sum::<f64>()
-                            / (id as f64).sqrt()
-                    };
+                    let score = |block: usize| -> f64 { queries.iter().map(|q| Reference::dot(q, &blocks[block]).max(0.0)).sum::<f64>() / (id as f64).sqrt() };
                     chosen.sort_by(|a, c| score(*c).total_cmp(&score(*a)).then(a.cmp(c)));
                     chosen.truncate(keep);
                 }
@@ -566,10 +521,7 @@ impl Reference {
             Reference::rope(&mut q, position);
             let gate: &[f64] = &qg[head * 2 * d + d..(head + 1) * 2 * d];
             let kv: usize = head / (Shape::HEADS / Shape::KV_HEADS);
-            let scores: Vec<f64> = positions
-                .iter()
-                .map(|p| Reference::dot(&q, &keys[*p][kv * d..(kv + 1) * d]) / (d as f64).sqrt())
-                .collect();
+            let scores: Vec<f64> = positions.iter().map(|p| Reference::dot(&q, &keys[*p][kv * d..(kv + 1) * d]) / (d as f64).sqrt()).collect();
             let max: f64 = scores.iter().copied().fold(f64::NEG_INFINITY, f64::max);
             let e: Vec<f64> = scores.iter().map(|s| (s - max).exp()).collect();
             let total: f64 = e.iter().sum();
@@ -582,11 +534,7 @@ impl Reference {
     }
 
     fn delta_net(mixer: &Mixer, state: &mut State, x: &[f64]) -> Vec<f64> {
-        let (Mixer::DeltaNet { qkv, z, beta, alpha, conv, dt_bias, a, norm, out }, State::DeltaNet { past, state }) =
-            (mixer, state)
-        else {
-            unreachable!()
-        };
+        let (Mixer::DeltaNet { qkv, z, beta, alpha, conv, dt_bias, a, norm, out }, State::DeltaNet { past, state }) = (mixer, state) else { unreachable!() };
         let (d, hk, hv) = (Shape::STATE, Shape::KEY_HEADS, Shape::VALUE_HEADS);
         let raw: Vec<f64> = qkv.apply(x);
         let channels: usize = raw.len();
@@ -666,11 +614,8 @@ impl Reference {
         states.tokens.push(token);
         let x: &[f64] = &self.embed.w[token as usize * h..(token as usize + 1) * h];
         let mut residual: Vec<f64> = (0..Shape::STREAMS).flat_map(|_| x.to_vec()).collect();
-        let embedding: Vec<f64> = self
-            .ngram_rows(&states.tokens)
-            .iter()
-            .flat_map(|row| self.table.w[row * Shape::NGRAM_DIM..(row + 1) * Shape::NGRAM_DIM].to_vec())
-            .collect();
+        let embedding: Vec<f64> =
+            self.ngram_rows(&states.tokens).iter().flat_map(|row| self.table.w[row * Shape::NGRAM_DIM..(row + 1) * Shape::NGRAM_DIM].to_vec()).collect();
         for (layer, state) in self.layers.iter().zip(states.layers.iter_mut()) {
             if let Some(ng) = &layer.ngram {
                 let key: Vec<f64> = ng.key.apply(&embedding);
@@ -685,10 +630,7 @@ impl Reference {
                     let g: f64 = Reference::sigmoid(signed);
                     gated.extend(value.iter().map(|v| v * g));
                 }
-                let normed: Vec<f64> = Reference::streams(&gated)
-                    .zip(Reference::streams(&ng.conv_norm))
-                    .flat_map(|(x, w)| Reference::rms_norm(x, w))
-                    .collect();
+                let normed: Vec<f64> = Reference::streams(&gated).zip(Reference::streams(&ng.conv_norm)).flat_map(|(x, w)| Reference::rms_norm(x, w)).collect();
                 states.ngram_inputs.push(normed);
                 let t: usize = states.ngram_inputs.len() - 1;
                 for c in 0..hc {
@@ -768,8 +710,7 @@ impl Reference {
             ratios.push(Shape::BLOCKS[Shape::LAYERS - 1] as i32);
         }
         let bytes: [char; 256] = ertlm_tokenizer::ByteLevel::byte_to_char();
-        let tokens: Vec<String> =
-            (0..Shape::VOCAB).map(|i| if i < 256 { bytes[i].to_string() } else { format!("<|t{i}|>") }).collect();
+        let tokens: Vec<String> = (0..Shape::VOCAB).map(|i| if i < 256 { bytes[i].to_string() } else { format!("<|t{i}|>") }).collect();
         w.set("general.architecture", GGUFValue::String("qwen4exp".into()))
             .set(&arch("block_count"), GGUFValue::U32((Shape::LAYERS + extra) as u32))
             .set(&arch("nextn_predict_layers"), GGUFValue::U32(extra as u32))
@@ -822,9 +763,7 @@ impl Reference {
             out
         };
         // Rows that are not whole blocks of the type stay f32, as converters keep them.
-        let type_for = |columns: usize| -> GGMLType {
-            if matrix_type.row_bytes(columns as u64).is_some() { matrix_type } else { GGMLType::F32 }
-        };
+        let type_for = |columns: usize| -> GGMLType { if matrix_type.row_bytes(columns as u64).is_some() { matrix_type } else { GGMLType::F32 } };
         let put = |w: &mut GGUFWriter, name: &str, m: &Linear| {
             let t: GGMLType = type_for(m.columns);
             w.tensor(name, &[m.columns as u64, m.rows as u64], t, encode(m, t)).unwrap();
@@ -838,16 +777,13 @@ impl Reference {
         let (h, hc) = (Shape::HIDDEN as u64, (Shape::STREAMS * Shape::HIDDEN) as u64);
         let hyper = |w: &mut GGUFWriter, prefix: &str, x: &Hyper| {
             if merged {
-                w.tensor(&format!("{prefix}_norm.weight"), &[h, Shape::STREAMS as u64], GGMLType::F32, f32s(&x.norm))
-                    .unwrap();
+                w.tensor(&format!("{prefix}_norm.weight"), &[h, Shape::STREAMS as u64], GGMLType::F32, f32s(&x.norm)).unwrap();
             } else {
                 vector(w, &format!("{prefix}_norm.weight"), &x.norm);
             }
             put(w, &format!("{prefix}_up.weight"), &x.up);
             match (&x.inject, merged) {
-                (Some(inject), true) => {
-                    put(w, &format!("{prefix}_down_inject.weight"), &Linear::stack(&x.down, inject))
-                }
+                (Some(inject), true) => put(w, &format!("{prefix}_down_inject.weight"), &Linear::stack(&x.down, inject)),
                 (Some(inject), false) => {
                     put(w, &format!("{prefix}_down.weight"), &x.down);
                     put(w, &format!("{prefix}_inject.weight"), inject);
@@ -899,8 +835,7 @@ impl Reference {
                     }
                     put(&mut w, &n("ssm_out.weight"), out);
                     let channels: u64 = qkv.rows as u64;
-                    w.tensor(&n("ssm_conv1d.weight"), &[Shape::CONV as u64, channels], GGMLType::F32, f32s(conv))
-                        .unwrap();
+                    w.tensor(&n("ssm_conv1d.weight"), &[Shape::CONV as u64, channels], GGMLType::F32, f32s(conv)).unwrap();
                     vector(&mut w, &n("ssm_dt.bias"), dt_bias);
                     vector(&mut w, &n("ssm_a"), a);
                     vector(&mut w, &n("ssm_norm.weight"), norm);
@@ -914,8 +849,7 @@ impl Reference {
                 vector(&mut w, &n("ple_norm_conv.weight"), &ng.conv_norm);
                 // Stored channel-major (taps innermost).
                 let kernel: usize = Shape::NGRAM_CONV;
-                let stored: Vec<f64> =
-                    (0..kernel * hc as usize).map(|i| ng.conv[(i % kernel) * hc as usize + i / kernel]).collect();
+                let stored: Vec<f64> = (0..kernel * hc as usize).map(|i| ng.conv[(i % kernel) * hc as usize + i / kernel]).collect();
                 w.tensor(&n("ple_conv1d.weight"), &[kernel as u64, 1, hc], GGMLType::F32, f32s(&stored)).unwrap();
             }
             put_f32(&mut w, &n("ffn_gate_inp.weight"), &layer.router);
@@ -978,8 +912,7 @@ const TOKENS: [u32; 20] = [3, 17, 42, 5, 9, 9, 31, 2, 48, 25, 11, 7, 5, 5, 17, 4
 fn logits_match_the_reference_token_by_token() {
     let reference: Reference = Reference::random(1);
     for merged in [false, true] {
-        let model: Arc<dyn Model> =
-            Loaded::model_on(&reference.to_gguf(GGMLType::F32, merged), "f32", &Devices::cpu(true)).unwrap();
+        let model: Arc<dyn Model> = Loaded::model_on(&reference.to_gguf(GGMLType::F32, merged), "f32", &Devices::cpu(true)).unwrap();
         let mut sequence: Box<dyn Sequence> = model.new_sequence(64).unwrap();
         let mut states: States = reference.new_states();
         for (position, token) in TOKENS.iter().enumerate() {
@@ -994,8 +927,7 @@ fn logits_match_the_reference_token_by_token() {
 #[test]
 fn a_prompt_in_chunks_equals_token_by_token() {
     let reference: Reference = Reference::random(2);
-    let model: Arc<dyn Model> =
-        Loaded::model_on(&reference.to_gguf(GGMLType::F32, false), "chunks", &Devices::cpu(true)).unwrap();
+    let model: Arc<dyn Model> = Loaded::model_on(&reference.to_gguf(GGMLType::F32, false), "chunks", &Devices::cpu(true)).unwrap();
     let mut states: States = reference.new_states();
     let mut expected: Vec<f64> = Vec::new();
     for (position, token) in TOKENS.iter().enumerate() {
@@ -1040,8 +972,7 @@ fn quantized_weights_match_the_reference_with_the_same_weights() {
 #[test]
 fn snapshots_continue_independently() {
     let reference: Reference = Reference::random(6);
-    let model: Arc<dyn Model> =
-        Loaded::model_on(&reference.to_gguf(GGMLType::F32, false), "snapshot", &Devices::cpu(true)).unwrap();
+    let model: Arc<dyn Model> = Loaded::model_on(&reference.to_gguf(GGMLType::F32, false), "snapshot", &Devices::cpu(true)).unwrap();
     snapshot_continues_independently(&model, &TOKENS, 64, 1e-3);
 }
 
@@ -1096,14 +1027,12 @@ fn device_logits_match_the_reference() {
         ("in pinned host memory", usize::MAX, None, true),
     ];
     for (placement, reserve, expert_limit, pin) in placements {
-        let options =
-            DeviceOptions { reserve: Some(reserve), expert_limit, pin_experts: Some(pin), ..DeviceOptions::default() };
+        let options = DeviceOptions { reserve: Some(reserve), expert_limit, pin_experts: Some(pin), ..DeviceOptions::default() };
         Devices::each(&options, |name, device| {
             for matrix_type in [GGMLType::F32, GGMLType::Q8_0] {
                 let reference: Reference = Reference::random(5);
                 let stored: Reference = reference.rounded(matrix_type);
-                let model: Arc<dyn Model> =
-                    Loaded::model_on(&reference.to_gguf(matrix_type, true), "gpu", device).unwrap();
+                let model: Arc<dyn Model> = Loaded::model_on(&reference.to_gguf(matrix_type, true), "gpu", device).unwrap();
                 let mut states: States = stored.new_states();
                 let mut one: Box<dyn Sequence> = Arc::clone(&model).new_sequence(64).unwrap();
                 let mut expected: Vec<f64> = Vec::new();
@@ -1113,10 +1042,7 @@ fn device_logits_match_the_reference() {
                     expected = stored.step(&mut states, *token, position);
                     let got: Vec<f32> = one.forward(&[*token]).unwrap();
                     let difference: f64 = Loaded::max_difference(&got, &expected);
-                    assert!(
-                        difference < 1e-3,
-                        "{name}, {placement}, {matrix_type}, position {position}: logits differ by {difference}"
-                    );
+                    assert!(difference < 1e-3, "{name}, {placement}, {matrix_type}, position {position}: logits differ by {difference}");
                 }
                 // Products over many tokens round their inputs to f16 on GPUs
                 // with matrix cores (see .docs/architecture.md, GPU kernels).
@@ -1124,10 +1050,7 @@ fn device_logits_match_the_reference() {
                 let mut all: Box<dyn Sequence> = Arc::clone(&model).new_sequence(64).unwrap();
                 let got: Vec<f32> = all.forward(&tokens).unwrap();
                 let difference: f64 = Loaded::max_difference(&got, &expected);
-                assert!(
-                    difference < Loaded::DEVICE_WINDOW_TOLERANCE as f64,
-                    "{name}, {placement}, {matrix_type}, all at once: logits differ by {difference}"
-                );
+                assert!(difference < Loaded::DEVICE_WINDOW_TOLERANCE as f64, "{name}, {placement}, {matrix_type}, all at once: logits differ by {difference}");
             }
         });
     }
@@ -1166,8 +1089,7 @@ fn snapshot_continues_independently(model: &Arc<dyn Model>, tokens: &[u32], capa
 #[test]
 fn the_prediction_block_guesses_as_the_reference() {
     let reference: Reference = Reference::random_with(8, true);
-    let model: Arc<dyn Model> =
-        Loaded::model_on(&reference.to_gguf(GGMLType::F32, false), "mtp", &Devices::cpu(true)).unwrap();
+    let model: Arc<dyn Model> = Loaded::model_on(&reference.to_gguf(GGMLType::F32, false), "mtp", &Devices::cpu(true)).unwrap();
     let mut sequence: Box<dyn Sequence> = Arc::clone(&model).new_sequence(64).unwrap();
     sequence.enable_drafts(true);
     let mut advanced = Arc::clone(&model).new_sequence(24).unwrap();
@@ -1205,8 +1127,7 @@ fn the_prediction_block_guesses_as_the_reference() {
 #[test]
 fn a_rewound_pass_continues_as_the_tokens_kept() {
     let reference: Reference = Reference::random_with(10, true);
-    let model: Arc<dyn Model> =
-        Loaded::model_on(&reference.to_gguf(GGMLType::F32, false), "rewind", &Devices::cpu(true)).unwrap();
+    let model: Arc<dyn Model> = Loaded::model_on(&reference.to_gguf(GGMLType::F32, false), "rewind", &Devices::cpu(true)).unwrap();
     let (prefix, window) = (&TOKENS[..9], &TOKENS[9..14]);
     for drafting in [false, true] {
         for kept in 1..=window.len() {
@@ -1258,8 +1179,7 @@ fn guessing_ahead_changes_no_output() {
     std::fs::remove_file(&path).unwrap();
     for (temperature, frequency_penalty) in [(0.0, 0.0), (0.8, 0.0), (0.8, 0.45)] {
         let run = |e: &Engine, prompt: Vec<u32>| {
-            let sampler: SamplerConfig =
-                SamplerConfig { temperature, frequency_penalty, seed: Some(3), ..SamplerConfig::default() };
+            let sampler: SamplerConfig = SamplerConfig { temperature, frequency_penalty, seed: Some(3), ..SamplerConfig::default() };
             let mut request: GenerationRequest = GenerationRequest::new(prompt, 24, sampler);
             request.ignore_end = true;
             let mut text: String = String::new();
@@ -1277,10 +1197,7 @@ fn guessing_ahead_changes_no_output() {
         assert_eq!(ra.usage.completion_tokens, rb.usage.completion_tokens);
         assert_eq!(ra.usage.drafted_tokens, 0);
         assert!(rb.usage.drafted_tokens > 0, "no guesses at temperature {temperature}");
-        eprintln!(
-            "temperature {temperature}: {} of {} guesses right",
-            rb.usage.accepted_tokens, rb.usage.drafted_tokens
-        );
+        eprintln!("temperature {temperature}: {} of {} guesses right", rb.usage.accepted_tokens, rb.usage.drafted_tokens);
         // Every possible first token has an earlier occurrence of the suffix.
         let [a, b, c] = [TOKENS[0], TOKENS[1], TOKENS[2]];
         let mut repeated: Vec<u32> = (0..Shape::VOCAB as u32).flat_map(|id| [a, b, c, id, TOKENS[3]]).collect();
@@ -1365,11 +1282,7 @@ fn an_answer_kept_after_guesses_continues_as_one_computed_afresh() {
                 turn.extend_from_slice(&TOKENS[10..13]);
                 let (second, result) = run(&keeping, &turn, 9, None);
                 assert_eq!(second, run(&plain, &turn, 9, None).0, "after {case}");
-                assert!(
-                    result.usage.cached_tokens >= prompt.len(),
-                    "after {case}: {} tokens from the cache",
-                    result.usage.cached_tokens
-                );
+                assert!(result.usage.cached_tokens >= prompt.len(), "after {case}: {} tokens from the cache", result.usage.cached_tokens);
                 // The same prompt again: the answer is the same.
                 assert_eq!(run(&keeping, &turn, 9, None).0, second, "again after {case}");
             }

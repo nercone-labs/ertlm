@@ -42,10 +42,7 @@ impl Tokenizer {
         let most: usize = (vocab.len() + added.len()).saturating_mul(2).saturating_add(65536);
         for a in &added {
             let id: u64 = a["id"].as_u64().ok_or_else(|| invalid("added token id"))?;
-            let id: usize = usize::try_from(id)
-                .ok()
-                .filter(|id| *id < most)
-                .ok_or_else(|| invalid("added token id out of range"))?;
+            let id: usize = usize::try_from(id).ok().filter(|id| *id < most).ok_or_else(|| invalid("added token id out of range"))?;
             size = size.max(id + 1);
             for key in ["lstrip", "rstrip", "single_word"] {
                 if !unset(&a[key]) {
@@ -74,9 +71,7 @@ impl Tokenizer {
             .iter()
             .map(|m: &Value| match m {
                 Value::String(s) => Ok(s.clone()),
-                Value::Array(pair) if pair.len() == 2 => {
-                    Ok(format!("{} {}", pair[0].as_str().unwrap_or(""), pair[1].as_str().unwrap_or("")))
-                }
+                Value::Array(pair) if pair.len() == 2 => Ok(format!("{} {}", pair[0].as_str().unwrap_or(""), pair[1].as_str().unwrap_or(""))),
                 _ => Err(invalid("merge entry")),
             })
             .collect::<Result<Vec<String>, TokenizerError>>()?;
@@ -94,9 +89,7 @@ impl Tokenizer {
         }
         let mut patterns: Vec<String> = Vec::new();
         let steps: Vec<&Value> = match &root["pre_tokenizer"] {
-            p if p["type"] == "Sequence" => {
-                p["pretokenizers"].as_array().ok_or_else(|| invalid("pretokenizers"))?.iter().collect()
-            }
+            p if p["type"] == "Sequence" => p["pretokenizers"].as_array().ok_or_else(|| invalid("pretokenizers"))?.iter().collect(),
             p => vec![p],
         };
         for step in steps {
@@ -111,12 +104,8 @@ impl Tokenizer {
         }
         let refs: Vec<&str> = patterns.iter().map(String::as_str).collect();
         let pre: PreTokenizer = PreTokenizer::new("tokenizer.json", &refs)?;
-        let options: TokenizerOptions = TokenizerOptions {
-            nfc,
-            ignore_merges: model["ignore_merges"].as_bool().unwrap_or(false),
-            added_tokens_in_text: true,
-            add_bos: false,
-        };
+        let options: TokenizerOptions =
+            TokenizerOptions { nfc, ignore_merges: model["ignore_merges"].as_bool().unwrap_or(false), added_tokens_in_text: true, add_bos: false };
         Tokenizer::new(&texts, kinds, &merges, pre, options)
     }
 }

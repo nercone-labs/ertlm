@@ -116,8 +116,7 @@ impl Routing {
         assert_eq!(logits.len(), self.experts);
         let scores: Vec<f32> = self.scores(logits);
         let given: &[f32] = if self.bias_on_logits { logits } else { &scores };
-        let biased: Option<Vec<f32>> =
-            self.bias.as_ref().map(|bias| given.iter().zip(bias).map(|(s, b)| s + b).collect());
+        let biased: Option<Vec<f32>> = self.bias.as_ref().map(|bias| given.iter().zip(bias).map(|(s, b)| s + b).collect());
         let choice: &[f32] = biased.as_deref().unwrap_or(&scores);
         // Best first; equal scores in increasing expert order.
         let mut order: Vec<usize> = (0..self.experts).collect();
@@ -168,13 +167,7 @@ impl Routing {
 
     /// The routes of `n` tokens from `n` rows of logits, or to the `fixed`
     /// experts (`n` rows of `top_k`, each below `experts`).
-    pub fn routes(
-        &self,
-        workers: &Workers,
-        logits: &[f32],
-        n: usize,
-        fixed: Option<&[usize]>,
-    ) -> Result<Vec<Route>, ComputeError> {
+    pub fn routes(&self, workers: &Workers, logits: &[f32], n: usize, fixed: Option<&[usize]>) -> Result<Vec<Route>, ComputeError> {
         self.validate()?;
         if n.checked_mul(self.experts) != Some(logits.len()) {
             return Err(ComputeError::Invalid("router logits size".into()));

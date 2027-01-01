@@ -90,18 +90,13 @@ impl<'a> Params<'a> {
     pub fn u64(&self, key: &str) -> Result<Option<u64>, APIError> {
         match self.get(key) {
             None => Ok(None),
-            Some(v) => {
-                v.as_u64().map(Some).ok_or_else(|| APIError::invalid(format!("{key} must be a non-negative integer")))
-            }
+            Some(v) => v.as_u64().map(Some).ok_or_else(|| APIError::invalid(format!("{key} must be a non-negative integer"))),
         }
     }
 
     /// A non-negative integer that fits on this platform.
     pub fn usize(&self, key: &str) -> Result<Option<usize>, APIError> {
-        self.u64(key)?
-            .map(usize::try_from)
-            .transpose()
-            .map_err(|_| APIError::invalid(format!("{key} exceeds the largest integer supported on this platform")))
+        self.u64(key)?.map(usize::try_from).transpose().map_err(|_| APIError::invalid(format!("{key} exceeds the largest integer supported on this platform")))
     }
 
     pub fn array(&self, key: &str) -> Result<Option<&'a Vec<Value>>, APIError> {
@@ -125,12 +120,9 @@ impl<'a> Params<'a> {
         match self.get(key) {
             None => Ok(Vec::new()),
             Some(Value::String(s)) => Ok(vec![s.clone()]),
-            Some(Value::Array(a)) => a
-                .iter()
-                .map(|v| {
-                    v.as_str().map(str::to_string).ok_or_else(|| APIError::invalid(format!("{key} must hold strings")))
-                })
-                .collect(),
+            Some(Value::Array(a)) => {
+                a.iter().map(|v| v.as_str().map(str::to_string).ok_or_else(|| APIError::invalid(format!("{key} must hold strings")))).collect()
+            }
             Some(_) => Err(APIError::invalid(format!("{key} must be a string or an array of strings"))),
         }
     }
@@ -161,11 +153,7 @@ impl<'a> Params<'a> {
             c.repetition_penalty = v;
         }
         if let Some(seed) = self.get("seed") {
-            c.seed = Some(
-                seed.as_u64()
-                    .or_else(|| seed.as_i64().map(|s| s as u64))
-                    .ok_or_else(|| APIError::invalid("seed must be an integer"))?,
-            );
+            c.seed = Some(seed.as_u64().or_else(|| seed.as_i64().map(|s| s as u64)).ok_or_else(|| APIError::invalid("seed must be an integer"))?);
         }
         c.validate().map_err(APIError::invalid)?;
         Ok(c)

@@ -120,14 +120,7 @@ impl FewPlan {
 /// that subgroups wait for each other only at the end. A subgroup reads a
 /// whole key and value for each position, spread over its lanes.
 #[kernel(workgroup = plan.threads)]
-fn attend_few(
-    query_gate: &[f32],
-    pages: &[u64],
-    selection: &[u32],
-    sizes: Sizes,
-    parts: &mut [f32],
-    #[constant] plan: FewPlan,
-) {
+fn attend_few(query_gate: &[f32], pages: &[u64], selection: &[u32], sizes: Sizes, parts: &mut [f32], #[constant] plan: FewPlan) {
     let body = || {
         let (lanes, d) = host!((Subgroup::size(), plan.head_dim));
         let subgroups = host!(plan.threads / lanes);
@@ -146,13 +139,7 @@ fn attend_few(
         let is_even = host!(each * lanes == d);
         let columns: Vec<(Expr<u32>, Expr<bool>)> = host!(plan.share.spread(each))
             .into_iter()
-            .map(|c| {
-                if is_even {
-                    (c, true.constant())
-                } else {
-                    (Language::lt(c, d).select::<u32>(c, 0u32), Language::lt(c, d))
-                }
-            })
+            .map(|c| if is_even { (c, true.constant()) } else { (Language::lt(c, d).select::<u32>(c, 0u32), Language::lt(c, d)) })
             .collect();
         let places: Vec<Expr<u32>> = columns.iter().copied().map(|(column, _)| column).collect();
         let cache = host!(CacheView { pages, width: sizes.kv_heads * d, kv_type: plan.kv_type, tied: plan.tied });
@@ -176,8 +163,7 @@ fn attend_few(
         let zero = || Flow::variable(0.0f32.constant());
         let sums: Vec<Vec<Place<f32>>> = (0..plan.group).map(|_| (0..each).map(|_| zero()).collect()).collect();
         // The score that each head's powers of two are relative to.
-        let references: Vec<Place<f32>> =
-            (0..plan.group).map(|_| Flow::variable(f32::NEG_INFINITY.constant())).collect();
+        let references: Vec<Place<f32>> = (0..plan.group).map(|_| Flow::variable(f32::NEG_INFINITY.constant())).collect();
         let total: Vec<Place<f32>> = (0..plan.group).map(|_| zero()).collect();
         // The rows the token attends to: the last of the complete ones, or its
         // listed blocks and then its own incomplete one.
@@ -195,8 +181,7 @@ fn attend_few(
         let (begin, end) = ((split * per).min(items), (split * per + per).min(items));
         for item in (begin + subgroup..end).step_by(subgroups) {
             let place = if plan.selects {
-                let listed =
-                    selection[sizes.chosen + own_choice * sizes.listed + (item / sizes.block).min(sizes.listed - 1)];
+                let listed = selection[sizes.chosen + own_choice * sizes.listed + (item / sizes.block).min(sizes.listed - 1)];
                 if item < chosen { listed * sizes.block + item % sizes.block } else { tail + (item - chosen) }
             } else {
                 tail + item
@@ -209,11 +194,8 @@ fn attend_few(
                 )
             };
             #[unroll]
-            for ((query, sums), (reference, total)) in
-                queries.iter().zip(sums.iter()).zip(references.iter().zip(total.iter()))
-            {
-                let score =
-                    Subgroup::add(host!(query.iter().zip(&key).fold(0.0f32.constant(), |s, (q, k)| s + *q * *k)));
+            for ((query, sums), (reference, total)) in queries.iter().zip(sums.iter()).zip(references.iter().zip(total.iter())) {
+                let score = Subgroup::add(host!(query.iter().zip(&key).fold(0.0f32.constant(), |s, (q, k)| s + *q * *k)));
                 // Only the first score, and one far above the reference, become
                 // the reference: rescaling the sums each time a score rises
                 // would take more time than all the rest.
@@ -269,19 +251,13 @@ fn attend_few(
                 }
             }
             Group::barrier();
-            let of_all: Vec<Expr<f32>> = (0..plan.group)
-                .map(|g| {
-                    (0..subgroups)
-                        .fold(f32::NEG_INFINITY.constant(), |m, s| m.max(highest.at(s * plan.group + g).get()))
-                })
-                .collect();
+            let of_all: Vec<Expr<f32>> =
+                (0..plan.group).map(|g| (0..subgroups).fold(f32::NEG_INFINITY.constant(), |m, s| m.max(highest.at(s * plan.group + g).get()))).collect();
             #[unroll]
             for turn in 0..subgroups {
                 if subgroup == turn {
                     #[unroll]
-                    for (g, ((sums, reference), of_all)) in
-                        (0u32..).zip(sums.iter().zip(references.iter()).zip(of_all.iter().copied()))
-                    {
+                    for (g, ((sums, reference), of_all)) in (0u32..).zip(sums.iter().zip(references.iter()).zip(of_all.iter().copied())) {
                         let scale = host!(Scores::weight(reference.get(), of_all));
                         #[unroll]
                         for ((column, has_value), sum) in columns.iter().copied().zip(sums.iter()) {
@@ -304,8 +280,7 @@ fn attend_few(
                         let mut sum = 0.0f32;
                         #[unroll]
                         for s in 0..subgroups {
-                            sum += totals[s * plan.group + g]
-                                * host!(Scores::weight(highest.at(s * plan.group + g).get(), of_all));
+                            sum += totals[s * plan.group + g] * host!(Scores::weight(highest.at(s * plan.group + g).get(), of_all));
                         }
                         parts[to + d] = of_all;
                         parts[to + d + 1] = sum;
@@ -337,8 +312,7 @@ fn join_splits(
     let body = || {
         let (i, row) = (Global::id().x, Global::id().y);
         let start = row * splits * (head_dim + 2);
-        let sink =
-            if sunk { sinks[row % heads] * host!(std::f32::consts::LOG2_E) } else { f32::NEG_INFINITY.constant() };
+        let sink = if sunk { sinks[row % heads] * host!(std::f32::consts::LOG2_E) } else { f32::NEG_INFINITY.constant() };
         let mut most = sink;
         for s in 0..splits {
             most = most.max(parts[start + s * (head_dim + 2) + head_dim]);
@@ -352,8 +326,7 @@ fn join_splits(
             denominator += weight * parts[part + head_dim + 1];
         }
         let mean = host!(Scores::mean(numerator.get(), denominator.get()));
-        out[row * head_dim + i] =
-            if gated { mean * Activations::sigmoid(query_gate[row * (2 * head_dim) + head_dim + i]) } else { mean };
+        out[row * head_dim + i] = if gated { mean * Activations::sigmoid(query_gate[row * (2 * head_dim) + head_dim + i]) } else { mean };
     };
     // SAFETY: the host checked the sizes of all buffers against the shape, and
     // what does not exist is not read.
@@ -371,11 +344,8 @@ fn pack_queries<S: Float>(query_gate: &[f32], sizes: Sizes, queries: &mut [S], #
         let (token, g) = (rest / group, rest % group);
         let from = (token * sizes.heads + kv * group + g) * (2 * head_dim) + i;
         // (Rows of zeros follow, up to whole workgroups.)
-        queries[row * head_dim + i] = if row < sizes.tokens * sizes.heads {
-            (query_gate[from] * host!(Scores::scale(head_dim))).cast::<S>()
-        } else {
-            S::from_f64(0.0).constant()
-        };
+        queries[row * head_dim + i] =
+            if row < sizes.tokens * sizes.heads { (query_gate[from] * host!(Scores::scale(head_dim))).cast::<S>() } else { S::from_f64(0.0).constant() };
     };
     // SAFETY: the host checked the sizes of all buffers against the shape, and
     // what does not exist is not read.
@@ -408,8 +378,7 @@ fn list_blocks(mask: &[u32], sizes: Sizes, lists: &mut [u32], #[constant] querie
     let tail_first = (sizes.start + first + 1) / sizes.block;
     let tail_last = (sizes.start + last) / sizes.block;
     let bits = |word: Expr<u32>| {
-        let of_tokens = (0..queries)
-            .fold(0u32.constant(), |bits, t| bits | mask.at((first + t).min(last) * sizes.words + word).get());
+        let of_tokens = (0..queries).fold(0u32.constant(), |bits, t| bits | mask.at((first + t).min(last) * sizes.words + word).get());
         // Bits tail_first ..= tail_last, as far as they are in this word.
         let start = word * 32;
         let from = tail_first.max(start).min(start + 32) - start;
@@ -528,15 +497,7 @@ impl ManyPlan {
 /// are taken relative to the first highest score, and only when a row rises
 /// far above it are the sums put away in memory and started again.
 #[kernel(workgroup = plan.threads())]
-fn attend_many<S: Float>(
-    queries: &[S],
-    pages: &[u64],
-    mask: &[u32],
-    lists: &[u32],
-    sizes: Sizes,
-    parts: &mut [f32],
-    #[constant] plan: ManyPlan,
-) {
+fn attend_many<S: Float>(queries: &[S], pages: &[u64], mask: &[u32], lists: &[u32], sizes: Sizes, parts: &mut [f32], #[constant] plan: ManyPlan) {
     let body = || {
         let (d, tile) = (plan.head_dim, plan.tile);
         let (positions, slice_rows) = (ManyPlan::POSITIONS, ManyPlan::SLICE);
@@ -584,8 +545,7 @@ fn attend_many<S: Float>(
             let seen = is_query & Language::le(place, position);
             if plan.selects {
                 let block = place.min(last) / sizes.block;
-                let marked =
-                    (mask.at(token.min(sizes.tokens - 1) * sizes.words + block / 32).get() >> (block % 32)) & 1u32;
+                let marked = (mask.at(token.min(sizes.tokens - 1) * sizes.words + block / 32).get() >> (block % 32)) & 1u32;
                 let own = Language::ge(place, (position + 1) / sizes.block * sizes.block);
                 seen & (own | Language::eq(marked, 1u32))
             } else {
@@ -618,10 +578,8 @@ fn attend_many<S: Float>(
             }
         };
 
-        let (row_tiles, position_tiles, tiles) =
-            host!((slice_rows / tile.rows, positions / tile.columns, dimensions / tile.columns));
-        let sums: Vec<Vec<Tile<f32>>> =
-            (0..row_tiles).map(|_| (0..tiles).map(|_| Tile::accumulator(tile)).collect()).collect();
+        let (row_tiles, position_tiles, tiles) = host!((slice_rows / tile.rows, positions / tile.columns, dimensions / tile.columns));
+        let sums: Vec<Vec<Tile<f32>>> = (0..row_tiles).map(|_| (0..tiles).map(|_| Tile::accumulator(tile)).collect()).collect();
         // The score powers of two are relative to, the highest and the sum of
         // the powers, since the sums were put away last; and the same of what
         // was put away.
@@ -695,9 +653,7 @@ fn attend_many<S: Float>(
                     for (p, product) in (0u32..).zip(products.iter()) {
                         let right = Tile::<S>::b(tile);
                         // SAFETY: the tile lies in the staged keys.
-                        unsafe {
-                            right.load_transposed(staged, p * tile.columns * key_line + first_dimension + c, key_line)
-                        };
+                        unsafe { right.load_transposed(staged, p * tile.columns * key_line + first_dimension + c, key_line) };
                         product.add_product(left, right);
                     }
                 }
@@ -716,9 +672,7 @@ fn attend_many<S: Float>(
             let own: Vec<Expr<f32>> = (0..columns)
                 .map(|c| {
                     let column = first_column + c;
-                    let score = (0..shares).fold(0.0f32.constant(), |sum, s| {
-                        sum + scores.at((row + s * plan.rows) * positions + column).get()
-                    });
+                    let score = (0..shares).fold(0.0f32.constant(), |sum, s| sum + scores.at((row + s * plan.rows) * positions + column).get());
                     sees(position_of(step, column)).select::<f32>(score, f32::NEG_INFINITY)
                 })
                 .collect();
@@ -1012,9 +966,7 @@ impl Device {
             return SourcePlan { splits, covered, many };
         }
         let rows = end / source.per_row;
-        let items = source.selection.map_or(rows.min(source.window), |chosen| {
-            (chosen.width() * chosen.block() + chosen.block()).min(rows + chosen.block())
-        });
+        let items = source.selection.map_or(rows.min(source.window), |chosen| (chosen.width() * chosen.block() + chosen.block()).min(rows + chosen.block()));
         let groups = (s.heads / s.kv_heads).div_ceil(FewPlan::group(s.head_dim)) * s.kv_heads * s.n;
         SourcePlan { splits: Splits::count(groups, items.div_ceil(256)), covered: items, many }
     }
@@ -1031,10 +983,7 @@ impl Device {
         // With lists, few tokens in a workgroup keep the blocks that any of
         // them chose few.
         let whole = (1..=group).find(|slices| (slices * ManyPlan::SLICE as usize).is_multiple_of(group))?;
-        let takes = self.plan.share == Share::Runs
-            && s.n >= Device::MANY_QUERIES
-            && [64, 128, 256, 512].contains(&s.head_dim)
-            && [16, 32, 64].contains(&lanes);
+        let takes = self.plan.share == Share::Runs && s.n >= Device::MANY_QUERIES && [64, 128, 256, 512].contains(&s.head_dim) && [16, 32, 64].contains(&lanes);
         if !takes {
             return None;
         }
@@ -1046,9 +995,7 @@ impl Device {
             let head_dim = s.head_dim as u32;
             let plan = |spreads| ManyPlan { tile, lanes, head_dim, rows, kv_type, selects, lists: sparse, spreads };
             let info = self.info();
-            [true, false].map(plan).into_iter().find(|plan| {
-                plan.threads() <= info.max_workgroup_invocations && plan.shared_memory() <= info.max_shared_memory
-            })
+            [true, false].map(plan).into_iter().find(|plan| plan.threads() <= info.max_workgroup_invocations && plan.shared_memory() <= info.max_shared_memory)
         })
     }
 
@@ -1211,13 +1158,10 @@ mod tests {
         let Some(device) = gpus().next() else { return };
         let buffer = device.zeros(256).unwrap();
         for (edge, factor) in [(8, Scalar::F16), (16, Scalar::F16), (8, Scalar::F32)] {
-            let tile =
-                TileShape { rows: edge, inner: edge, columns: edge, a: factor, b: factor, accumulator: Scalar::F32 };
+            let tile = TileShape { rows: edge, inner: edge, columns: edge, a: factor, b: factor, accumulator: Scalar::F32 };
             let mut target = device.driver.backend().target().clone();
             target.tiles = vec![tile];
-            for (lanes, head_dim, rows, spreads) in
-                [(16, 64, 16, true), (32, 256, 80, true), (32, 128, 128, false), (64, 512, 64, false)]
-            {
+            for (lanes, head_dim, rows, spreads) in [(16, 64, 16, true), (32, 256, 80, true), (32, 128, 128, false), (64, 512, 64, false)] {
                 target.subgroup_size = lanes;
                 let kv_type = KVType::F16;
                 let plan = ManyPlan { tile, lanes, head_dim, rows, kv_type, selects: false, lists: false, spreads };

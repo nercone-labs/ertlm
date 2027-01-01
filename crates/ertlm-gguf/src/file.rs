@@ -110,9 +110,8 @@ impl GGUFTensorInfo {
         let overflow = || GGUFError::Invalid(format!("tensor {name}: size overflows"));
         let elements: u64 = dimensions.iter().try_fold(1u64, |n, &dim| n.checked_mul(dim)).ok_or_else(overflow)?;
         let columns: u64 = dimensions.first().copied().unwrap_or(1);
-        let row_bytes: u64 = element_type.row_bytes(columns).ok_or_else(|| {
-            GGUFError::Invalid(format!("tensor {name}: row of {columns} does not fit {element_type} blocks"))
-        })?;
+        let row_bytes: u64 =
+            element_type.row_bytes(columns).ok_or_else(|| GGUFError::Invalid(format!("tensor {name}: row of {columns} does not fit {element_type} blocks")))?;
         // Whole rows: the elements are a multiple of the columns.
         let rows: u64 = elements.checked_div(columns).unwrap_or(0);
         row_bytes.checked_mul(rows).ok_or_else(overflow)
@@ -210,8 +209,7 @@ impl<'a> Cursor<'a, '_> {
     fn string(&mut self) -> Result<String, GGUFError> {
         let n: usize = self.count(self.limits.max_string_bytes, "string length")?;
         self.charge(n, 1)?;
-        let text: &str =
-            std::str::from_utf8(self.take(n)?).map_err(|_| GGUFError::Invalid("string is not UTF-8".into()))?;
+        let text: &str = std::str::from_utf8(self.take(n)?).map_err(|_| GGUFError::Invalid("string is not UTF-8".into()))?;
         copy_text(text)
     }
 
@@ -332,12 +330,7 @@ impl GGUFHeader {
         Self::parse_header(bytes, file_len, limits, &mut HeaderMemory::default())
     }
 
-    fn parse_header(
-        bytes: &[u8],
-        file_len: u64,
-        limits: GGUFLimits,
-        memory: &mut HeaderMemory,
-    ) -> Result<GGUFHeader, GGUFError> {
+    fn parse_header(bytes: &[u8], file_len: u64, limits: GGUFLimits, memory: &mut HeaderMemory) -> Result<GGUFHeader, GGUFError> {
         let prefix: usize = bytes.len().min(usize::try_from(file_len).unwrap_or(usize::MAX));
         let mut c: Cursor = Cursor { bytes: &bytes[..prefix], at: 0, limits, memory };
         if c.array::<4>()? != GGUFHeader::MAGIC {
@@ -378,8 +371,7 @@ impl GGUFHeader {
             metadata.push((key, value));
         }
 
-        let alignment: u64 =
-            GGUFHeader::checked_alignment(metadata_index.get("general.alignment").map(|&i| &metadata[i].1))?;
+        let alignment: u64 = GGUFHeader::checked_alignment(metadata_index.get("general.alignment").map(|&i| &metadata[i].1))?;
         c.require_bytes(directory)?;
 
         let mut tensors: Vec<GGUFTensorInfo> = reserved(n_tensors)?;
@@ -400,8 +392,7 @@ impl GGUFHeader {
                 dimensions.push(c.u64()?);
             }
             let type_id: u32 = c.u32()?;
-            let element_type: GGMLType = GGMLType::from_id(type_id)
-                .ok_or_else(|| GGUFError::Unsupported(format!("tensor {name}: element type {type_id}")))?;
+            let element_type: GGMLType = GGMLType::from_id(type_id).ok_or_else(|| GGUFError::Unsupported(format!("tensor {name}: element type {type_id}")))?;
             let offset: u64 = c.u64()?;
             // Tensors lie one after another, each from a multiple of the
             // alignment on (ggml's rule): another offset is a damaged one,
@@ -497,11 +488,7 @@ impl GGUFFile {
         Self::open_header(path, limits, &mut HeaderMemory::default())
     }
 
-    pub(crate) fn open_header(
-        path: &Path,
-        limits: GGUFLimits,
-        memory: &mut HeaderMemory,
-    ) -> Result<GGUFFile, GGUFError> {
+    pub(crate) fn open_header(path: &Path, limits: GGUFLimits, memory: &mut HeaderMemory) -> Result<GGUFFile, GGUFError> {
         let file: File = File::open(path).map_err(|e| GGUFError::IO(path.to_path_buf(), e))?;
         let metadata: Metadata = file.metadata().map_err(|e| GGUFError::IO(path.to_path_buf(), e))?;
         let state: FileState = FileState::new(&metadata);
@@ -515,8 +502,8 @@ impl GGUFFile {
         if map.len() as u64 != state.length {
             return Err(GGUFError::Changed(path.to_path_buf()));
         }
-        let header: GGUFHeader = GGUFHeader::parse_header(&map, map.len() as u64, limits, memory)
-            .map_err(|e| GGUFError::File(path.to_path_buf(), Box::new(e)))?;
+        let header: GGUFHeader =
+            GGUFHeader::parse_header(&map, map.len() as u64, limits, memory).map_err(|e| GGUFError::File(path.to_path_buf(), Box::new(e)))?;
         Ok(GGUFFile { path: path.to_path_buf(), state, map, header })
     }
 
@@ -573,16 +560,14 @@ impl GGUFFile {
     /// Panics if `info` describes bytes outside the file, which only an
     /// `info` that is not from this file's header can.
     pub fn tensor_data(&self, info: &GGUFTensorInfo) -> &[u8] {
-        self.try_tensor_data(info)
-            .unwrap_or_else(|| panic!("tensor {} is not a tensor of {}", info.name, self.path.display()))
+        self.try_tensor_data(info).unwrap_or_else(|| panic!("tensor {} is not a tensor of {}", info.name, self.path.display()))
     }
 
     /// Advise the kernel how a tensor will be read. An `info` that is not
     /// inside this file is an error, and no memory is advised.
     pub fn advise(&self, info: &GGUFTensorInfo, advice: memmap2::Advice) -> std::io::Result<()> {
-        let extent: std::ops::Range<usize> = self.extent(info).ok_or_else(|| {
-            std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("tensor {} is outside the file", info.name))
-        })?;
+        let extent: std::ops::Range<usize> =
+            self.extent(info).ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("tensor {} is outside the file", info.name)))?;
         #[cfg(unix)]
         {
             self.map.advise_range(advice, extent.start, extent.len())

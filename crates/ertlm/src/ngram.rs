@@ -147,10 +147,7 @@ impl EngramHash {
             return invalid(format!("{} Engram heads per length", self.heads_per_ngram));
         }
         let heads: usize = self.heads();
-        if self.multipliers.len() != self.modules * self.ngram
-            || self.offsets.len() != self.modules * heads
-            || self.sizes.len() != self.modules * heads
-        {
+        if self.multipliers.len() != self.modules * self.ngram || self.offsets.len() != self.modules * heads || self.sizes.len() != self.modules * heads {
             return invalid("Engram constants of the wrong length".into());
         }
         if self.pad >= self.token_map.len() || self.token_map.iter().any(|t| *t < -1) || self.token_map[self.pad] < 0 {
@@ -171,15 +168,12 @@ impl EngramHash {
         let multipliers: &[u64] = &self.multipliers[module * self.ngram..(module + 1) * self.ngram];
         let offsets: &[u64] = &self.offsets[module * heads..(module + 1) * heads];
         let sizes: &[u64] = &self.sizes[module * heads..(module + 1) * heads];
-        let map = |t: Option<u32>| -> Option<u64> {
-            t.and_then(|t| self.token_map.get(t as usize)).filter(|c| **c >= 0).map(|c| *c as u64)
-        };
+        let map = |t: Option<u32>| -> Option<u64> { t.and_then(|t| self.token_map.get(t as usize)).filter(|c| **c >= 0).map(|c| *c as u64) };
         let pad: u64 = self.token_map[self.pad] as u64;
         let mut blocked: bool = false;
         let mut tokens: Vec<u64> = Vec::with_capacity(self.ngram);
         for back in 0..self.ngram {
-            let t: Option<u32> =
-                if back == 0 { Some(token) } else { previous.len().checked_sub(back).map(|i| previous[i]) };
+            let t: Option<u32> = if back == 0 { Some(token) } else { previous.len().checked_sub(back).map(|i| previous[i]) };
             let c: Option<u64> = map(t);
             blocked = blocked || c.is_none();
             tokens.push(if blocked { pad } else { c.unwrap_or(pad) });

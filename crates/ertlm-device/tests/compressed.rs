@@ -4,9 +4,7 @@
 mod common;
 
 use common::Fixture;
-use ertlm_device::{
-    AttentionShape, AttentionSource, Compression, KVType, KeyGroups, KeyQuery, PagePool, PagedKV, PagedKeys,
-};
+use ertlm_device::{AttentionShape, AttentionSource, Compression, KVType, KeyGroups, KeyQuery, PagePool, PagedKV, PagedKeys};
 
 struct Exact;
 
@@ -28,9 +26,7 @@ impl Exact {
 #[test]
 fn compressed_rows_are_the_means_by_their_scores() {
     Fixture::each(|device| {
-        for (ratio, overlaps, scored, biased) in
-            [(4, true, true, true), (128, false, true, true), (4, false, false, false), (2, false, true, false)]
-        {
+        for (ratio, overlaps, scored, biased) in [(4, true, true, true), (128, false, true, true), (4, false, false, false), (2, false, true, false)] {
             let shape = Compression { ratio, dim: 40, overlaps };
             let (width, blocks) = (shape.width(), 3);
             let rows = shape.rows(blocks);
@@ -94,22 +90,16 @@ fn keys_are_chosen_by_weighted_scores_and_by_groups() {
                         (0..heads)
                             .map(|h| {
                                 let q = &queries[(t * heads + h) * dim..][..dim];
-                                let dot: f64 =
-                                    q.iter().zip(&keys[k * dim..]).map(|(a, b)| f64::from(*a) * f64::from(*b)).sum();
+                                let dot: f64 = q.iter().zip(&keys[k * dim..]).map(|(a, b)| f64::from(*a) * f64::from(*b)).sum();
                                 dot.max(0.0) * f64::from(weights[t * heads + h])
                             })
                             .sum()
                     })
                     .collect();
-                let mut of_groups: Vec<f64> =
-                    scores.chunks(size).map(|c| c.iter().copied().fold(f64::NEG_INFINITY, f64::max)).collect();
+                let mut of_groups: Vec<f64> = scores.chunks(size).map(|c| c.iter().copied().fold(f64::NEG_INFINITY, f64::max)).collect();
                 *of_groups.last_mut().unwrap() += 1e30;
                 let chosen = Exact::best(&of_groups, 6);
-                let restricted: Vec<f64> = scores
-                    .iter()
-                    .enumerate()
-                    .map(|(k, s)| if chosen.contains(&(k / size)) { *s } else { f64::NEG_INFINITY })
-                    .collect();
+                let restricted: Vec<f64> = scores.iter().enumerate().map(|(k, s)| if chosen.contains(&(k / size)) { *s } else { f64::NEG_INFINITY }).collect();
                 let expected = [Exact::best(&scores, top), chosen, Exact::best(&restricted, top)];
                 for ((counts, list), expected) in lists.iter().zip(expected) {
                     let width = list.len() / n;
@@ -148,13 +138,7 @@ fn attention_over_a_window_and_compressed_rows_equals_the_exact_softmax() {
             let mut index = PagedKeys::new(&key_pool, d).unwrap();
             index.append(&some, rows).unwrap();
             let q = up(&queries);
-            let chosen = index
-                .select(
-                    &KeyQuery { queries: &q, weights: None, n, start, heads, per_key: ratio, rows: 1, top: 20 },
-                    KeyGroups::None,
-                )
-                .unwrap()
-                .0;
+            let chosen = index.select(&KeyQuery { queries: &q, weights: None, n, start, heads, per_key: ratio, rows: 1, top: 20 }, KeyGroups::None).unwrap().0;
             let (counts, lists) = chosen.download().unwrap();
             let shape = AttentionShape { n, start, heads, kv_heads: 1, head_dim: d };
             for (selected, sunk) in [(false, true), (true, true), (true, false)] {
@@ -190,8 +174,7 @@ fn attention_over_a_window_and_compressed_rows_equals_the_exact_softmax() {
                         let sink = if sunk { f64::from(sinks[h]).exp() } else { 0.0 };
                         let total: f64 = weights.iter().sum::<f64>() + sink;
                         for i in 0..d {
-                            let expected: f64 =
-                                seen.iter().zip(&weights).map(|(row, w)| row[i] * w).sum::<f64>() / total;
+                            let expected: f64 = seen.iter().zip(&weights).map(|(row, w)| row[i] * w).sum::<f64>() / total;
                             let found = f64::from(got[(t * heads + h) * d + i]);
                             assert!(
                                 (found - expected).abs() < 1e-5,
@@ -204,13 +187,7 @@ fn attention_over_a_window_and_compressed_rows_equals_the_exact_softmax() {
             // What was given up cannot be attended to.
             if recent.kept_from() > 0 {
                 let mut out = device.alloc(n * heads * d * 4).unwrap();
-                let source = AttentionSource {
-                    cache: &mut recent,
-                    per_row: 1,
-                    window: usize::MAX,
-                    selection: None,
-                    tails: false,
-                };
+                let source = AttentionSource { cache: &mut recent, per_row: 1, window: usize::MAX, selection: None, tails: false };
                 assert!(device.attention(&q, false, None, shape, &mut [source], &mut out).is_err());
             }
         }
@@ -244,16 +221,11 @@ fn layer_norms_and_gated_additions_equal_their_definitions() {
         let mut out = up(&hidden);
         device.add_gated(n, [streams, width], &up(&key), &up(&value), &up(&gate), eps, &mut out).unwrap();
         let got = out.download_f32(hidden.len()).unwrap();
-        let rms = |v: &[f32]| {
-            (v.iter().map(|v| f64::from(*v).powi(2)).sum::<f64>() / width as f64 + f64::from(eps)).sqrt().recip()
-        };
+        let rms = |v: &[f32]| (v.iter().map(|v| f64::from(*v).powi(2)).sum::<f64>() / width as f64 + f64::from(eps)).sqrt().recip();
         for row in 0..n * streams {
             let (h, k) = (&hidden[row * width..][..width], &key[row * width..][..width]);
             let weights = &gate[row % streams * width..][..width];
-            let dot: f64 = (0..width).map(|i| f64::from(h[i]) * f64::from(k[i]) * f64::from(weights[i])).sum::<f64>()
-                * rms(h)
-                * rms(k)
-                / (width as f64).sqrt();
+            let dot: f64 = (0..width).map(|i| f64::from(h[i]) * f64::from(k[i]) * f64::from(weights[i])).sum::<f64>() * rms(h) * rms(k) / (width as f64).sqrt();
             let signed = if dot < 0.0 { -1.0 } else { 1.0 } * dot.abs().max(1e-6).sqrt();
             let g = 1.0 / (1.0 + (-signed).exp());
             for i in 0..width {

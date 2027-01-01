@@ -1,30 +1,36 @@
-# cargo-deny: licenses, advisories, bans and sources of every dependency.
-# https://embarkstudios.github.io/cargo-deny/
+# cargo-deny: run by the test-rust-deny job of nercone-dev/workflows' test.yml.
 
 [graph]
+# Every feature, so an optional dependency is checked as well as a default one.
 all-features = true
 
 [advisories]
+# Every RustSec advisory (vulnerabilities, unsound crates, unmaintained crates)
+# fails the job. An advisory that does not apply is ignored here by its ID,
+# with the reason beside it, rather than switched off by kind.
 ignore = []
 
 [licenses]
-allow = [
-    "MIT",
-    "Apache-2.0",
-    "Apache-2.0 WITH LLVM-exception",
-    "BSD-2-Clause",
-    "BSD-3-Clause",
-    "ISC",
-    "Unicode-3.0",
-    "Zlib",
-]
+# The licenses the dependency graph uses today. A dependency under any other
+# license fails the job until it is reviewed and added here.
+allow = ["MIT", "Apache-2.0", "Apache-2.0 WITH LLVM-exception", "BSD-2-Clause", "BSD-3-Clause", "ISC", "Unicode-3.0", "Zlib"]
 confidence-threshold = 0.9
+# Crates that are not published need no license of their own.
+private = { ignore = true }
 
 [bans]
+# Two versions of one crate cost build time, not safety, and are often outside
+# the project's control, so they are reported without failing.
 multiple-versions = "warn"
+# A wildcard version requirement cannot be reproduced or audited.
 wildcards = "deny"
+# Path dependencies between the crates of a workspace that are not published may
+# leave out the version.
+allow-wildcard-paths = true
 
 [sources]
+# Only crates.io: a git or third-party registry dependency would bypass the
+# advisory database and crates.io's immutability.
 unknown-registry = "deny"
 unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]

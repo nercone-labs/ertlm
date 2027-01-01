@@ -49,11 +49,7 @@ impl Wanted {
             // (The kernels do without the matrix units that some have.)
             None if device == "metal" => Ok(Some(Profile::metal(false))),
             Some(("hip", architecture)) => Ok(Some(Profile::hip(architecture)?)),
-            _ => Err(format!(
-                "{}: {device:?} is not one of cpu, metal and hip:ARCHITECTURE (such as hip:gfx1200)",
-                Wanted::DEVICES
-            )
-            .into()),
+            _ => Err(format!("{}: {device:?} is not one of cpu, metal and hip:ARCHITECTURE (such as hip:gfx1200)", Wanted::DEVICES).into()),
         }
     }
 
@@ -65,9 +61,7 @@ impl Wanted {
 
     fn types() -> Fallible<Vec<GGMLType>> {
         let Some(names) = Wanted::listed(Wanted::TYPES)? else { return Ok(Rehearsal::TYPES.to_vec()) };
-        let of_name = |name: &String| {
-            GGMLType::from_name(name).ok_or_else(|| format!("{}: no type {name:?}", Wanted::TYPES).into())
-        };
+        let of_name = |name: &String| GGMLType::from_name(name).ok_or_else(|| format!("{}: no type {name:?}", Wanted::TYPES).into());
         names.iter().map(of_name).collect()
     }
 }
@@ -81,8 +75,7 @@ fn main() -> Fallible<()> {
     for profile in Wanted::profiles()? {
         let (name, mut result) = (profile.info.name.clone(), Ok(()));
         precompiler.record(profile, |driver| {
-            result = Device::with_driver(driver.clone(), &DeviceSettings::default())
-                .and_then(|device| Rehearsal::new(device).run(&types));
+            result = Device::with_driver(driver.clone(), &DeviceSettings::default()).and_then(|device| Rehearsal::new(device).run(&types));
             Ok(())
         })?;
         result.map_err(|error| format!("{name}: {error}"))?;

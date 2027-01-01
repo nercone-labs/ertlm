@@ -153,10 +153,7 @@ fn bad_magic_version_and_endianness_are_refused() {
 fn limits_bound_allocations() {
     let bytes: Vec<u8> = Sample::bytes();
     let limits: GGUFLimits = GGUFLimits { max_array_elements: 2, ..GGUFLimits::default() };
-    assert!(matches!(
-        GGUFHeader::parse(&bytes, bytes.len() as u64, limits),
-        Err(GGUFError::Limit { what: "array length", .. })
-    ));
+    assert!(matches!(GGUFHeader::parse(&bytes, bytes.len() as u64, limits), Err(GGUFError::Limit { what: "array length", .. })));
     // A huge declared count with no data behind it fails without allocating.
     let mut bytes: Vec<u8> = Sample::bytes();
     let len: u64 = bytes.len() as u64;
@@ -255,13 +252,7 @@ fn tensors_without_elements_and_without_dimensions_are_read_as_ggml_reads_them()
 
 #[test]
 fn element_counts_saturate() {
-    let info = ertlm_gguf::GGUFTensorInfo {
-        name: "made by hand".into(),
-        dimensions: vec![u64::MAX, 3, 5],
-        element_type: GGMLType::F32,
-        offset: 0,
-        bytes: 0,
-    };
+    let info = ertlm_gguf::GGUFTensorInfo { name: "made by hand".into(), dimensions: vec![u64::MAX, 3, 5], element_type: GGMLType::F32, offset: 0, bytes: 0 };
     assert_eq!((info.elements(), info.rows()), (u64::MAX, 15));
 }
 
@@ -270,9 +261,7 @@ fn a_shard_under_another_name_is_refused_unless_opened_alone() {
     let directory: std::path::PathBuf = std::env::temp_dir().join(format!("ertlm-gguf-lone-{}", std::process::id()));
     std::fs::create_dir_all(&directory).unwrap();
     let mut w: GGUFWriter = GGUFWriter::new();
-    w.set("general.architecture", GGUFValue::String("test".into()))
-        .set(GGUFSplit::COUNT_KEY, GGUFValue::U16(3))
-        .set(GGUFSplit::NUMBER_KEY, GGUFValue::U16(0));
+    w.set("general.architecture", GGUFValue::String("test".into())).set(GGUFSplit::COUNT_KEY, GGUFValue::U16(3)).set(GGUFSplit::NUMBER_KEY, GGUFValue::U16(0));
     w.tensor("t0", &[1], GGMLType::F32, 1.5f32.to_le_bytes().to_vec()).unwrap();
     let path: std::path::PathBuf = directory.join("renamed.gguf");
     w.write_to(&mut std::fs::File::create(&path).unwrap()).unwrap();
@@ -281,9 +270,7 @@ fn a_shard_under_another_name_is_refused_unless_opened_alone() {
     assert_eq!(GGUFSplit::open_single(&path).unwrap().files().len(), 1);
     // The smallest split has two parts.
     let mut w: GGUFWriter = GGUFWriter::new();
-    w.set("general.architecture", GGUFValue::String("test".into()))
-        .set(GGUFSplit::COUNT_KEY, GGUFValue::U16(2))
-        .set(GGUFSplit::NUMBER_KEY, GGUFValue::U16(1));
+    w.set("general.architecture", GGUFValue::String("test".into())).set(GGUFSplit::COUNT_KEY, GGUFValue::U16(2)).set(GGUFSplit::NUMBER_KEY, GGUFValue::U16(1));
     w.write_to(&mut std::fs::File::create(&path).unwrap()).unwrap();
     assert!(GGUFSplit::open(&path).is_err());
     assert!(GGUFSplit::open_single(&path).is_ok());
@@ -368,9 +355,7 @@ fn all_shards_share_the_header_budget_and_keep_directory_order() {
     match GGUFSplit::open_paths(&paths, one) {
         Err(GGUFError::File(path, cause)) => {
             assert_eq!(path, paths[1]);
-            assert!(
-                matches!(*cause, GGUFError::Limit { what:"header memory", limit, value } if limit==one.max_header_memory && value>limit)
-            );
+            assert!(matches!(*cause, GGUFError::Limit { what:"header memory", limit, value } if limit==one.max_header_memory && value>limit));
         }
         _ => panic!("expected a shared memory limit on the second shard"),
     }

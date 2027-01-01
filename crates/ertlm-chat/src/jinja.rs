@@ -99,11 +99,8 @@ impl Alphabet {
             return Err(ChatError::Invalid("the special tokens are written with too many distinct characters".into()));
         }
         let characters: Vec<char> = characters.iter().copied().collect();
-        let placeholders: HashMap<char, char> = characters
-            .iter()
-            .enumerate()
-            .map(|(i, c)| (*c, char::from_u32(PLACEHOLDER_BASE + i as u32).expect("plane 15 is valid")))
-            .collect();
+        let placeholders: HashMap<char, char> =
+            characters.iter().enumerate().map(|(i, c)| (*c, char::from_u32(PLACEHOLDER_BASE + i as u32).expect("plane 15 is valid"))).collect();
         Ok(Alphabet { placeholders, characters })
     }
 
@@ -144,12 +141,7 @@ struct Escapes<'s> {
 
 impl<'s> Escapes<'s> {
     fn new(format: &'s JinjaFormat) -> Escapes<'s> {
-        Escapes {
-            specials: &format.specials,
-            alphabet: &format.alphabet,
-            originals: format.alphabet.characters.clone(),
-            reserved: HashMap::new(),
-        }
+        Escapes { specials: &format.specials, alphabet: &format.alphabet, originals: format.alphabet.characters.clone(), reserved: HashMap::new() }
     }
 
     fn is_reserved(c: char) -> bool {
@@ -206,8 +198,7 @@ impl<'s> Escapes<'s> {
         let mut out: String = String::with_capacity(text.len());
         let mut rest: &str = text;
         while let Some(c) = rest.chars().next() {
-            let special: usize =
-                self.specials.longest_prefix(rest.as_bytes(), |_| true).map_or(0, |(length, _)| length);
+            let special: usize = self.specials.longest_prefix(rest.as_bytes(), |_| true).map_or(0, |(length, _)| length);
             if special > 0 {
                 for c in rest[..special].chars() {
                     // (Exempt characters inside a special text stay: its
@@ -233,14 +224,10 @@ impl<'s> Escapes<'s> {
         if depth > limits::DEPTH {
             return Err(ChatError::Template("chat data exceeds nesting limit".into()));
         }
-        let text = |escapes: &mut Escapes<'s>, s: &str| -> Result<String, ChatError> {
-            if opaque { escapes.opaque(s) } else { escapes.guarded(s) }
-        };
+        let text = |escapes: &mut Escapes<'s>, s: &str| -> Result<String, ChatError> { if opaque { escapes.opaque(s) } else { escapes.guarded(s) } };
         Ok(match value {
             Value::String(s) => Value::String(text(self, s)?),
-            Value::Array(a) => {
-                Value::Array(a.iter().map(|v| self.escape_at(v, opaque, depth + 1)).collect::<Result<_, _>>()?)
-            }
+            Value::Array(a) => Value::Array(a.iter().map(|v| self.escape_at(v, opaque, depth + 1)).collect::<Result<_, _>>()?),
             Value::Object(o) => {
                 let mut m: Map<String, Value> = Map::new();
                 for (k, v) in o {
@@ -377,9 +364,7 @@ impl PythonJSON {
                 let mut entries: Vec<(&String, &Value)> = o.iter().collect();
                 if self.sort_keys {
                     // (By what a key's placeholders stand for.)
-                    entries.sort_by_cached_key(|(key, _)| {
-                        key.chars().map(|c| self.character(c).unwrap_or(c)).collect::<Vec<char>>()
-                    });
+                    entries.sort_by_cached_key(|(key, _)| key.chars().map(|c| self.character(c).unwrap_or(c)).collect::<Vec<char>>());
                 }
                 out.write_char('{')?;
                 for (i, (k, v)) in entries.into_iter().enumerate() {
@@ -536,11 +521,7 @@ impl JinjaFormat {
         let mut environment: Environment<'static> = Environment::new();
         environment.set_fuel(Some(limits::FUEL));
         environment.set_syntax(
-            minijinja::syntax::SyntaxConfig::builder()
-                .trim_blocks(true)
-                .lstrip_blocks(true)
-                .build()
-                .map_err(|e| ChatError::Template(e.to_string()))?,
+            minijinja::syntax::SyntaxConfig::builder().trim_blocks(true).lstrip_blocks(true).build().map_err(|e| ChatError::Template(e.to_string()))?,
         );
         environment.set_unknown_method_callback(minijinja_contrib::pycompat::unknown_method_callback);
         environment.add_function("raise_exception", |message: String| -> Result<JinjaValue, JinjaError> {
@@ -569,45 +550,29 @@ impl JinjaFormat {
             ));
         }
         let marks: Arc<Alphabet> = Arc::clone(&alphabet);
-        environment.add_filter(
-            "tojson",
-            move |state: &minijinja::State<'_, '_>,
-                  value: JinjaValue,
-                  kwargs: Kwargs|
-                  -> Result<JinjaValue, JinjaError> {
-                // transformers' `tojson(x, ensure_ascii=False, indent=None, separators=None, sort_keys=False)`.
-                let options: PythonJSON = PythonJSON {
-                    indent: kwargs.get::<Option<usize>>("indent")?,
-                    ensure_ascii: kwargs.get::<Option<bool>>("ensure_ascii")?.unwrap_or(false),
-                    separators: limits::separators(state, kwargs.get("separators")?)?,
-                    sort_keys: kwargs.get::<Option<bool>>("sort_keys")?.unwrap_or(false),
-                    alphabet: Some(Arc::clone(&marks)),
-                };
-                kwargs.assert_all_used()?;
-                let json = limits::json(state, &value, 0)?;
-                let available = state.fuel_levels().map_or(limits::OUTPUT, |(_, left)| {
-                    usize::try_from(left.saturating_mul(64)).unwrap_or(usize::MAX).min(limits::OUTPUT)
-                });
-                if options.indent.is_some_and(|spaces| spaces > available) {
-                    return Err(limits::invalid("tojson indentation exceeds the output budget"));
-                }
-                let mut text = limits::Buffer::new(available);
-                options.write(&json, 0, &mut text).map_err(|_| limits::invalid("tojson exceeds its output budget"))?;
-                Ok(JinjaValue::from_safe_string(text.finish()?))
-            },
-        );
+        environment.add_filter("tojson", move |state: &minijinja::State<'_, '_>, value: JinjaValue, kwargs: Kwargs| -> Result<JinjaValue, JinjaError> {
+            // transformers' `tojson(x, ensure_ascii=False, indent=None, separators=None, sort_keys=False)`.
+            let options: PythonJSON = PythonJSON {
+                indent: kwargs.get::<Option<usize>>("indent")?,
+                ensure_ascii: kwargs.get::<Option<bool>>("ensure_ascii")?.unwrap_or(false),
+                separators: limits::separators(state, kwargs.get("separators")?)?,
+                sort_keys: kwargs.get::<Option<bool>>("sort_keys")?.unwrap_or(false),
+                alphabet: Some(Arc::clone(&marks)),
+            };
+            kwargs.assert_all_used()?;
+            let json = limits::json(state, &value, 0)?;
+            let available =
+                state.fuel_levels().map_or(limits::OUTPUT, |(_, left)| usize::try_from(left.saturating_mul(64)).unwrap_or(usize::MAX).min(limits::OUTPUT));
+            if options.indent.is_some_and(|spaces| spaces > available) {
+                return Err(limits::invalid("tojson indentation exceeds the output budget"));
+            }
+            let mut text = limits::Buffer::new(available);
+            options.write(&json, 0, &mut text).map_err(|_| limits::invalid("tojson exceeds its output budget"))?;
+            Ok(JinjaValue::from_safe_string(text.finish()?))
+        });
         let source: String = JinjaFormat::neutral_generation_tags(template);
-        limits::on_deep_stack(|| {
-            environment.add_template_owned(TEMPLATE_NAME, source).map_err(|e| ChatError::Template(e.to_string()))
-        })??;
-        Ok(JinjaFormat {
-            environment,
-            specials: trie,
-            alphabet,
-            knows_developer: template.contains("developer"),
-            bos: bos.to_string(),
-            eos: eos.to_string(),
-        })
+        limits::on_deep_stack(|| environment.add_template_owned(TEMPLATE_NAME, source).map_err(|e| ChatError::Template(e.to_string())))??;
+        Ok(JinjaFormat { environment, specials: trie, alphabet, knows_developer: template.contains("developer"), bos: bos.to_string(), eos: eos.to_string() })
     }
 
     /// `template` with `{% generation %}` and `{% endgeneration %}` (a
@@ -626,10 +591,7 @@ impl JinjaFormat {
         while let Some(start) = rest.find("{%") {
             let Some(len) = rest[start..].find("%}") else { break };
             let tag: &str = &rest[start..start + len + 2];
-            let name: &str = tag
-                .trim_start_matches("{%")
-                .trim_end_matches("%}")
-                .trim_matches(|c: char| c == '-' || c == '+' || c.is_whitespace());
+            let name: &str = tag.trim_start_matches("{%").trim_end_matches("%}").trim_matches(|c: char| c == '-' || c == '+' || c.is_whitespace());
             out.push_str(&rest[..start]);
             match name {
                 "generation" => out.push_str(&tag.replacen(name, "if true", 1)),
@@ -700,16 +662,8 @@ impl JinjaFormat {
     /// Render the prompt of `conversation` as scaffolding and data segments.
     pub fn render(&self, conversation: &Conversation) -> Result<Vec<Segment>, ChatError> {
         let mut escapes: Escapes = Escapes::new(self);
-        let messages: Vec<Value> = conversation
-            .messages
-            .iter()
-            .map(|m: &Message| self.message_json(m, &mut escapes))
-            .collect::<Result<_, _>>()?;
-        let tools: Vec<Value> = conversation
-            .tools
-            .iter()
-            .map(|t| escapes.escape_value(&t.to_openai_json(), false))
-            .collect::<Result<_, _>>()?;
+        let messages: Vec<Value> = conversation.messages.iter().map(|m: &Message| self.message_json(m, &mut escapes)).collect::<Result<_, _>>()?;
+        let tools: Vec<Value> = conversation.tools.iter().map(|t| escapes.escape_value(&t.to_openai_json(), false)).collect::<Result<_, _>>()?;
         let mut context: Map<String, Value> = Map::new();
         for (k, v) in &conversation.extra {
             context.insert(k.clone(), escapes.escape_value(v, false)?);
@@ -822,20 +776,16 @@ mod budget_tests {
         const FUEL: u64 = limits::FUEL + limits::FUEL / 4;
         let render = |names: &[&str], rounds: u64, work: &str| {
             let (open, close) = ("[".repeat(LISTS as usize), "]".repeat(LISTS as usize));
-            let nest: String =
-                names.iter().map(|name| format!("{{% set ns.{name} = {open}ns.{name}{close} %}}")).collect();
-            let mut fmt = format(&format!(
-                "{{% set ns = namespace(a=[], b=[]) %}}{{% for i in range({rounds}) %}}{nest}{{% endfor %}}{work}"
-            ));
+            let nest: String = names.iter().map(|name| format!("{{% set ns.{name} = {open}ns.{name}{close} %}}")).collect();
+            let mut fmt = format(&format!("{{% set ns = namespace(a=[], b=[]) %}}{{% for i in range({rounds}) %}}{nest}{{% endfor %}}{work}"));
             fmt.environment.set_fuel(Some(FUEL));
             fmt.render(&Conversation::default())
         };
         let (one, two): (&[&str], &[&str]) = (&["a"], &["a", "b"]);
         std::thread::scope(|scope| {
-            for (names, work) in [
-                (one, &["{{ ns.a }}", "{{ (ns.a ~ '')|length }}", "{% set key = {ns.a: 1} %}"][..]),
-                (two, &["{{ ns.a == ns.b }}", "{{ ns.a < ns.b }}"][..]),
-            ] {
+            for (names, work) in
+                [(one, &["{{ ns.a }}", "{{ (ns.a ~ '')|length }}", "{% set key = {ns.a: 1} %}"][..]), (two, &["{{ ns.a == ns.b }}", "{{ ns.a < ns.b }}"][..])]
+            {
                 scope.spawn(move || {
                     // The most rounds the fuel pays for.
                     let (mut paid, mut unpaid) = (0, 1 << 17);

@@ -79,4 +79,4 @@ jobs:
     with:
       environment-variables: ERTLM_KERNEL_DEVICES=
       test-codeql: true
-      codeql-languages: rust
+      codeql-languages: actions,rust

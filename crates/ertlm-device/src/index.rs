@@ -35,14 +35,7 @@ impl BlockSelection {
     /// ...: `counts[t]` blocks of `lists[t * width ..]` for token `t`,
     /// ascending, each complete before the token (below
     /// (start + t + 1) / block).
-    pub fn upload(
-        device: &Arc<Device>,
-        counts: &[usize],
-        lists: &[u32],
-        width: usize,
-        block: usize,
-        start: usize,
-    ) -> Result<BlockSelection, DeviceError> {
+    pub fn upload(device: &Arc<Device>, counts: &[usize], lists: &[u32], width: usize, block: usize, start: usize) -> Result<BlockSelection, DeviceError> {
         let n = counts.len();
         if n == 0 || block == 0 || width == 0 || lists.len() != Size::product(&[n, width], "selection")? {
             return Err(DeviceError::argument("selection: sizes"));
@@ -59,15 +52,7 @@ impl BlockSelection {
         }
         let mut words: Vec<u32> = counts.iter().map(|c| Size::index(*c, "count")).collect::<Result<_, _>>()?;
         words.extend_from_slice(lists);
-        Ok(BlockSelection {
-            buffer: device.upload_temporary(&words)?,
-            n,
-            width,
-            block,
-            per_row: 1,
-            start,
-            complete: true,
-        })
+        Ok(BlockSelection { buffer: device.upload_temporary(&words)?, n, width, block, per_row: 1, start, complete: true })
     }
 
     /// The counts and the lists, as [`BlockSelection::upload`] takes them. What
@@ -231,8 +216,7 @@ fn score_blocks(
     let key_values = Group::shared::<f32>(depth * tile);
     let results = Group::shared::<f32>(tile * tile);
     let (row_lane, key_lane) = (me / side, me % side);
-    let sums: Vec<Vec<Place<f32>>> =
-        (0..micro).map(|_| (0..micro).map(|_| Flow::variable(0.0f32.constant())).collect()).collect();
+    let sums: Vec<Vec<Place<f32>>> = (0..micro).map(|_| (0..micro).map(|_| Flow::variable(0.0f32.constant())).collect()).collect();
     if first_key < visible {
         for step in 0..dim.div_ceil(depth) {
             #[unroll]
@@ -241,11 +225,8 @@ fn score_blocks(
                 let (row, column) = (item / depth, item % depth);
                 let at = step * depth + column;
                 let inside = at < dim;
-                query_values[column * tile + row] = if inside && row < rows {
-                    queries[((token + row / heads) * heads_of_token + first_head + row % heads) * dim + at]
-                } else {
-                    0.0
-                };
+                query_values[column * tile + row] =
+                    if inside && row < rows { queries[((token + row / heads) * heads_of_token + first_head + row % heads) * dim + at] } else { 0.0 };
                 let key = first_key + row;
                 key_values[column * tile + row] = if inside && key < visible {
                     let (page, start) = host!(keys.place(key));
@@ -256,8 +237,7 @@ fn score_blocks(
             }
             Group::barrier();
             for column in 0..depth {
-                let ks: Vec<Expr<f32>> =
-                    (0..micro).map(|k| key_values.at(column * tile + key_lane + k * side).get()).collect();
+                let ks: Vec<Expr<f32>> = (0..micro).map(|k| key_values.at(column * tile + key_lane + k * side).get()).collect();
                 #[unroll]
                 for (r, sums) in (0u32..).zip(sums.iter()) {
                     let query = query_values[column * tile + row_lane + r * side];
@@ -285,8 +265,7 @@ fn score_blocks(
             let mut total = 0.0f32;
             #[unroll]
             for h in 0..heads {
-                let weight =
-                    if weighted { weights[(token + t) * heads_of_token + first_head + h] } else { 1.0f32.constant() };
+                let weight = if weighted { weights[(token + t) * heads_of_token + first_head + h] } else { 1.0f32.constant() };
                 total += results[(t * heads + h) * tile + i % tile] * weight;
             }
             let to = (token - first + t) * stride + key;
@@ -312,18 +291,7 @@ fn score_groups(scores: &[f32], stride: u32, position: u32, per_key: u32, size: 
 /// The scores of the keys in the groups listed for each token; negative
 /// infinity for the others.
 #[kernel]
-fn score_listed(
-    scores: &[f32],
-    stride: u32,
-    position: u32,
-    per_key: u32,
-    size: u32,
-    first: u32,
-    listed: &[u32],
-    tokens: u32,
-    width: u32,
-    out: &mut [f32],
-) {
+fn score_listed(scores: &[f32], stride: u32, position: u32, per_key: u32, size: u32, first: u32, listed: &[u32], tokens: u32, width: u32, out: &mut [f32]) {
     let (key, row) = (Global::id().x, Global::id().y);
     let token = first + row;
     let visible = (position + row + 1) / per_key;
@@ -334,8 +302,7 @@ fn score_listed(
             break;
         }
     }
-    out[row * stride + key] =
-        if is_listed && key < visible { scores[row * stride + key] } else { f32::NEG_INFINITY.constant() };
+    out[row * stride + key] = if is_listed && key < visible { scores[row * stride + key] } else { f32::NEG_INFINITY.constant() };
 }
 
 /// Invocations of a workgroup of [`keep_best`], as many as a radix digit has values.
@@ -352,9 +319,7 @@ fn scan(value: Expr<u32>) -> (Expr<u32>, Expr<u32>) {
     Group::barrier();
     let of_part = |i: u32| parts.at(i).get();
     let all = (0..subgroups).fold(0u32.constant(), |sum, i| sum + of_part(i));
-    let lower = (0..subgroups).fold(0u32.constant(), |sum, i| {
-        sum + Language::lt(i.constant(), Subgroup::id()).select::<u32>(of_part(i), 0u32)
-    });
+    let lower = (0..subgroups).fold(0u32.constant(), |sum, i| sum + Language::lt(i.constant(), Subgroup::id()).select::<u32>(of_part(i), 0u32));
     // (The memory may be written again by the next scan of a loop.)
     Group::barrier();
     (lower + before, all)
@@ -408,14 +373,7 @@ fn threshold_of(key: impl Fn(Expr<u32>) -> Expr<u32>, count: u32, need: u32) -> 
 /// Writes the place of each kept key, in order: those above the threshold
 /// and the first `equal` that equal it.
 #[function]
-fn list_kept(
-    key: impl Fn(Expr<u32>) -> Expr<u32>,
-    count: u32,
-    threshold: u32,
-    equal: u32,
-    least: u32,
-    write: impl Fn(Expr<u32>, Expr<u32>),
-) -> u32 {
+fn list_kept(key: impl Fn(Expr<u32>) -> Expr<u32>, count: u32, threshold: u32, equal: u32, least: u32, write: impl Fn(Expr<u32>, Expr<u32>)) -> u32 {
     let mut taken = 0u32;
     let mut equals = 0u32;
     for first in (0..count).step_by(DIGITS) {
@@ -593,11 +551,7 @@ impl PagedKeys {
     /// `sum_h weight_h relu(q_h · key)`, ties going to the earlier key. With
     /// [`KeyGroups::Choose`] also the groups chosen, the one of the token's
     /// newest key always among them.
-    pub fn select(
-        &mut self,
-        q: &KeyQuery<'_>,
-        groups: KeyGroups<'_>,
-    ) -> Result<(BlockSelection, Option<BlockSelection>), DeviceError> {
+    pub fn select(&mut self, q: &KeyQuery<'_>, groups: KeyGroups<'_>) -> Result<(BlockSelection, Option<BlockSelection>), DeviceError> {
         /// Scores held at a time at most.
         const SCORES: usize = 16 << 20;
         const WHAT: &str = "indexer";
@@ -632,9 +586,7 @@ impl PagedKeys {
             KeyGroups::Choose { size: 0, .. } | KeyGroups::Choose { top: 0, .. } | KeyGroups::Among { size: 0, .. } => {
                 return Err(DeviceError::argument("indexer: groups of no keys"));
             }
-            KeyGroups::Choose { size, top } => {
-                (size, Some(new(top, stride.div_ceil(size), q.rows * size, false)?), None)
-            }
+            KeyGroups::Choose { size, top } => (size, Some(new(top, stride.div_ceil(size), q.rows * size, false)?), None),
             KeyGroups::Among { size, groups } => {
                 groups.check(&device, n, q.start, per_key / q.rows)?;
                 if groups.block != q.rows * size {
@@ -704,15 +656,7 @@ impl PagedKeys {
                 let groups = stride.div_ceil(size);
                 let of_groups = device.alloc(count * groups * 4)?;
                 let group_scores = of_groups.typed::<f32>(count * groups)?;
-                let kernel = score_groups(
-                    &row_scores,
-                    index(stride)?,
-                    index(position)?,
-                    index(per_key)?,
-                    index(size)?,
-                    index(groups)?,
-                    &group_scores,
-                );
+                let kernel = score_groups(&row_scores, index(stride)?, index(position)?, index(per_key)?, index(size)?, index(groups)?, &group_scores);
                 device.run(kernel, [index(groups)?, index(count)?].into())?;
                 keep(&group_scores, groups, size, false, chosen)?;
             }
@@ -789,11 +733,7 @@ impl PagedIndexer {
 
     /// A copy that shares the block keys until either writes to them.
     pub fn fork(&self) -> Result<PagedIndexer, DeviceError> {
-        Ok(PagedIndexer {
-            keys: self.keys.fork(),
-            raw: self.raw.as_ref().map(DeviceBuffer::duplicate).transpose()?,
-            ..*self
-        })
+        Ok(PagedIndexer { keys: self.keys.fork(), raw: self.raw.as_ref().map(DeviceBuffer::duplicate).transpose()?, ..*self })
     }
 
     /// Keep the first `len` positions: at least the first position of the
@@ -811,14 +751,7 @@ impl PagedIndexer {
 
     /// Append the raw keys of `n` positions (`n` rows of `dim`) and make the
     /// keys of the blocks they complete.
-    pub fn append(
-        &mut self,
-        raw_keys: &DeviceBuffer,
-        n: usize,
-        norm: &DeviceBuffer,
-        eps: f32,
-        rotation: Rotation<'_>,
-    ) -> Result<(), DeviceError> {
+    pub fn append(&mut self, raw_keys: &DeviceBuffer, n: usize, norm: &DeviceBuffer, eps: f32, rotation: Rotation<'_>) -> Result<(), DeviceError> {
         let pages = &mut self.keys.pages;
         let device = Arc::clone(pages.pool().device());
         let (dim, block) = (self.keys.dim, self.block);
@@ -872,13 +805,7 @@ impl PagedIndexer {
     /// complete block before it (`b < (p + 1) / block`) as
     /// `sum_h relu(q_h · key_b) / sqrt(dim)` and keeps the `top` best, ties
     /// going to the earlier block.
-    pub fn select(
-        &mut self,
-        queries: &DeviceBuffer,
-        n: usize,
-        heads: usize,
-        top: usize,
-    ) -> Result<BlockSelection, DeviceError> {
+    pub fn select(&mut self, queries: &DeviceBuffer, n: usize, heads: usize, top: usize) -> Result<BlockSelection, DeviceError> {
         let start = self.length.checked_sub(n).ok_or_else(|| DeviceError::argument("indexer: selection sizes"))?;
         let (per_key, rows) = (self.block, self.block);
         let query = KeyQuery { queries, weights: None, n, start, heads, per_key, rows, top };

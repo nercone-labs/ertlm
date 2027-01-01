@@ -20,10 +20,7 @@ pub(crate) struct Plan {
 
 impl Plan {
     fn candidate(ty: GGMLType, rows: u64, columns: u64, bytes: u64) -> bool {
-        matches!(ty, GGMLType::Q4_K | GGMLType::Q5_K | GGMLType::Q6_K)
-            && bytes >= (1 << 20)
-            && rows >= 512
-            && columns >= 512
+        matches!(ty, GGMLType::Q4_K | GGMLType::Q5_K | GGMLType::Q6_K) && bytes >= (1 << 20) && rows >= 512 && columns >= 512
     }
 
     pub(crate) fn new<'a>(tensors: impl Iterator<Item = &'a GGUFTensorInfo>, room: usize) -> Self {

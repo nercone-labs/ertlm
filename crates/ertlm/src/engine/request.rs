@@ -124,15 +124,7 @@ impl GenerationRequest {
     pub const MAX_STOP_BYTES: usize = 256;
 
     pub fn new(prompt: Vec<u32>, max_tokens: usize, sampler: SamplerConfig) -> GenerationRequest {
-        GenerationRequest {
-            prompt,
-            max_tokens,
-            sampler,
-            stop: Vec::new(),
-            ignore_end: false,
-            cancel: Arc::new(AtomicBool::new(false)),
-            cache_scope: 0,
-        }
+        GenerationRequest { prompt, max_tokens, sampler, stop: Vec::new(), ignore_end: false, cancel: Arc::new(AtomicBool::new(false)), cache_scope: 0 }
     }
 
     /// Whether every field is in its valid range.
@@ -148,11 +140,7 @@ impl GenerationRequest {
             return Err(format!("at most {} stop texts are allowed", GenerationRequest::MAX_STOPS));
         }
         if let Some(long) = self.stop.iter().find(|s| s.len() > GenerationRequest::MAX_STOP_BYTES) {
-            return Err(format!(
-                "a stop text of {} bytes exceeds {} bytes",
-                long.len(),
-                GenerationRequest::MAX_STOP_BYTES
-            ));
+            return Err(format!("a stop text of {} bytes exceeds {} bytes", long.len(), GenerationRequest::MAX_STOP_BYTES));
         }
         Ok(())
     }
@@ -171,8 +159,7 @@ impl StopMatcher {
     /// a stop text was reached (the text before it is emitted, it is not).
     pub fn push(&mut self, text: &str) -> (String, bool) {
         self.held.push_str(text);
-        let first: Option<(usize, &String)> =
-            self.stops.iter().filter_map(|s| self.held.find(s.as_str()).map(|at| (at, s))).min_by_key(|(at, _)| *at);
+        let first: Option<(usize, &String)> = self.stops.iter().filter_map(|s| self.held.find(s.as_str()).map(|at| (at, s))).min_by_key(|(at, _)| *at);
         if let Some((at, stop)) = first {
             self.matched = Some(stop.clone());
             let out: String = self.held[..at].to_string();

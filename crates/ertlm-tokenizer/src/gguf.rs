@@ -11,20 +11,12 @@ impl TokenizerOptions {
         Ok(match pre {
             // Qwen 3.x tokenizer.json: NFC normaliser, merges always run,
             // added tokens (`<think>`) matched in text.
-            "qwen2" | "qwen35" => {
-                TokenizerOptions { nfc: true, ignore_merges: false, added_tokens_in_text: true, add_bos: false }
-            }
+            "qwen2" | "qwen35" => TokenizerOptions { nfc: true, ignore_merges: false, added_tokens_in_text: true, add_bos: false },
             // Qwen4 tiktoken encoder: no normaliser, whole pieces win, special
             // texts in data stay text.
-            "qwen4" => {
-                TokenizerOptions { nfc: false, ignore_merges: true, added_tokens_in_text: false, add_bos: false }
-            }
-            "deepseek-v3" | "joyai-llm" => {
-                TokenizerOptions { nfc: false, ignore_merges: false, added_tokens_in_text: true, add_bos: true }
-            }
-            "tekken" | "pixtral" | "tekken-num3" => {
-                TokenizerOptions { nfc: false, ignore_merges: true, added_tokens_in_text: false, add_bos: true }
-            }
+            "qwen4" => TokenizerOptions { nfc: false, ignore_merges: true, added_tokens_in_text: false, add_bos: false },
+            "deepseek-v3" | "joyai-llm" => TokenizerOptions { nfc: false, ignore_merges: false, added_tokens_in_text: true, add_bos: true },
+            "tekken" | "pixtral" | "tekken-num3" => TokenizerOptions { nfc: false, ignore_merges: true, added_tokens_in_text: false, add_bos: true },
             other => return Err(TokenizerError::Unsupported(format!("pre-tokenizer {other:?}"))),
         })
     }
@@ -45,19 +37,15 @@ impl Tokenizer {
             model.get(key).and_then(GGUFValue::as_str).ok_or_else(|| TokenizerError::Invalid(format!("missing {key}")))
         };
         let array = |key: &str| -> Result<&GGUFArray, TokenizerError> {
-            model
-                .get(key)
-                .and_then(GGUFValue::as_array)
-                .ok_or_else(|| TokenizerError::Invalid(format!("missing {key}")))
+            model.get(key).and_then(GGUFValue::as_array).ok_or_else(|| TokenizerError::Invalid(format!("missing {key}")))
         };
         let kind: &str = text("tokenizer.ggml.model")?;
         if kind != "gpt2" {
             return Err(TokenizerError::Unsupported(format!("tokenizer model {kind:?} (only byte-level BPE)")));
         }
         let pre_name: &str = text("tokenizer.ggml.pre")?;
-        let tokens: &[String] = array("tokenizer.ggml.tokens")?
-            .as_strings()
-            .ok_or_else(|| TokenizerError::Invalid("tokenizer.ggml.tokens is not strings".into()))?;
+        let tokens: &[String] =
+            array("tokenizer.ggml.tokens")?.as_strings().ok_or_else(|| TokenizerError::Invalid("tokenizer.ggml.tokens is not strings".into()))?;
         let invalid = |key: &str, why: &str| TokenizerError::Invalid(format!("{key} {why}"));
         let kinds: Vec<TokenKind> = match model.get(Tokenizer::KINDS_KEY) {
             Some(value) => value
@@ -71,13 +59,11 @@ impl Tokenizer {
             }
             None => vec![TokenKind::Normal; tokens.len()],
         };
-        let merges: &[String] = array("tokenizer.ggml.merges")?
-            .as_strings()
-            .ok_or_else(|| TokenizerError::Invalid("tokenizer.ggml.merges is not strings".into()))?;
+        let merges: &[String] =
+            array("tokenizer.ggml.merges")?.as_strings().ok_or_else(|| TokenizerError::Invalid("tokenizer.ggml.merges is not strings".into()))?;
         let mut options: TokenizerOptions = TokenizerOptions::for_gguf_pre(pre_name)?;
         if let Some(add) = model.get("tokenizer.ggml.add_bos_token") {
-            options.add_bos =
-                add.as_bool().ok_or_else(|| invalid("tokenizer.ggml.add_bos_token", "is not true or false"))?;
+            options.add_bos = add.as_bool().ok_or_else(|| invalid("tokenizer.ggml.add_bos_token", "is not true or false"))?;
         }
         let pre: PreTokenizer = PreTokenizer::from_gguf_name(pre_name)?;
         let mut tokenizer: Tokenizer = Tokenizer::new(tokens, kinds, merges, pre, options)?;
@@ -85,9 +71,7 @@ impl Tokenizer {
         let id = |key: &str| -> Result<Option<u32>, TokenizerError> {
             let Some(value) = model.get(key) else { return Ok(None) };
             let id: Option<u32> = value.as_u64().and_then(|v: u64| u32::try_from(v).ok());
-            id.filter(|id: &u32| (*id as usize) < size)
-                .map(Some)
-                .ok_or_else(|| invalid(key, &format!("= {value} is not one of the {size} tokens")))
+            id.filter(|id: &u32| (*id as usize) < size).map(Some).ok_or_else(|| invalid(key, &format!("= {value} is not one of the {size} tokens")))
         };
         tokenizer.bos = id("tokenizer.ggml.bos_token_id")?;
         tokenizer.eos = id("tokenizer.ggml.eos_token_id")?;

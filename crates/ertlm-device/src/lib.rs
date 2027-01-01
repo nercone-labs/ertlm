@@ -31,7 +31,5 @@ pub use kv::{KVType, Page, PagePool, PagedKV};
 pub use memory::{DeviceBuffer, DeviceEvent, PinnedBuffer, PinnedSource, Reclaim, Registration, SharedBuffer};
 pub use mibri::{BackendKind, DeviceInfo, DeviceKind, Engine, Engines, MemoryStatus, Precompiled};
 pub use products::Product;
-pub use shapes::{
-    Activation, AttentionShape, DeltaNetShape, ExpertGate, GateActivation, Gating, HeadLayout, NgramShape,
-};
+pub use shapes::{Activation, AttentionShape, DeltaNetShape, ExpertGate, GateActivation, Gating, HeadLayout, NgramShape};
 pub use tensors::{HeadNorm, Rotation, Turn};

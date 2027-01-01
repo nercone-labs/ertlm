@@ -40,14 +40,12 @@ impl PreTokenizer {
     /// Qwen 2 / 2.5 / 3 — `tokenizer.json` of Qwen/Qwen2.5: as
     /// [`PreTokenizer::QWEN35`] without combining marks in words (llama.cpp
     /// keeps the two apart as well).
-    pub const QWEN2: &'static [&'static str] = &[
-        r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+",
-    ];
+    pub const QWEN2: &'static [&'static str] =
+        &[r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"];
 
     /// Qwen 3.5 / 3.6 / 3.8 / 4 — `tokenizer.json` of Qwen/Qwen3.6-27B.
-    pub const QWEN35: &'static [&'static str] = &[
-        r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+",
-    ];
+    pub const QWEN35: &'static [&'static str] =
+        &[r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"];
 
     /// DeepSeek V3 / V4 / V4.1 — `tokenizer.json` of
     /// deepseek-ai/DeepSeek-V4.1-Flash-1214 (llama.cpp names it `joyai-llm`).
@@ -90,12 +88,7 @@ impl PreTokenizer {
     /// A pre-tokenizer from explicit split patterns, applied in order.
     pub fn new(name: &str, patterns: &[&str]) -> Result<PreTokenizer, TokenizerError> {
         let steps: Vec<SplitPattern> = patterns.iter().map(|p| SplitPattern::new(p)).collect::<Result<_, _>>()?;
-        Ok(PreTokenizer {
-            ascii_qwen: patterns == Self::QWEN2 || patterns == Self::QWEN35,
-            name: name.to_string(),
-            steps,
-            right_aligned_numbers: false,
-        })
+        Ok(PreTokenizer { ascii_qwen: patterns == Self::QWEN2 || patterns == Self::QWEN35, name: name.to_string(), steps, right_aligned_numbers: false })
     }
 
     pub fn name(&self) -> &str {
@@ -330,13 +323,10 @@ impl Iterator for SplitMatches<'_, '_> {
             let start: usize = self.start;
             // No match at all after an error.
             self.start = text.len();
-            let regex: Option<(usize, usize)> = SplitMatches::next_of(&mut self.regex_ahead, start, || {
-                Some(pattern.regex.find_from_pos(text, start).ok()?.map(|m| (m.start(), m.end())))
-            })?;
+            let regex: Option<(usize, usize)> =
+                SplitMatches::next_of(&mut self.regex_ahead, start, || Some(pattern.regex.find_from_pos(text, start).ok()?.map(|m| (m.start(), m.end()))))?;
             let space: Option<(usize, usize)> = match pattern.space_tail {
-                true => {
-                    SplitMatches::next_of(&mut self.space_ahead, start, || Some(SplitPattern::space_run(text, start)))?
-                }
+                true => SplitMatches::next_of(&mut self.space_ahead, start, || Some(SplitPattern::space_run(text, start)))?,
                 false => None,
             };
             // The first of the two; where both begin, the regex's, whose
@@ -373,9 +363,7 @@ mod tests {
         let mut slow = PreTokenizer::from_gguf_name("qwen2").unwrap();
         slow.ascii_qwen = false;
         let check = |s: &str| assert_eq!(fast.split(s), slow.split(s), "{s:?}");
-        for s in
-            ["", "'REally We're I'LL he'll JAMES'S I've Won'T 'D", "\r\n\t  abc-+\n\n  89\t\t ", "  's123foo_bar\n"]
-        {
+        for s in ["", "'REally We're I'LL he'll JAMES'S I've Won'T 'D", "\r\n\t  abc-+\n\n  89\t\t ", "  's123foo_bar\n"] {
             check(s);
         }
         let cases = b"aB3'sTRel! \r\n\x0b\t";

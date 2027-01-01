@@ -79,8 +79,7 @@ impl Tool {
             }
         };
         // Schemas can refer to each other in circles: each is read once.
-        let mut schemas: Vec<&Value> =
-            self.parameters.get("properties").and_then(|p| p.get(name)).into_iter().collect();
+        let mut schemas: Vec<&Value> = self.parameters.get("properties").and_then(|p| p.get(name)).into_iter().collect();
         let mut read: usize = 0;
         while let Some(&schema) = schemas.get(read) {
             read += 1;
@@ -156,14 +155,7 @@ pub struct Message {
 
 impl Message {
     pub fn text(role: Role, text: &str) -> Message {
-        Message {
-            role,
-            content: vec![ContentPart::Text(text.to_string())],
-            reasoning: None,
-            tool_calls: Vec::new(),
-            tool_call_id: None,
-            name: None,
-        }
+        Message { role, content: vec![ContentPart::Text(text.to_string())], reasoning: None, tool_calls: Vec::new(), tool_call_id: None, name: None }
     }
 
     /// The text parts joined (images left out).

@@ -5,9 +5,7 @@ mod common;
 use std::sync::Arc;
 
 use common::Fixture;
-use ertlm_device::{
-    AttentionShape, BlockSelection, Device, DeviceBuffer, KVType, PagePool, PagedIndexer, PagedKV, PagedKeys, Rotation,
-};
+use ertlm_device::{AttentionShape, BlockSelection, Device, DeviceBuffer, KVType, PagePool, PagedIndexer, PagedKV, PagedKeys, Rotation};
 
 /// Keys and values as a cache of `kv_type` keeps them: f16, or Q8_0 (an
 /// f16 scale per 32 values and round(x / scale), as ggml quantizes).
@@ -29,16 +27,7 @@ fn stored(values: &[f32], kv_type: KVType) -> Vec<f32> {
 
 /// The attention a token gives `seen` positions, computed directly in f64.
 #[allow(clippy::too_many_arguments)]
-fn exact_attention(
-    query_gate: &[f32],
-    keys: &[f32],
-    values: &[f32],
-    seen: &[usize],
-    width: usize,
-    kv: usize,
-    head_dim: usize,
-    out: &mut [f64],
-) {
+fn exact_attention(query_gate: &[f32], keys: &[f32], values: &[f32], seen: &[usize], width: usize, kv: usize, head_dim: usize, out: &mut [f64]) {
     let scores: Vec<f64> = seen
         .iter()
         .map(|p| {
@@ -50,9 +39,7 @@ fn exact_attention(
     let weights: Vec<f64> = scores.iter().map(|s| (s - max).exp()).collect();
     let total: f64 = weights.iter().sum();
     for (d, o) in out.iter_mut().enumerate() {
-        let v: f64 =
-            seen.iter().zip(&weights).map(|(p, w)| w * values[p * width + kv * head_dim + d] as f64).sum::<f64>()
-                / total;
+        let v: f64 = seen.iter().zip(&weights).map(|(p, w)| w * values[p * width + kv * head_dim + d] as f64).sum::<f64>() / total;
         *o = v / (1.0 + (-(query_gate[head_dim + d] as f64)).exp());
     }
 }
@@ -99,9 +86,7 @@ fn paged_attention_equals_the_exact_softmax() {
                         let floor: usize = if host_pages { usize::MAX / 2 } else { 0 };
                         let pool = PagePool::new(device, kv_type.page_bytes(width, false).unwrap(), floor).unwrap();
                         let mut cache: PagedKV = PagedKV::new(&pool, kv_type, width, false).unwrap();
-                        let rows = |from: usize, to: usize, v: &[f32]| {
-                            device.upload_f32(&v[from * width..to * width]).unwrap()
-                        };
+                        let rows = |from: usize, to: usize, v: &[f32]| device.upload_f32(&v[from * width..to * width]).unwrap();
                         let appended = cache.append(&rows(0, cached, &keys), &rows(0, cached, &values), cached);
                         if host_pages && device.info().unified_memory {
                             // There is no memory but the device's own, which the floor keeps.
@@ -123,9 +108,7 @@ fn paged_attention_equals_the_exact_softmax() {
                             let lists: Vec<Vec<u32>> = (0..n)
                                 .map(|t| {
                                     (0..(cached + t + 1) / block)
-                                        .filter(|b| {
-                                            every > 0 && (b + if every == 20 { t % 7 } else { 0 }) % every.max(1) == 0
-                                        })
+                                        .filter(|b| every > 0 && (b + if every == 20 { t % 7 } else { 0 }) % every.max(1) == 0)
                                         .map(|b| b as u32)
                                         .collect()
                                 })
@@ -134,12 +117,8 @@ fn paged_attention_equals_the_exact_softmax() {
                             {
                                 let selection = selected.then(|| {
                                     let counts: Vec<usize> = lists.iter().map(Vec::len).collect();
-                                    let flat: Vec<u32> = lists
-                                        .iter()
-                                        .flat_map(|l| {
-                                            l.iter().copied().chain(std::iter::repeat(u32::MAX)).take(list_width)
-                                        })
-                                        .collect();
+                                    let flat: Vec<u32> =
+                                        lists.iter().flat_map(|l| l.iter().copied().chain(std::iter::repeat(u32::MAX)).take(list_width)).collect();
                                     BlockSelection::upload(device, &counts, &flat, list_width, block, cached).unwrap()
                                 });
                                 let mut out: DeviceBuffer = device.zeros(n * heads * head_dim * 4).unwrap();
@@ -152,11 +131,7 @@ fn paged_attention_equals_the_exact_softmax() {
                                     let p: usize = cached + t;
                                     let seen: Vec<usize> = if selected {
                                         let tail: usize = (p + 1) / block * block;
-                                        lists[t]
-                                            .iter()
-                                            .flat_map(|b| *b as usize * block..(*b as usize + 1) * block)
-                                            .chain(tail..=p)
-                                            .collect()
+                                        lists[t].iter().flat_map(|b| *b as usize * block..(*b as usize + 1) * block).chain(tail..=p).collect()
                                     } else {
                                         (0..=p).collect()
                                     };
@@ -207,28 +182,13 @@ fn forked_caches_are_independent() {
         let query_gate: Vec<f32> = Fixture::random(heads * 2 * head_dim, 9);
         let mut out: DeviceBuffer = device.zeros(heads * head_dim * 4).unwrap();
         let total: usize = first + more;
-        a.attention(
-            &up(&query_gate),
-            AttentionShape { n: 1, start: total - 1, heads, kv_heads, head_dim },
-            None,
-            &mut out,
-        )
-        .unwrap();
+        a.attention(&up(&query_gate), AttentionShape { n: 1, start: total - 1, heads, kv_heads, head_dim }, None, &mut out).unwrap();
         let got: Vec<f32> = out.download_f32(heads * head_dim).unwrap();
         let (k, v) = (stored(&keys, KVType::F16), stored(&values, KVType::F16));
         let seen: Vec<usize> = (0..total).collect();
         let mut exact: Vec<f64> = vec![0.0; head_dim];
         for h in 0..heads {
-            exact_attention(
-                &query_gate[h * 2 * head_dim..][..2 * head_dim],
-                &k,
-                &v,
-                &seen,
-                width,
-                0,
-                head_dim,
-                &mut exact,
-            );
+            exact_attention(&query_gate[h * 2 * head_dim..][..2 * head_dim], &k, &v, &seen, width, 0, head_dim, &mut exact);
             for d in 0..head_dim {
                 assert!((got[h * head_dim + d] as f64 - exact[d]).abs() < 2e-3, "head {h} dimension {d}");
             }
@@ -278,19 +238,13 @@ fn the_indexer_keeps_the_best_complete_blocks() {
             // The block keys as the header defines them.
             let keys: Vec<Vec<f64>> = (0..positions / block)
                 .map(|b| {
-                    let mean: Vec<f64> = (0..dim)
-                        .map(|d| (0..block).map(|i| raw[(b * block + i) * dim + d] as f64).sum::<f64>() / block as f64)
-                        .collect();
+                    let mean: Vec<f64> = (0..dim).map(|d| (0..block).map(|i| raw[(b * block + i) * dim + d] as f64).sum::<f64>() / block as f64).collect();
                     let scale: f64 = 1.0 / (mean.iter().map(|v| v * v).sum::<f64>() / dim as f64 + eps as f64).sqrt();
                     let mut key: Vec<f64> = mean.iter().zip(&norm).map(|(v, w)| v * scale * *w as f64).collect();
                     for (d, f) in inverse.iter().enumerate() {
                         let angle: f64 = (b * block) as f64 * *f as f64;
                         let (s, c) = (angle.sin() * magnitude as f64, angle.cos() * magnitude as f64);
-                        let (a_at, b_at) = if interleaved {
-                            (offset + 2 * d, offset + 2 * d + 1)
-                        } else {
-                            (offset + d, offset + d + pairs)
-                        };
+                        let (a_at, b_at) = if interleaved { (offset + 2 * d, offset + 2 * d + 1) } else { (offset + d, offset + d + pairs) };
                         let (x, y) = (key[a_at], key[b_at]);
                         key[a_at] = x * c - y * s;
                         key[b_at] = x * s + y * c;
@@ -314,19 +268,13 @@ fn the_indexer_keeps_the_best_complete_blocks() {
                 };
                 let list: Vec<usize> = lists[t * top..][..counts[t]].iter().map(|b| *b as usize).collect();
                 assert_eq!(counts[t], visible.min(top), "heads {heads} token {t}: count");
-                assert!(
-                    list.windows(2).all(|w| w[0] < w[1]) && list.iter().all(|b| *b < visible),
-                    "heads {heads} token {t}: {list:?}"
-                );
+                assert!(list.windows(2).all(|w| w[0] < w[1]) && list.iter().all(|b| *b < visible), "heads {heads} token {t}: {list:?}");
                 if visible > top {
                     let mut all: Vec<f64> = (0..visible).map(score).collect();
                     all.sort_by(|a, b| b.total_cmp(a));
                     let (threshold, spread): (f64, f64) = (all[top - 1], all[0].abs().max(1.0));
                     for b in &list {
-                        assert!(
-                            score(*b) >= threshold - 1e-5 * spread,
-                            "heads {heads} token {t}: block {b} is not among the best"
-                        );
+                        assert!(score(*b) >= threshold - 1e-5 * spread, "heads {heads} token {t}: block {b} is not among the best");
                     }
                 }
             }
@@ -340,9 +288,7 @@ fn the_indexer_keeps_the_best_complete_blocks() {
 fn index_keys(raw: &[f32], dim: usize, block: usize, norm: &[f32], eps: f32) -> Vec<Vec<f64>> {
     (0..raw.len() / dim / block)
         .map(|b| {
-            let mean: Vec<f64> = (0..dim)
-                .map(|d| (0..block).map(|i| raw[(b * block + i) * dim + d] as f64).sum::<f64>() / block as f64)
-                .collect();
+            let mean: Vec<f64> = (0..dim).map(|d| (0..block).map(|i| raw[(b * block + i) * dim + d] as f64).sum::<f64>() / block as f64).collect();
             let scale: f64 = 1.0 / (mean.iter().map(|v| v * v).sum::<f64>() / dim as f64 + eps as f64).sqrt();
             mean.iter().zip(norm).map(|(v, w)| v * scale * *w as f64).collect()
         })
@@ -406,10 +352,7 @@ fn the_indexer_keeps_the_best_blocks_of_long_rows() {
                 all.sort_by(|a, b| b.total_cmp(a));
                 let (threshold, spread): (f64, f64) = (all[top - 1], all[0].abs().max(1.0));
                 for b in &list {
-                    assert!(
-                        score(*b) >= threshold - 1e-5 * spread,
-                        "{positions} positions, token {t}: block {b} is not among the best"
-                    );
+                    assert!(score(*b) >= threshold - 1e-5 * spread, "{positions} positions, token {t}: block {b} is not among the best");
                 }
             }
         }
@@ -493,11 +436,7 @@ fn attention_follows_scores_that_rise_and_fall_steeply() {
                         let g = f64::from(got[(t * heads + h) * head_dim + d]);
                         // (Scores of hundreds are rounded by 2^-11 of
                         // themselves where queries and keys are f16.)
-                        assert!(
-                            (g - exact[d]).abs() < 0.12,
-                            "{n} tokens, steepness {steepness}, token {t} head {h} value {d}: {g} against {}",
-                            exact[d]
-                        );
+                        assert!((g - exact[d]).abs() < 0.12, "{n} tokens, steepness {steepness}, token {t} head {h} value {d}: {g} against {}", exact[d]);
                     }
                 }
             }
@@ -553,9 +492,7 @@ fn attention_over_long_contexts_equals_that_of_fewer_tokens() {
                 // Tokens far from each other have other blocks.
                 let blocks = |t: usize| (0..listed).map(move |i| (i * 4 + (first + t) / 100 % 4) as u32);
                 let lists: Vec<u32> = (0..count).flat_map(blocks).collect();
-                let chosen = (listed > 0).then(|| {
-                    BlockSelection::upload(device, &vec![listed; count], &lists, listed, block, start + first).unwrap()
-                });
+                let chosen = (listed > 0).then(|| BlockSelection::upload(device, &vec![listed; count], &lists, listed, block, start + first).unwrap());
                 let line = heads * 2 * head_dim;
                 let queries = device.upload_f32(&queries[first * line..(first + count) * line]).unwrap();
                 let mut out = device.alloc(count * heads * head_dim * 4).unwrap();
@@ -566,8 +503,7 @@ fn attention_over_long_contexts_equals_that_of_fewer_tokens() {
             let whole = run(0, n);
             // (The first tokens, and the last, which other dispatches take.)
             for (first, count) in [(0, 8), (n - 64, 64)] {
-                let (among, alone) =
-                    (&whole[first * heads * head_dim..][..count * heads * head_dim], run(first, count));
+                let (among, alone) = (&whole[first * heads * head_dim..][..count * heads * head_dim], run(first, count));
                 let most = alone.iter().fold(0.0f32, |most, value| most.max(value.abs()));
                 let apart = among.iter().zip(&alone).fold(0.0f32, |most, (a, b)| most.max((a - b).abs()));
                 // (Sums over so many positions are made of more or fewer parts.)

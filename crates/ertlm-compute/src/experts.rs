@@ -176,9 +176,7 @@ impl Backend {
             let parts = expert.parts();
             Arc::new(ExpertMemory {
                 blocks: std::array::from_fn(|part| Arc::clone(&buffers[part][e].0)),
-                layout: std::array::from_fn(|part| {
-                    Placement::of_file(parts[part], first_of(parts[part]) - buffers[part][e].1)
-                }),
+                layout: std::array::from_fn(|part| Placement::of_file(parts[part], first_of(parts[part]) - buffers[part][e].1)),
             })
         });
         Ok(Some(memory.collect()))
@@ -186,11 +184,7 @@ impl Backend {
 
     /// Every expert of a layer in the model file, where the device can read it in
     /// place and has room to; none of them ever moves.
-    fn experts_in_place(
-        &self,
-        experts: &[ExpertMatrices],
-        room: usize,
-    ) -> Result<Option<Arc<Mutex<ExpertCache>>>, ComputeError> {
+    fn experts_in_place(&self, experts: &[ExpertMatrices], room: usize) -> Result<Option<Arc<Mutex<ExpertCache>>>, ComputeError> {
         let Some(memory) = self.whole_memory(experts, |data, m| self.in_place(data, m, room))? else {
             return Ok(None);
         };
@@ -276,8 +270,7 @@ impl Backend {
             });
         }
         let memory = self.slot_memory(&mut plans)?;
-        let bytes: usize =
-            layers.iter().flatten().flat_map(ExpertMatrices::matrices).map(|m| self.device_bytes(m)).sum();
+        let bytes: usize = layers.iter().flatten().flat_map(ExpertMatrices::matrices).map(|m| self.device_bytes(m)).sum();
         let pins = self.pins(bytes);
         let mut placed: Vec<Experts> = Vec::with_capacity(layers.len());
         for (((layer, cache), plan), memory) in layers.into_iter().zip(in_place).zip(plans).zip(memory) {
@@ -289,13 +282,7 @@ impl Backend {
                     (self.fill_slots(&layer, plan, memory)?, host.unwrap_or_default())
                 }
             };
-            placed.push(Experts {
-                pinned: Arc::new(pinned),
-                matrices: Arc::new(layer),
-                host,
-                cache,
-                prefetch: Mutex::new(None),
-            });
+            placed.push(Experts { pinned: Arc::new(pinned), matrices: Arc::new(layer), host, cache, prefetch: Mutex::new(None) });
         }
         // The experts' memory comes in whole blocks: what is set aside for
         // caches is what placement really left beyond the reserve and the
@@ -305,12 +292,7 @@ impl Backend {
     }
 
     /// The first experts fill the slots until the counts say better.
-    fn fill_slots(
-        &self,
-        layer: &[ExpertMatrices],
-        plan: SlotPlan,
-        memory: Vec<Arc<ExpertMemory>>,
-    ) -> Result<Arc<Mutex<ExpertCache>>, ComputeError> {
+    fn fill_slots(&self, layer: &[ExpertMatrices], plan: SlotPlan, memory: Vec<Arc<ExpertMemory>>) -> Result<Arc<Mutex<ExpertCache>>, ComputeError> {
         let mut slots = Vec::with_capacity(memory.len());
         let mut resident = vec![None; layer.len()];
         for (e, (expert, memory)) in layer.iter().zip(memory).enumerate() {
@@ -322,16 +304,7 @@ impl Backend {
         }
         let SlotPlan { layout, slot_bytes, group, .. } = plan;
         let counts = vec![0.0; layer.len()];
-        let cache = Arc::new(Mutex::new(ExpertCache {
-            slots,
-            resident,
-            counts,
-            calls: 0,
-            layout,
-            slot_bytes,
-            group,
-            ahead: Arc::default(),
-        }));
+        let cache = Arc::new(Mutex::new(ExpertCache { slots, resident, counts, calls: 0, layout, slot_bytes, group, ahead: Arc::default() }));
         self.expert_caches.add(&cache);
         Ok(cache)
     }

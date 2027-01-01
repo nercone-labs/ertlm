@@ -44,9 +44,7 @@ impl AttentionConfig {
         let top_k: usize = Config::dimension(w, "attention.indexer.top_k", 1_048_576)?;
         let eps: f32 = Config::positive_float(w, "attention.layer_norm_epsilon")?;
         if w.usize("attention.value_length")? != dim {
-            return Err(EngineError::Unsupported(
-                "NemoChonk attention requires equal key and value head dimensions".into(),
-            ));
+            return Err(EngineError::Unsupported("NemoChonk attention requires equal key and value head dimensions".into()));
         }
         Ok(AttentionConfig { heads, dim, index_heads, index_dim, top_k, eps })
     }
@@ -63,10 +61,7 @@ impl AttentionConfig {
 
 impl LayerNorm {
     fn load(w: &Weights, b: &Backend, path: &str, width: usize) -> Result<LayerNorm, EngineError> {
-        Ok(LayerNorm {
-            weight: b.tensor(&w.vector(&format!("{path}.weight"), &[width])?)?,
-            bias: b.tensor(&w.vector(&format!("{path}.bias"), &[width])?)?,
-        })
+        Ok(LayerNorm { weight: b.tensor(&w.vector(&format!("{path}.weight"), &[width])?)?, bias: b.tensor(&w.vector(&format!("{path}.bias"), &[width])?)? })
     }
 
     fn run(&self, b: &Backend, x: &mut Tensor, eps: f32) -> Result<(), EngineError> {
@@ -75,13 +70,7 @@ impl LayerNorm {
 }
 
 impl Attention {
-    pub(super) fn load(
-        w: &Weights,
-        b: &Backend,
-        path: &str,
-        h: usize,
-        c: AttentionConfig,
-    ) -> Result<Attention, EngineError> {
+    pub(super) fn load(w: &Weights, b: &Backend, path: &str, h: usize, c: AttentionConfig) -> Result<Attention, EngineError> {
         let q: usize = c.heads * c.dim;
         Ok(Attention {
             c,
@@ -97,21 +86,12 @@ impl Attention {
         })
     }
 
-    pub(super) fn run(
-        &self,
-        b: &Backend,
-        x: &Tensor,
-        n: usize,
-        start: usize,
-        rows: &mut PagedKV,
-        index: &mut PagedKeys,
-    ) -> Result<Tensor, EngineError> {
+    pub(super) fn run(&self, b: &Backend, x: &Tensor, n: usize, start: usize, rows: &mut PagedKV, index: &mut PagedKeys) -> Result<Tensor, EngineError> {
         if rows.len() != start || index.len() != start {
             return Err(EngineError::Invalid("NemoChonk attention cache is out of step".into()));
         }
         let c: AttentionConfig = self.c;
-        let [queries, keys, values, mut index_keys] =
-            Linear::project_many(b, x, n, [&self.q, &self.k, &self.v, &self.index_k])?;
+        let [queries, keys, values, mut index_keys] = Linear::project_many(b, x, n, [&self.q, &self.k, &self.v, &self.index_k])?;
         self.key_norm.run(b, &mut index_keys, c.eps)?;
         b.append_keys(index, &index_keys, n)?;
         let shape = AttentionShape { n, start, heads: c.heads, kv_heads: 1, head_dim: c.dim };

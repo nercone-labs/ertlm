@@ -30,13 +30,7 @@ impl GGUFWriter {
 
     /// Add a tensor. `dimensions` is innermost first; `data` must hold exactly
     /// the tensor's bytes.
-    pub fn tensor(
-        &mut self,
-        name: &str,
-        dimensions: &[u64],
-        element_type: GGMLType,
-        data: Vec<u8>,
-    ) -> Result<&mut GGUFWriter, GGUFError> {
+    pub fn tensor(&mut self, name: &str, dimensions: &[u64], element_type: GGMLType, data: Vec<u8>) -> Result<&mut GGUFWriter, GGUFError> {
         // (A reader takes a tensor without dimensions as one element, as
         // ggml does; nothing writes one.)
         if dimensions.is_empty() || dimensions.len() > GGUFLimits::default().max_dimensions as usize {
@@ -55,9 +49,7 @@ impl GGUFWriter {
 
     pub fn write_to(&self, out: &mut dyn Write) -> Result<(), GGUFError> {
         let io = |e: std::io::Error| GGUFError::IO("<writer>".into(), e);
-        let alignment: u64 = GGUFHeader::checked_alignment(
-            self.metadata.iter().find(|(k, _)| k == "general.alignment").map(|(_, value)| value),
-        )?;
+        let alignment: u64 = GGUFHeader::checked_alignment(self.metadata.iter().find(|(k, _)| k == "general.alignment").map(|(_, value)| value))?;
         let mut header: Vec<u8> = Vec::new();
         header.extend_from_slice(&GGUFHeader::MAGIC);
         header.extend_from_slice(&3u32.to_le_bytes());

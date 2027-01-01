@@ -48,15 +48,10 @@ impl Anthropic {
                 for (i, block) in blocks.iter().enumerate() {
                     match block.get("type").and_then(Value::as_str) {
                         Some("text") => out.push_str(
-                            block
-                                .get("text")
-                                .and_then(Value::as_str)
-                                .ok_or_else(|| APIError::invalid(format!("{what}[{i}].text must be a string")))?,
+                            block.get("text").and_then(Value::as_str).ok_or_else(|| APIError::invalid(format!("{what}[{i}].text must be a string")))?,
                         ),
                         Some(other) => {
-                            return Err(APIError::invalid(format!(
-                                "{what}: blocks of type {other:?} are not supported here"
-                            )));
+                            return Err(APIError::invalid(format!("{what}: blocks of type {other:?} are not supported here")));
                         }
                         None => return Err(APIError::invalid(format!("{what}: a block needs a type"))),
                     }
@@ -117,17 +112,11 @@ impl Anthropic {
             let at: String = format!("{what}.content[{k}]");
             match block.get("type").and_then(Value::as_str) {
                 Some("text") => message.content.push(ContentPart::Text(
-                    block
-                        .get("text")
-                        .and_then(Value::as_str)
-                        .ok_or_else(|| APIError::invalid(format!("{at} needs text")))?
-                        .to_string(),
+                    block.get("text").and_then(Value::as_str).ok_or_else(|| APIError::invalid(format!("{at} needs text")))?.to_string(),
                 )),
                 Some("thinking") if role == Role::Assistant => {
-                    let thinking: &str = block
-                        .get("thinking")
-                        .and_then(Value::as_str)
-                        .ok_or_else(|| APIError::invalid(format!("{at}.thinking must be a string")))?;
+                    let thinking: &str =
+                        block.get("thinking").and_then(Value::as_str).ok_or_else(|| APIError::invalid(format!("{at}.thinking must be a string")))?;
                     message.reasoning.get_or_insert_with(String::new).push_str(thinking);
                 }
                 Some("redacted_thinking") => {}
@@ -139,11 +128,7 @@ impl Anthropic {
                     };
                     message.tool_calls.push(ToolCall {
                         id: block.get("id").and_then(Value::as_str).unwrap_or_default().to_string(),
-                        name: block
-                            .get("name")
-                            .and_then(Value::as_str)
-                            .ok_or_else(|| APIError::invalid(format!("{at} needs a name")))?
-                            .to_string(),
+                        name: block.get("name").and_then(Value::as_str).ok_or_else(|| APIError::invalid(format!("{at} needs a name")))?.to_string(),
                         arguments: input,
                     });
                 }
@@ -175,8 +160,7 @@ impl Anthropic {
         if let Some(system) = p.get("system") {
             messages.push(Message::text(Role::System, &Anthropic::text(system, "system")?));
         }
-        for (i, m) in p.array("messages")?.ok_or_else(|| APIError::invalid("messages is required"))?.iter().enumerate()
-        {
+        for (i, m) in p.array("messages")?.ok_or_else(|| APIError::invalid("messages is required"))?.iter().enumerate() {
             Anthropic::messages(m, i, &mut messages)?;
         }
         // An answer that is begun would have to be continued. Newer models of Anthropic refuse
@@ -198,16 +182,9 @@ impl Anthropic {
                 return Err(APIError::invalid(format!("tools[{i}]: tools of type {kind:?} are not supported")));
             }
             tools.push(Tool {
-                name: tool
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| APIError::invalid(format!("tools[{i}] needs a name")))?
-                    .to_string(),
+                name: tool.get("name").and_then(Value::as_str).ok_or_else(|| APIError::invalid(format!("tools[{i}] needs a name")))?.to_string(),
                 description: tool.get("description").and_then(Value::as_str).map(str::to_string),
-                parameters: tool
-                    .get("input_schema")
-                    .cloned()
-                    .unwrap_or_else(|| json!({"type": "object", "properties": {}})),
+                parameters: tool.get("input_schema").cloned().unwrap_or_else(|| json!({"type": "object", "properties": {}})),
             });
         }
         if let Some(choice) = p.object("tool_choice")? {
@@ -231,15 +208,7 @@ impl Anthropic {
                 other => return Err(APIError::invalid(format!("unknown thinking type {other:?}"))),
             },
         };
-        Ok(Conversation {
-            messages,
-            tools,
-            thinking,
-            reasoning_effort: None,
-            preserve_thinking: None,
-            add_generation_prompt: true,
-            extra: Map::new(),
-        })
+        Ok(Conversation { messages, tools, thinking, reasoning_effort: None, preserve_thinking: None, add_generation_prompt: true, extra: Map::new() })
     }
 
     pub fn request(body: &Map<String, Value>, sampler: &SamplerConfig) -> Result<AnthropicRequest, APIError> {
@@ -371,18 +340,14 @@ impl AnthropicStream {
                 Block::Thinking => json!({"type": "thinking", "thinking": "", "signature": ""}),
                 Block::Text => json!({"type": "text", "text": ""}),
             };
-            out.push_str(&AnthropicStream::frame(
-                json!({"type": "content_block_start", "index": self.index, "content_block": start}),
-            ));
+            out.push_str(&AnthropicStream::frame(json!({"type": "content_block_start", "index": self.index, "content_block": start})));
             self.open = Some(block);
         }
         let delta: Value = match block {
             Block::Thinking => json!({"type": "thinking_delta", "thinking": text}),
             Block::Text => json!({"type": "text_delta", "text": text}),
         };
-        out.push_str(&AnthropicStream::frame(
-            json!({"type": "content_block_delta", "index": self.index, "delta": delta}),
-        ));
+        out.push_str(&AnthropicStream::frame(json!({"type": "content_block_delta", "index": self.index, "delta": delta})));
         out
     }
 }

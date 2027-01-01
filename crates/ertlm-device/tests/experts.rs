@@ -3,9 +3,7 @@
 mod common;
 
 use common::Fixture;
-use ertlm_device::{
-    DeviceBuffer, DeviceRoutes, ExpertGate, ExpertJob, ExpertLists, ExpertRouting, ExpertShape, ExpertWeights, Gating,
-};
+use ertlm_device::{DeviceBuffer, DeviceRoutes, ExpertGate, ExpertJob, ExpertLists, ExpertRouting, ExpertShape, ExpertWeights, Gating};
 use ertlm_quant::GGMLType;
 
 #[test]
@@ -25,16 +23,8 @@ fn expert_views_reject_unaligned_offsets_before_launch() {
                 for i in 0..3 {
                     let mut offsets = [0; 3];
                     offsets[i] = if ty == GGMLType::Q8_0 { 1 } else { 8 };
-                    let job = ExpertJob {
-                        weights: ExpertWeights { gate: &w, up: &w, down: &w, offsets },
-                        rows: &rows,
-                        targets: &rows,
-                    };
-                    assert!(
-                        device
-                            .moe_experts(shape, &[job], &x, n, ExpertGate::SwiGLU { limit: None }, &mut y, n)
-                            .is_err()
-                    );
+                    let job = ExpertJob { weights: ExpertWeights { gate: &w, up: &w, down: &w, offsets }, rows: &rows, targets: &rows };
+                    assert!(device.moe_experts(shape, &[job], &x, n, ExpertGate::SwiGLU { limit: None }, &mut y, n).is_err());
                 }
             }
         }
@@ -135,8 +125,7 @@ fn experts_from_gpu_lists_equal_experts_from_host_lists() {
                 ]
             })
             .collect();
-        let weights: Vec<ExpertWeights<'_>> =
-            stored.iter().map(|[g, u, d]| ExpertWeights { gate: g, up: u, down: d, offsets: [0, 0, 0] }).collect();
+        let weights: Vec<ExpertWeights<'_>> = stored.iter().map(|[g, u, d]| ExpertWeights { gate: g, up: u, down: d, offsets: [0, 0, 0] }).collect();
         let logits: Vec<f32> = Fixture::random(n * experts, 51).iter().map(|v| v * 4.0).collect();
         let x: Vec<f32> = Fixture::random(n * hidden, 52);
         let (lb, xb) = (device.upload_f32(&logits).unwrap(), device.upload_f32(&x).unwrap());
@@ -153,9 +142,7 @@ fn experts_from_gpu_lists_equal_experts_from_host_lists() {
         let routes: DeviceRoutes = device.moe_route(&lb, n, &rule, None).unwrap();
         let lists: ExpertLists = device.expert_lists(&routes).unwrap();
         let mut from_gpu: DeviceBuffer = device.zeros(n * k * hidden * 4).unwrap();
-        device
-            .moe_experts_listed(shape, &weights, &lists, &xb, ExpertGate::SwiGLU { limit: None }, &mut from_gpu, n * k)
-            .unwrap();
+        device.moe_experts_listed(shape, &weights, &lists, &xb, ExpertGate::SwiGLU { limit: None }, &mut from_gpu, n * k).unwrap();
         let ids: Vec<usize> = routes.ids().download_f32(n * k).unwrap().iter().map(|v| v.to_bits() as usize).collect();
         let mut per_expert: Vec<(Vec<usize>, Vec<usize>)> = vec![(Vec::new(), Vec::new()); experts];
         for (slot, e) in ids.iter().enumerate() {
@@ -166,11 +153,7 @@ fn experts_from_gpu_lists_equal_experts_from_host_lists() {
             .iter()
             .zip(&stored)
             .filter(|((rows, _), _)| !rows.is_empty())
-            .map(|((rows, targets), [g, u, d])| ExpertJob {
-                weights: ExpertWeights { gate: g, up: u, down: d, offsets: [0, 0, 0] },
-                rows,
-                targets,
-            })
+            .map(|((rows, targets), [g, u, d])| ExpertJob { weights: ExpertWeights { gate: g, up: u, down: d, offsets: [0, 0, 0] }, rows, targets })
             .collect();
         let mut from_host: DeviceBuffer = device.zeros(n * k * hidden * 4).unwrap();
         device.moe_experts(shape, &jobs, &xb, n, ExpertGate::SwiGLU { limit: None }, &mut from_host, n * k).unwrap();
@@ -206,15 +189,10 @@ fn routed_experts_equal_the_exact_swiglu() {
             out
         };
         let shape = ExpertShape { hidden, ff, gate_type: GGMLType::Q8_0, down_type: GGMLType::Q8_0 };
-        let blocks: Vec<[Vec<u8>; 3]> = (0..experts as u64)
-            .map(|e| [q8(ff, hidden, 200 + 3 * e), q8(ff, hidden, 201 + 3 * e), q8(hidden, ff, 202 + 3 * e)])
-            .collect();
-        let stored: Vec<[DeviceBuffer; 3]> =
-            blocks.iter().map(|b| [0, 1, 2].map(|i| device.upload(&b[i]).unwrap())).collect();
-        let exact: Vec<[Vec<f32>; 3]> = blocks
-            .iter()
-            .map(|[g, u, d]| [values(g, ff, hidden), values(u, ff, hidden), values(d, hidden, ff)])
-            .collect();
+        let blocks: Vec<[Vec<u8>; 3]> =
+            (0..experts as u64).map(|e| [q8(ff, hidden, 200 + 3 * e), q8(ff, hidden, 201 + 3 * e), q8(hidden, ff, 202 + 3 * e)]).collect();
+        let stored: Vec<[DeviceBuffer; 3]> = blocks.iter().map(|b| [0, 1, 2].map(|i| device.upload(&b[i]).unwrap())).collect();
+        let exact: Vec<[Vec<f32>; 3]> = blocks.iter().map(|[g, u, d]| [values(g, ff, hidden), values(u, ff, hidden), values(d, hidden, ff)]).collect();
         let x: Vec<f32> = Fixture::random(n * hidden, 61);
         // Token t's slots j < k go to experts (t + j) % experts.
         let mut per_expert: Vec<(Vec<usize>, Vec<usize>)> = vec![(Vec::new(), Vec::new()); experts];
@@ -228,17 +206,11 @@ fn routed_experts_equal_the_exact_swiglu() {
         let jobs: Vec<ExpertJob<'_>> = per_expert
             .iter()
             .zip(&stored)
-            .map(|((rows, targets), [g, u, d])| ExpertJob {
-                weights: ExpertWeights { gate: g, up: u, down: d, offsets: [0, 0, 0] },
-                rows,
-                targets,
-            })
+            .map(|((rows, targets), [g, u, d])| ExpertJob { weights: ExpertWeights { gate: g, up: u, down: d, offsets: [0, 0, 0] }, rows, targets })
             .collect();
         let xb: DeviceBuffer = device.upload_f32(&x).unwrap();
         // The steps of 8-bit rounding of a row's blocks of 32.
-        let steps = |row: &[f64]| -> Vec<f64> {
-            row.chunks(32).map(|b| b.iter().fold(0.0f64, |m, v| m.max(v.abs())) / 254.0).collect()
-        };
+        let steps = |row: &[f64]| -> Vec<f64> { row.chunks(32).map(|b| b.iter().fold(0.0f64, |m, v| m.max(v.abs())) / 254.0).collect() };
         let silu = |g: f64| g / (1.0 + (-g).exp());
         let swiglu = |limit| ExpertGate::SwiGLU { limit };
         for gate in [swiglu(None), swiglu(Some(1.0f32)), ExpertGate::ClampedSquare] {
@@ -258,11 +230,7 @@ fn routed_experts_equal_the_exact_swiglu() {
                             let row: &[f32] = &w[r * hidden..(r + 1) * hidden];
                             let value: f64 = row.iter().zip(&xt).map(|(a, b)| *a as f64 * b).sum();
                             let magnitude: f64 = row.iter().zip(&xt).map(|(a, b)| (*a as f64 * b).abs()).sum();
-                            let rounding: f64 = row
-                                .chunks(32)
-                                .zip(&x_steps)
-                                .map(|(b, s)| s * b.iter().map(|v| v.abs() as f64).sum::<f64>())
-                                .sum();
+                            let rounding: f64 = row.chunks(32).zip(&x_steps).map(|(b, s)| s * b.iter().map(|v| v.abs() as f64).sum::<f64>()).sum();
                             (value, rounding + 1e-4 * magnitude + 1e-6)
                         };
                         let ((g, eg), (u, eu)) = (product(wg), product(wu));
@@ -293,18 +261,10 @@ fn routed_experts_equal_the_exact_swiglu() {
                         let row: &[f32] = &wd[i * ff..(i + 1) * ff];
                         let value: f64 = row.iter().zip(&h).map(|(a, b)| *a as f64 * b).sum();
                         let magnitude: f64 = row.iter().zip(&h).map(|(a, b)| (*a as f64 * b).abs()).sum();
-                        let bound: f64 = row
-                            .iter()
-                            .enumerate()
-                            .map(|(c, a)| (*a as f64).abs() * (dh[c] + h_steps[c / 32]))
-                            .sum::<f64>()
-                            + 1e-4 * magnitude
-                            + 1e-6;
+                        let bound: f64 =
+                            row.iter().enumerate().map(|(c, a)| (*a as f64).abs() * (dh[c] + h_steps[c / 32])).sum::<f64>() + 1e-4 * magnitude + 1e-6;
                         let g: f64 = got[(t * k + j) * hidden + i] as f64;
-                        assert!(
-                            (g - value).abs() <= bound,
-                            "{gate:?} t={t} slot {j} row {i}: {g} vs {value} (bound {bound})"
-                        );
+                        assert!((g - value).abs() <= bound, "{gate:?} t={t} slot {j} row {i}: {g} vs {value} (bound {bound})");
                     }
                 }
             }
@@ -320,8 +280,7 @@ fn experts_of_many_tokens_equal_those_of_fewer() {
         // (Each of the two dispatches is more than one may be, not only the first.)
         let (n, hidden, ff): (usize, usize, usize) = (9216, 4096, 4096);
         let shape = ExpertShape { hidden, ff, gate_type: GGMLType::Q8_0, down_type: GGMLType::Q8_0 };
-        let block =
-            |i: usize| (0x1C00u16).to_le_bytes().into_iter().chain((0..32).map(move |j| (i * 37 + j * 101) as u8));
+        let block = |i: usize| (0x1C00u16).to_le_bytes().into_iter().chain((0..32).map(move |j| (i * 37 + j * 101) as u8));
         let matrices: Vec<u8> = (0..3 * ff * hidden / 32).flat_map(|i| block(i + i / 4099)).collect();
         let bytes = matrices.len() / 3;
         let matrices = device.upload(&matrices).unwrap();
@@ -378,9 +337,7 @@ fn mixed_expert_rows_keep_route_order_and_reject_short_tables() {
             assert!(device.moe_combine_rows(&slots, &weights, &short, shared, n, k, width, &mut output).is_err());
             assert!(device.moe_combine_rows(&slots, &weights, &host[..7], shared, n, k, width, &mut output).is_err());
             assert!(device.moe_combine_rows(&slots, &weights[..7], &host, shared, n, k, width, &mut output).is_err());
-            assert!(
-                device.moe_combine_rows(&slots, &weights, &host, shared, usize::MAX, 2, width, &mut output).is_err()
-            );
+            assert!(device.moe_combine_rows(&slots, &weights, &host, shared, usize::MAX, 2, width, &mut output).is_err());
             assert!(device.moe_combine_rows(&w, &weights, &host, shared, n, k, width, &mut output).is_err());
             let mut short_output = device.zeros((n * width - 1) * 4).unwrap();
             assert!(device.moe_combine_rows(&slots, &weights, &host, shared, n, k, width, &mut short_output).is_err());

@@ -25,8 +25,7 @@ impl Fixture {
         let mut at: usize = 0;
         while at < data.len() {
             let element_type: GGMLType = GGMLType::from_id(word(at)).unwrap();
-            let (n_blocks, block_bytes, n_elements) =
-                (word(at + 4) as usize, word(at + 8) as usize, word(at + 12) as usize);
+            let (n_blocks, block_bytes, n_elements) = (word(at + 4) as usize, word(at + 8) as usize, word(at + 12) as usize);
             at += 16;
             out.push(Fixture { element_type, blocks: data[at..at + n_blocks * block_bytes].to_vec(), count: n_blocks });
             at += n_blocks * block_bytes + n_elements * 4;

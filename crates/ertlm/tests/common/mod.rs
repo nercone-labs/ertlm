@@ -18,10 +18,7 @@ impl Devices {
     pub fn all() -> Vec<DeviceInfo> {
         let processor = Device::processor().expect("the processor");
         let gpu = Device::list().into_iter().find(|info| info.backend != processor.backend);
-        assert!(
-            std::env::var_os("ERTLM_REQUIRE_GPU").is_none() || gpu.is_some(),
-            "a GPU was required but none was found"
-        );
+        assert!(std::env::var_os("ERTLM_REQUIRE_GPU").is_none() || gpu.is_some(), "a GPU was required but none was found");
         gpu.into_iter().chain([processor]).collect()
     }
 

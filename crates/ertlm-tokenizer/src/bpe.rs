@@ -141,13 +141,7 @@ impl Tokenizer {
 
     /// Build a tokenizer from a vocabulary (byte-level token texts as in
     /// GGUF/`tokenizer.json`), token kinds and merges (`"left right"`).
-    pub fn new(
-        texts: &[String],
-        kinds: Vec<TokenKind>,
-        merges: &[String],
-        pre: PreTokenizer,
-        options: TokenizerOptions,
-    ) -> Result<Tokenizer, TokenizerError> {
+    pub fn new(texts: &[String], kinds: Vec<TokenKind>, merges: &[String], pre: PreTokenizer, options: TokenizerOptions) -> Result<Tokenizer, TokenizerError> {
         if texts.len() != kinds.len() {
             return Err(TokenizerError::Invalid("token and token-type counts differ".into()));
         }
@@ -173,9 +167,7 @@ impl Tokenizer {
         }
         let mut byte_tokens: [u32; 256] = [u32::MAX; 256];
         for (b, slot) in byte_tokens.iter_mut().enumerate() {
-            *slot = *by_bytes
-                .get(&vec![b as u8])
-                .ok_or_else(|| TokenizerError::Invalid(format!("no token for byte {b:#04x}")))?;
+            *slot = *by_bytes.get(&vec![b as u8]).ok_or_else(|| TokenizerError::Invalid(format!("no token for byte {b:#04x}")))?;
         }
         if merges.len() > u32::MAX as usize {
             return Err(TokenizerError::Invalid("too many merge rules".into()));
@@ -183,9 +175,7 @@ impl Tokenizer {
         let mut merge_map = HashMap::with_capacity(merges.len());
         let mut byte_pairs = vec![Merge::NONE; 256 * 256];
         for (rank, merge) in merges.iter().enumerate() {
-            let (left, right) = merge
-                .split_once(' ')
-                .ok_or_else(|| TokenizerError::Invalid(format!("merge {merge:?} has no space")))?;
+            let (left, right) = merge.split_once(' ').ok_or_else(|| TokenizerError::Invalid(format!("merge {merge:?} has no space")))?;
             let lookup = |t: &str| -> Option<u32> { by_bytes.get(&ByteLevel::decode(t, &char_to_byte)?).copied() };
             let (Some(l), Some(r)) = (lookup(left), lookup(right)) else {
                 return Err(TokenizerError::Invalid(format!("merge {merge:?} names an unknown token")));
@@ -203,9 +193,7 @@ impl Tokenizer {
             }
         }
         // (The search for them keeps a node for each byte.)
-        if specials.keys().any(|text| text.len() > Tokenizer::MAX_SPECIAL)
-            || specials.keys().map(String::len).sum::<usize>() > Tokenizer::MAX_SPECIALS
-        {
+        if specials.keys().any(|text| text.len() > Tokenizer::MAX_SPECIAL) || specials.keys().map(String::len).sum::<usize>() > Tokenizer::MAX_SPECIALS {
             return Err(TokenizerError::Invalid(format!(
                 "special tokens of more than {} bytes, or {} together",
                 Tokenizer::MAX_SPECIAL,
@@ -358,8 +346,7 @@ impl Tokenizer {
         let match_specials: bool = all_specials || self.options.added_tokens_in_text;
         let mut rest: &str = text;
         while !rest.is_empty() {
-            let found: Option<(usize, usize, u32)> =
-                if match_specials { self.find_special(rest, all_specials) } else { None };
+            let found: Option<(usize, usize, u32)> = if match_specials { self.find_special(rest, all_specials) } else { None };
             match found {
                 Some((at, length, id)) => {
                     self.encode_plain(&rest[..at], out, limit)?;
@@ -392,10 +379,7 @@ impl Tokenizer {
             return None;
         }
         let normalized: String;
-        let text = if self.options.nfc
-            && !text.is_ascii()
-            && unicode_normalization::is_nfc_quick(text.chars()) != unicode_normalization::IsNormalized::Yes
-        {
+        let text = if self.options.nfc && !text.is_ascii() && unicode_normalization::is_nfc_quick(text.chars()) != unicode_normalization::IsNormalized::Yes {
             normalized = text.nfc().collect();
             normalized.as_str()
         } else {

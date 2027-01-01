@@ -5,9 +5,7 @@ use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use ertlm_device::{
-    Device, DeviceBuffer, DeviceEvent, MemoryStatus, PinnedBuffer, PinnedSource, Product, Registration, SharedBuffer,
-};
+use ertlm_device::{Device, DeviceBuffer, DeviceEvent, MemoryStatus, PinnedBuffer, PinnedSource, Product, Registration, SharedBuffer};
 use ertlm_quant::GGMLType;
 
 use crate::backend::{Backend, Tensor};
@@ -199,12 +197,7 @@ impl Backend {
     }
 
     /// Write `m`, as [`Backend::place`] says, to its place in `buffer`.
-    pub(crate) fn write_matrix(
-        &self,
-        buffer: &DeviceBuffer,
-        place: &Placement,
-        m: &Matrix,
-    ) -> Result<(), ComputeError> {
+    pub(crate) fn write_matrix(&self, buffer: &DeviceBuffer, place: &Placement, m: &Matrix) -> Result<(), ComputeError> {
         if !self.compacts(m) {
             return Ok(buffer.write_bytes_at(place.offset, m.bytes())?);
         }
@@ -271,8 +264,7 @@ impl Backend {
         self.options.pin_experts.unwrap_or_else(|| {
             let bytes = self.pinned.load(Ordering::Relaxed).saturating_add(bytes);
             let total = MemoryStatus::of_host().and_then(|status| usize::try_from(status.total).ok());
-            cfg!(not(target_vendor = "apple"))
-                && total.is_some_and(|total| total.saturating_sub(bytes) >= Backend::UNPINNED_RAM.max(total / 4))
+            cfg!(not(target_vendor = "apple")) && total.is_some_and(|total| total.saturating_sub(bytes) >= Backend::UNPINNED_RAM.max(total / 4))
         })
     }
 
@@ -330,33 +322,17 @@ impl Backend {
 
     /// The products of some rows of a matrix: values `first ..` of output
     /// rows of `rows` values.
-    fn device_rows(
-        &self,
-        d: &DeviceMatrix,
-        x: &Tensor,
-        n: usize,
-        first: usize,
-        rows: usize,
-        out: &mut Tensor,
-    ) -> Result<(), ComputeError> {
+    fn device_rows(&self, d: &DeviceMatrix, x: &Tensor, n: usize, first: usize, rows: usize, out: &mut Tensor) -> Result<(), ComputeError> {
         let place = &d.place;
         let product = Product { out_at: first, out_row: rows, ..Product::new(&d.buffer, place.rows, &mut out.buffer) };
         Ok(self.device.products(place.element_type, &mut [product], place.columns, place.row_bytes, &x.buffer, n)?)
     }
 
     /// See [`Backend::matmuls`].
-    pub(crate) fn multiply(
-        &self,
-        x: &Tensor,
-        n: usize,
-        products: &mut [(&Weight, &mut Tensor)],
-    ) -> Result<(), ComputeError> {
+    pub(crate) fn multiply(&self, x: &Tensor, n: usize, products: &mut [(&Weight, &mut Tensor)]) -> Result<(), ComputeError> {
         for (w, out) in products.iter() {
             let (rows, columns) = w.shape();
-            Backend::check(
-                n > 0 && n.checked_mul(columns) == Some(x.len) && n.checked_mul(rows) == Some(out.len),
-                "matrix product sizes",
-            )?;
+            Backend::check(n > 0 && n.checked_mul(columns) == Some(x.len) && n.checked_mul(rows) == Some(out.len), "matrix product sizes")?;
         }
         // The rows the processor computes need the input read back, which waits
         // for the work queued before: first of all, so that the device's

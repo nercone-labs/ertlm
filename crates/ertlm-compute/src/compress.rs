@@ -30,12 +30,7 @@ impl Compressor {
 impl Backend {
     pub fn copy_compressor(&self, state: &Compressor) -> Result<Compressor, ComputeError> {
         let copy = |t: &Option<Tensor>| t.as_ref().map(|t| self.slice(t, 0, t.len)).transpose();
-        Ok(Compressor {
-            shape: state.shape,
-            length: state.length,
-            values: copy(&state.values)?,
-            scores: copy(&state.scores)?,
-        })
+        Ok(Compressor { shape: state.shape, length: state.length, values: copy(&state.values)?, scores: copy(&state.scores)? })
     }
 
     /// Give `state` the next `n` rows of `values`, with their `scores` (0

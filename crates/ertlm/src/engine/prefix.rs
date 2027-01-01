@@ -117,10 +117,7 @@ impl PrefixCache {
             if n < prompt.len() {
                 common = common.max(n);
             }
-            if n == entry.tokens.len()
-                && n > best
-                && (n < prompt.len() || matches!(&entry.kind, Kind::Prompt(p) if p.reusable(greedy)))
-            {
+            if n == entry.tokens.len() && n > best && (n < prompt.len() || matches!(&entry.kind, Kind::Prompt(p) if p.reusable(greedy))) {
                 best = n;
                 index = Some(i);
             }
@@ -227,14 +224,7 @@ impl Engine {
     /// step starts: a backend can park the copy in cheaper memory. `unwound` are the tokens that
     /// stay of the last pass, if some of its guesses do not: a sequence that cannot
     /// return to them is dropped, as the answer is complete without it.
-    pub(super) fn keep(
-        &self,
-        scope: u64,
-        tokens: Vec<u32>,
-        mut sequence: Box<dyn Sequence>,
-        unwound: Option<usize>,
-        waited: &mut f64,
-    ) {
+    pub(super) fn keep(&self, scope: u64, tokens: Vec<u32>, mut sequence: Box<dyn Sequence>, unwound: Option<usize>, waited: &mut f64) {
         if !self.caching || tokens.is_empty() {
             return;
         }
@@ -323,11 +313,7 @@ impl Engine {
             if request.cancelled() {
                 return Ok(None);
             }
-            self.cache
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .lookup(scope, prompt, greedy, self.tokenizer.special("<|im_start|>"))
-                .unwrap_or_default()
+            self.cache.lock().unwrap_or_else(|e| e.into_inner()).lookup(scope, prompt, greedy, self.tokenizer.special("<|im_start|>")).unwrap_or_default()
         } else {
             Hit::default()
         };
@@ -379,11 +365,7 @@ impl Engine {
             } else {
                 // Long passes make other requests wait for each of their tokens.
                 let alone = self.running.load(Ordering::Relaxed) <= 1;
-                let size = if alone && !self.chunk_set {
-                    sequence.pass_tokens(self.prefill_chunk)
-                } else {
-                    self.prefill_chunk
-                };
+                let size = if alone && !self.chunk_set { sequence.pass_tokens(self.prefill_chunk) } else { self.prefill_chunk };
                 let stop = hit.splits.into_iter().find(|&split| split > pos).unwrap_or(body);
                 pos + Self::pass_length(stop - pos, size).min(limit)
             };

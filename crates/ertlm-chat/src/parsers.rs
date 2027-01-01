@@ -258,10 +258,7 @@ impl QwenParser {
     /// The longest suffix of `text` that is a proper prefix of `tag`.
     fn partial_suffix(text: &str, tag: &str) -> usize {
         let max: usize = tag.len().saturating_sub(1).min(text.len());
-        (1..=max)
-            .rev()
-            .find(|&n: &usize| text.is_char_boundary(text.len() - n) && tag.starts_with(&text[text.len() - n..]))
-            .unwrap_or(0)
+        (1..=max).rev().find(|&n: &usize| text.is_char_boundary(text.len() - n) && tag.starts_with(&text[text.len() - n..])).unwrap_or(0)
     }
 
     fn emit(events: &mut Vec<ChatEvent>, state: State, text: &str) {
@@ -305,16 +302,14 @@ impl QwenParser {
                 true
             }
             State::Reasoning => {
-                if let Some(at) = self.held.text()[self.blank..].find(QwenParser::THINK_CLOSE).map(|at| self.blank + at)
-                {
+                if let Some(at) = self.held.text()[self.blank..].find(QwenParser::THINK_CLOSE).map(|at| self.blank + at) {
                     QwenParser::emit(events, State::Reasoning, self.held.text()[..at].trim_end_matches('\n'));
                     self.held.take(at + QwenParser::THINK_CLOSE.len());
                     self.blank = 0;
                     self.state = State::ContentStart;
                     return true;
                 }
-                let keep: usize =
-                    if last { 0 } else { QwenParser::partial_suffix(self.held.text(), QwenParser::THINK_CLOSE) };
+                let keep: usize = if last { 0 } else { QwenParser::partial_suffix(self.held.text(), QwenParser::THINK_CLOSE) };
                 // Trailing newlines may end the reasoning: hold them too.
                 let cut: usize = self.cut(keep, last, |c: char| c != '\n');
                 QwenParser::emit(events, State::Reasoning, &self.held.text()[..cut]);
@@ -361,8 +356,7 @@ impl QwenParser {
                     self.end = CallEnd::default();
                     return true;
                 }
-                let keep: usize =
-                    if last { 0 } else { QwenParser::partial_suffix(self.held.text(), QwenParser::CALL_OPEN) };
+                let keep: usize = if last { 0 } else { QwenParser::partial_suffix(self.held.text(), QwenParser::CALL_OPEN) };
                 // Whitespace before a tool call is not content: hold it.
                 let cut: usize = self.cut(keep, last, |c: char| !c.is_whitespace());
                 QwenParser::emit(events, State::Content, &self.held.text()[..cut]);
@@ -461,8 +455,7 @@ impl QwenParser {
     /// another parameter may have been to come. Two values of one parameter
     /// are no call: which of them was meant is not known.
     fn xml_call(&self, body: &str, closed: bool) -> Option<(String, Map<String, Value>)> {
-        let named =
-            |text: &str| -> bool { !text.is_empty() && !text.contains(|c: char| c.is_whitespace() || c == '<') };
+        let named = |text: &str| -> bool { !text.is_empty() && !text.contains(|c: char| c.is_whitespace() || c == '<') };
         let (name, mut rest) = body.strip_prefix("<function=")?.split_once('>')?;
         let name: &str = name.trim();
         if !named(name) {
@@ -508,8 +501,7 @@ impl QwenParser {
     /// way (`1.10`, `1234567e10`) unless the schema asks for a number: it
     /// may be a version or a hash.
     fn convert(&self, tool: &str, key: &str, raw: &str) -> Value {
-        let declared: Vec<&str> =
-            self.tools.iter().find(|t: &&Tool| t.name == tool).map(|t| t.argument_types(key)).unwrap_or_default();
+        let declared: Vec<&str> = self.tools.iter().find(|t: &&Tool| t.name == tool).map(|t| t.argument_types(key)).unwrap_or_default();
         let text = || Value::String(raw.to_string());
         if declared == ["string"] {
             return text();
@@ -574,13 +566,7 @@ impl MistralParser {
     const MAX_NAME: usize = 256;
 
     pub fn new(starts_in_reasoning: bool, id_prefix: &str) -> Self {
-        Self {
-            held: Held::default(),
-            state: MistralState::Text(starts_in_reasoning),
-            reads_calls: true,
-            calls: 0,
-            id_prefix: id_prefix.into(),
-        }
+        Self { held: Held::default(), state: MistralState::Text(starts_in_reasoning), reads_calls: true, calls: 0, id_prefix: id_prefix.into() }
     }
 
     /// As [`QwenParser::without_calls`].
@@ -590,17 +576,14 @@ impl MistralParser {
 
     /// The first of `markers` in `text`, and where.
     fn marker(text: &str, markers: &[&'static str]) -> Option<(usize, &'static str)> {
-        text.match_indices('[').find_map(|(at, _)| {
-            markers.iter().find(|marker| text[at..].starts_with(**marker)).map(|marker| (at, *marker))
-        })
+        text.match_indices('[').find_map(|(at, _)| markers.iter().find(|marker| text[at..].starts_with(**marker)).map(|marker| (at, *marker)))
     }
 
     /// The name before the arguments, if it can be one.
     fn name_of(text: &str) -> Option<String> {
         let name: &str = text.trim();
         let markers: [&str; 4] = [Self::THINK_OPEN, Self::THINK_CLOSE, Self::CALL, Self::ARGS];
-        let valid: bool =
-            !name.is_empty() && !name.contains(char::is_whitespace) && Self::marker(name, &markers).is_none();
+        let valid: bool = !name.is_empty() && !name.contains(char::is_whitespace) && Self::marker(name, &markers).is_none();
         valid.then(|| name.to_string())
     }
 
@@ -617,18 +600,10 @@ impl MistralParser {
                 if let Some((at, marker)) = Self::marker(text, markers) {
                     QwenParser::emit(events, state, &text[..at]);
                     self.held.take(at + marker.len());
-                    self.state = if marker == Self::CALL {
-                        MistralState::ToolName
-                    } else {
-                        MistralState::Text(marker == Self::THINK_OPEN)
-                    };
+                    self.state = if marker == Self::CALL { MistralState::ToolName } else { MistralState::Text(marker == Self::THINK_OPEN) };
                     return true;
                 }
-                let keep: usize = if last {
-                    0
-                } else {
-                    markers.iter().map(|marker| QwenParser::partial_suffix(text, marker)).max().unwrap_or(0)
-                };
+                let keep: usize = if last { 0 } else { markers.iter().map(|marker| QwenParser::partial_suffix(text, marker)).max().unwrap_or(0) };
                 let end: usize = text.len() - keep;
                 QwenParser::emit(events, state, &text[..end]);
                 self.held.take(end);
@@ -679,11 +654,7 @@ impl MistralParser {
                 let arguments: &str = &text[..*read];
                 match ExactJSON::read(arguments) {
                     Some(Value::Object(arguments)) if ended => {
-                        events.push(ChatEvent::ToolCall(ToolCall {
-                            id: format!("{}{}", self.id_prefix, self.calls),
-                            name: std::mem::take(name),
-                            arguments,
-                        }));
+                        events.push(ChatEvent::ToolCall(ToolCall { id: format!("{}{}", self.id_prefix, self.calls), name: std::mem::take(name), arguments }));
                         self.calls += 1;
                     }
                     _ => {

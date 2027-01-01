@@ -159,10 +159,7 @@ impl ModelFile {
         }
         for name in unknown {
             let refused = with(name);
-            assert!(
-                matches!(&refused, Err(EngineError::Unsupported(why)) if why.contains(name)),
-                "{name}: {refused:?}"
-            );
+            assert!(matches!(&refused, Err(EngineError::Unsupported(why)) if why.contains(name)), "{name}: {refused:?}");
         }
     }
 

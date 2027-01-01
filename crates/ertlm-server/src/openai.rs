@@ -108,9 +108,7 @@ impl OpenAI {
                         .and_then(Value::as_str)
                         .map(|t| ContentPart::Text(t.to_string()))
                         .ok_or_else(|| APIError::invalid(format!("{what}: a text part needs text"))),
-                    Some(other) => {
-                        Err(APIError::invalid(format!("{what}: content parts of type {other:?} are not supported")))
-                    }
+                    Some(other) => Err(APIError::invalid(format!("{what}: content parts of type {other:?} are not supported"))),
                     None => Err(APIError::invalid(format!("{what}: a content part needs a type"))),
                 })
                 .collect(),
@@ -123,8 +121,7 @@ impl OpenAI {
     /// they hold is taken from it.
     fn message(value: &Value, index: usize, values: &mut usize) -> Result<Message, APIError> {
         let what: String = format!("messages[{index}]");
-        let object: &Map<String, Value> =
-            value.as_object().ok_or_else(|| APIError::invalid(format!("{what} must be an object")))?;
+        let object: &Map<String, Value> = value.as_object().ok_or_else(|| APIError::invalid(format!("{what} must be an object")))?;
         let p: Params<'_> = Params::new(object);
         let role: Role = match p.string("role")? {
             Some("system") => Role::System,
@@ -148,13 +145,9 @@ impl OpenAI {
                 None => p.string("reasoning")?.map(str::to_string),
             };
             for (k, call) in p.array("tool_calls")?.into_iter().flatten().enumerate() {
-                let function: &Value = call
-                    .get("function")
-                    .ok_or_else(|| APIError::invalid(format!("{what}.tool_calls[{k}] has no function")))?;
-                let name: &str = function
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| APIError::invalid(format!("{what}.tool_calls[{k}] has no name")))?;
+                let function: &Value = call.get("function").ok_or_else(|| APIError::invalid(format!("{what}.tool_calls[{k}] has no function")))?;
+                let name: &str =
+                    function.get("name").and_then(Value::as_str).ok_or_else(|| APIError::invalid(format!("{what}.tool_calls[{k}] has no name")))?;
                 let arguments: Map<String, Value> = match function.get("arguments") {
                     None | Some(Value::Null) => Map::new(),
                     Some(Value::String(s)) if s.trim().is_empty() => Map::new(),
@@ -162,17 +155,13 @@ impl OpenAI {
                         // JSON inside a string is not among the values the
                         // body was counted to hold: counted here, against
                         // the same bound for all such strings together.
-                        *values = values.checked_sub(Params::values(s.as_bytes())).ok_or_else(|| {
-                            APIError::invalid(
-                                "the arguments of the tool calls hold more JSON values than a request may",
-                            )
-                        })?;
+                        *values = values
+                            .checked_sub(Params::values(s.as_bytes()))
+                            .ok_or_else(|| APIError::invalid("the arguments of the tool calls hold more JSON values than a request may"))?;
                         match serde_json::from_str::<Value>(s) {
                             Ok(Value::Object(m)) => m,
                             _ => {
-                                return Err(APIError::invalid(format!(
-                                    "{what}.tool_calls[{k}].arguments is not a JSON object"
-                                )));
+                                return Err(APIError::invalid(format!("{what}.tool_calls[{k}].arguments is not a JSON object")));
                             }
                         }
                     }
@@ -198,14 +187,9 @@ impl OpenAI {
             if kind != Some("function") {
                 return Err(APIError::invalid(format!("tools[{i}]: only function tools are supported")));
             }
-            let f: &Value =
-                tool.get("function").ok_or_else(|| APIError::invalid(format!("tools[{i}] has no function")))?;
+            let f: &Value = tool.get("function").ok_or_else(|| APIError::invalid(format!("tools[{i}] has no function")))?;
             tools.push(Tool {
-                name: f
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| APIError::invalid(format!("tools[{i}] has no name")))?
-                    .to_string(),
+                name: f.get("name").and_then(Value::as_str).ok_or_else(|| APIError::invalid(format!("tools[{i}] has no name")))?.to_string(),
                 description: f.get("description").and_then(Value::as_str).map(str::to_string),
                 parameters: f.get("parameters").cloned().unwrap_or_else(|| json!({"type": "object", "properties": {}})),
             });
@@ -230,11 +214,7 @@ impl OpenAI {
     /// The request of `body`. The arguments of tool calls given as text
     /// (JSON in a string, which the bound on the body's values did not
     /// count) may hold `max_values` JSON values together.
-    pub fn chat_request(
-        body: &Map<String, Value>,
-        sampler: &SamplerConfig,
-        max_values: usize,
-    ) -> Result<OpenAIChatRequest, APIError> {
+    pub fn chat_request(body: &Map<String, Value>, sampler: &SamplerConfig, max_values: usize) -> Result<OpenAIChatRequest, APIError> {
         let p: Params<'_> = Params::new(body);
         let mut values: usize = max_values;
         let messages: Vec<Message> = p
@@ -257,10 +237,7 @@ impl OpenAI {
         };
         let reasoning_effort: Option<ReasoningEffort> = match p.string("reasoning_effort")? {
             None => None,
-            Some(s) => Some(
-                ReasoningEffort::parse(s)
-                    .ok_or_else(|| APIError::invalid(format!("unknown reasoning_effort {s:?}")))?,
-            ),
+            Some(s) => Some(ReasoningEffort::parse(s).ok_or_else(|| APIError::invalid(format!("unknown reasoning_effort {s:?}")))?),
         };
         let (options, stream, include_usage) = OpenAI::common(&p, sampler)?;
         Ok(OpenAIChatRequest {
@@ -279,10 +256,7 @@ impl OpenAI {
         })
     }
 
-    pub fn completion_request(
-        body: &Map<String, Value>,
-        sampler: &SamplerConfig,
-    ) -> Result<OpenAICompletionRequest, APIError> {
+    pub fn completion_request(body: &Map<String, Value>, sampler: &SamplerConfig) -> Result<OpenAICompletionRequest, APIError> {
         let p: Params<'_> = Params::new(body);
         let prompt: String = match p.get("prompt") {
             Some(Value::String(s)) => s.clone(),
@@ -330,18 +304,13 @@ impl OpenAI {
 
     pub fn chat_response(model: &str, outcome: &Outcome, result: &GenerationResult) -> Value {
         // With tool calls and no text, content is null, as in OpenAI's API.
-        let content: Value = if outcome.content.is_empty() && !outcome.tool_calls.is_empty() {
-            Value::Null
-        } else {
-            json!(outcome.content)
-        };
+        let content: Value = if outcome.content.is_empty() && !outcome.tool_calls.is_empty() { Value::Null } else { json!(outcome.content) };
         let mut message: Value = json!({"role": "assistant", "content": content});
         if !outcome.reasoning.is_empty() {
             message["reasoning_content"] = json!(outcome.reasoning);
         }
         if !outcome.tool_calls.is_empty() {
-            message["tool_calls"] =
-                Value::Array(outcome.tool_calls.iter().map(|c| OpenAI::tool_call_json(c, None)).collect());
+            message["tool_calls"] = Value::Array(outcome.tool_calls.iter().map(|c| OpenAI::tool_call_json(c, None)).collect());
         }
         json!({
             "id": Runner::id("chatcmpl-"),
@@ -382,13 +351,7 @@ impl OpenAI {
 
 impl OpenAIChatStream {
     pub fn new(model: &str, include_usage: bool) -> OpenAIChatStream {
-        OpenAIChatStream {
-            id: Runner::id("chatcmpl-"),
-            model: model.to_string(),
-            created: Runner::now(),
-            include_usage,
-            tool_calls: 0,
-        }
+        OpenAIChatStream { id: Runner::id("chatcmpl-"), model: model.to_string(), created: Runner::now(), include_usage, tool_calls: 0 }
     }
 
     fn chunk(&self, delta: Value, finish: Option<&str>, timings: Option<Value>) -> String {
@@ -448,12 +411,7 @@ impl StreamFormat for OpenAIChatStream {
 
 impl OpenAICompletionStream {
     pub fn new(model: &str, include_usage: bool) -> OpenAICompletionStream {
-        OpenAICompletionStream {
-            id: Runner::id("cmpl-"),
-            model: model.to_string(),
-            created: Runner::now(),
-            include_usage,
-        }
+        OpenAICompletionStream { id: Runner::id("cmpl-"), model: model.to_string(), created: Runner::now(), include_usage }
     }
 
     fn chunk(&self, text: &str, finish: Option<&str>, timings: Option<Value>) -> String {

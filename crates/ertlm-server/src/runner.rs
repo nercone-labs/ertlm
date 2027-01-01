@@ -150,18 +150,10 @@ impl Runner {
     /// The generation request for `prompt`, checked (prompt length against
     /// the context, stop texts, sampling) so that a bad request is refused
     /// before any response starts.
-    pub fn request(
-        engine: &Engine,
-        prompt: Vec<u32>,
-        options: &GenerationOptions,
-    ) -> Result<GenerationRequest, APIError> {
+    pub fn request(engine: &Engine, prompt: Vec<u32>, options: &GenerationOptions) -> Result<GenerationRequest, APIError> {
         let room: usize = engine.context_length().saturating_sub(prompt.len());
         if room == 0 || prompt.is_empty() {
-            return Err(APIError::invalid(format!(
-                "the prompt has {} tokens; the context length is {}",
-                prompt.len(),
-                engine.context_length()
-            )));
+            return Err(APIError::invalid(format!("the prompt has {} tokens; the context length is {}", prompt.len(), engine.context_length())));
         }
         let vocabulary: usize = engine.tokenizer().vocabulary_size();
         if let Some(bad) = prompt.iter().find(|t| **t as usize >= vocabulary) {
@@ -179,15 +171,8 @@ impl Runner {
     }
 
     /// Render and tokenize a conversation (on a blocking thread).
-    pub async fn prepare_chat(
-        engine: &Arc<Engine>,
-        conversation: Conversation,
-        options: GenerationOptions,
-        id_prefix: String,
-    ) -> Result<Prepared, APIError> {
-        tokio::task::spawn_blocking(Self::chat_task(Arc::clone(engine), conversation, options, id_prefix))
-            .await
-            .map_err(|_| APIError::panicked())?
+    pub async fn prepare_chat(engine: &Arc<Engine>, conversation: Conversation, options: GenerationOptions, id_prefix: String) -> Result<Prepared, APIError> {
+        tokio::task::spawn_blocking(Self::chat_task(Arc::clone(engine), conversation, options, id_prefix)).await.map_err(|_| APIError::panicked())?
     }
 
     pub(crate) fn chat_task(
@@ -198,9 +183,7 @@ impl Runner {
     ) -> impl FnOnce() -> Result<Prepared, APIError> {
         move || {
             if !engine.has_chat() {
-                return Err(APIError::invalid(
-                    "the served model has no chat template: give it a raw prompt (completions)",
-                ));
+                return Err(APIError::invalid("the served model has no chat template: give it a raw prompt (completions)"));
             }
             if !conversation.tools.is_empty() && !engine.reads_tool_calls() {
                 return Err(APIError::invalid("the tool calls of the served model are not supported: send no tools"));
@@ -214,23 +197,11 @@ impl Runner {
 
     /// Tokenize a raw prompt written by the client (on a blocking thread).
     /// With `specials`, special-token texts in it are recognised.
-    pub async fn prepare_raw(
-        engine: &Arc<Engine>,
-        text: String,
-        specials: bool,
-        options: GenerationOptions,
-    ) -> Result<Prepared, APIError> {
-        tokio::task::spawn_blocking(Self::raw_task(Arc::clone(engine), text, specials, options))
-            .await
-            .map_err(|_| APIError::panicked())?
+    pub async fn prepare_raw(engine: &Arc<Engine>, text: String, specials: bool, options: GenerationOptions) -> Result<Prepared, APIError> {
+        tokio::task::spawn_blocking(Self::raw_task(Arc::clone(engine), text, specials, options)).await.map_err(|_| APIError::panicked())?
     }
 
-    pub(crate) fn raw_task(
-        engine: Arc<Engine>,
-        text: String,
-        specials: bool,
-        options: GenerationOptions,
-    ) -> impl FnOnce() -> Result<Prepared, APIError> {
+    pub(crate) fn raw_task(engine: Arc<Engine>, text: String, specials: bool, options: GenerationOptions) -> impl FnOnce() -> Result<Prepared, APIError> {
         move || {
             let tokenizer = engine.tokenizer();
             let bos = tokenizer.bos.filter(|_| tokenizer.options().add_bos);
@@ -297,9 +268,7 @@ impl Runner {
         });
         let lost = || APIError::internal("the generation ended without a result");
         let early: Option<Result<String, APIError>> = match heartbeat {
-            Some(interval) => {
-                tokio::time::timeout(interval, &mut receiver).await.ok().map(|r| r.unwrap_or_else(|_| Err(lost())))
-            }
+            Some(interval) => tokio::time::timeout(interval, &mut receiver).await.ok().map(|r| r.unwrap_or_else(|_| Err(lost()))),
             None => Some((&mut receiver).await.unwrap_or_else(|_| Err(lost()))),
         };
         match (early, heartbeat) {
@@ -319,11 +288,7 @@ impl Runner {
     /// closes, a reader that stops draining the pipe must also release
     /// the worker. Keep the same write future across the transition so
     /// that bytes already accepted by the pipe are never sent twice.
-    async fn write_frame(
-        writer: &mut DuplexStream,
-        closing: &mut watch::Receiver<Option<Instant>>,
-        frame: &[u8],
-    ) -> io::Result<()> {
+    async fn write_frame(writer: &mut DuplexStream, closing: &mut watch::Receiver<Option<Instant>>, frame: &[u8]) -> io::Result<()> {
         let write = writer.write_all(frame);
         tokio::pin!(write);
         let deadline = tokio::select! {
@@ -372,9 +337,7 @@ impl Runner {
                 if failed.load(Ordering::Relaxed) {
                     return false;
                 }
-                if !frame.is_empty()
-                    && runtime.block_on(Self::write_frame(&mut writer, &mut closing, frame.as_bytes())).is_err()
-                {
+                if !frame.is_empty() && runtime.block_on(Self::write_frame(&mut writer, &mut closing, frame.as_bytes())).is_err() {
                     failed.store(true, Ordering::Release);
                     return false;
                 }
@@ -392,14 +355,10 @@ impl Runner {
                 }
                 let mut generated: usize = 0;
                 let mut result = engine.generate_events(&request, &mut |event| match event {
-                    GenerationEvent::Prompt { total, cached, processed } => {
-                        send(format.progress(total, cached, processed))
-                    }
+                    GenerationEvent::Prompt { total, cached, processed } => send(format.progress(total, cached, processed)),
                     GenerationEvent::Text { text, tokens } => {
                         generated = tokens;
-                        first.cut(parser.push(text)).iter().all(|e| send(format.event(e, tokens)))
-                            && !first.seen
-                            && !request.cancelled()
+                        first.cut(parser.push(text)).iter().all(|e| send(format.event(e, tokens))) && !first.seen && !request.cancelled()
                     }
                 });
                 result.iter_mut().for_each(|result| first.settle(result));
@@ -561,11 +520,7 @@ impl PendingBody {
     /// the JSON (or no answer at all) ends the body in an error: its status
     /// was sent long ago, and a body cut short is what is left to say that
     /// it is not an answer. `cancel` drops with the body.
-    pub fn new(
-        answer: oneshot::Receiver<Result<String, APIError>>,
-        heartbeat: Duration,
-        cancel: CancelOnDrop,
-    ) -> PendingBody {
+    pub fn new(answer: oneshot::Receiver<Result<String, APIError>>, heartbeat: Duration, cancel: CancelOnDrop) -> PendingBody {
         PendingBody { _cancel: cancel, answer, idle: Idle::new(Some(heartbeat)), ready: None, failed: false }
     }
 }
@@ -675,10 +630,7 @@ impl Admission {
     /// A blocking task can keep running after its async caller goes
     /// away. Move the place into the task and return it with the result
     /// so it covers both preparation and the rest of the request.
-    pub(crate) async fn prepare<T: Send + 'static>(
-        self,
-        task: impl FnOnce() -> Result<T, APIError> + Send + 'static,
-    ) -> Result<(T, Self), APIError> {
+    pub(crate) async fn prepare<T: Send + 'static>(self, task: impl FnOnce() -> Result<T, APIError> + Send + 'static) -> Result<(T, Self), APIError> {
         tokio::task::spawn_blocking(move || Ok((task()?, self))).await.map_err(|_| APIError::panicked())?
     }
 

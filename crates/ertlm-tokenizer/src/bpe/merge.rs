@@ -121,12 +121,7 @@ impl Tokenizer {
                 Some(&next) => schedule(&mut heap, i as u32, self.byte_pairs[Merge::index(b, next)]),
                 None => Merge::NONE,
             };
-            symbols.push(Symbol {
-                prev: (i as u32).wrapping_sub(1),
-                next: i as u32 + 1,
-                token: self.byte_tokens[b as usize],
-                pending,
-            });
+            symbols.push(Symbol { prev: (i as u32).wrapping_sub(1), next: i as u32 + 1, token: self.byte_tokens[b as usize], pending });
         }
         while let Some(Reverse(key)) = heap.pop() {
             let i = key as u32 as usize;
@@ -206,8 +201,7 @@ mod tests {
 
     fn build(ignore_merges: bool) -> Tokenizer {
         let mut texts: Vec<String> = ByteLevel::byte_to_char().into_iter().map(|c| c.to_string()).collect();
-        let rules =
-            ["a b", "aa a", "a a", "b b", "a aa", "bb aa", "ab a", "ab ab", "ba a", "b a", "a b", "aaa b", "ab b"];
+        let rules = ["a b", "aa a", "a a", "b b", "a aa", "bb aa", "ab a", "ab ab", "ba a", "b a", "a b", "aaa b", "ab b"];
         for rule in rules {
             let t = rule.replace(' ', "");
             if !texts.contains(&t) {
@@ -221,25 +215,13 @@ mod tests {
         texts.push("<added>".into());
         kinds.push(TokenKind::UserDefined);
         let options = TokenizerOptions { nfc: true, ignore_merges, added_tokens_in_text: true, add_bos: false };
-        Tokenizer::new(
-            &texts,
-            kinds,
-            &rules.map(str::to_owned),
-            PreTokenizer::from_gguf_name("qwen35").unwrap(),
-            options,
-        )
-        .unwrap()
+        Tokenizer::new(&texts, kinds, &rules.map(str::to_owned), PreTokenizer::from_gguf_name("qwen35").unwrap(), options).unwrap()
     }
 
     // Rebuild every candidate from scratch after every single merge.
     fn reference(t: &Tokenizer, word: &[u8]) -> Vec<u32> {
         let mut ids = word.iter().map(|&b| t.byte_tokens[b as usize]).collect::<Vec<_>>();
-        while let Some((_, at, merged)) = ids
-            .windows(2)
-            .enumerate()
-            .filter_map(|(i, ab)| t.merges.get(&(ab[0], ab[1])).map(|m| (m.rank, i, m.token)))
-            .min()
-        {
+        while let Some((_, at, merged)) = ids.windows(2).enumerate().filter_map(|(i, ab)| t.merges.get(&(ab[0], ab[1])).map(|m| (m.rank, i, m.token))).min() {
             ids[at] = merged;
             ids.remove(at + 1);
         }

@@ -17,8 +17,7 @@ use ertlm_quant::GGMLType;
 fn main() -> Result<(), DeviceError> {
     let mut arguments = std::env::args().skip(1).filter_map(|a| a.parse::<usize>().ok());
     let (rows, columns) = (arguments.next().unwrap_or(4096), arguments.next().unwrap_or(2048));
-    let wanted: Option<Vec<GGMLType>> =
-        std::env::args().nth(3).map(|names| names.split(',').filter_map(GGMLType::from_name).collect());
+    let wanted: Option<Vec<GGMLType>> = std::env::args().nth(3).map(|names| names.split(',').filter_map(GGMLType::from_name).collect());
     let counts = std::env::args().nth(4).unwrap_or_else(|| "1,2,3,4".into());
     let counts: Vec<usize> = counts.split(',').filter_map(|count| count.parse().ok()).collect();
     let info = Device::processor().expect("a processor");

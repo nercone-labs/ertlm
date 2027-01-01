@@ -84,8 +84,7 @@ impl Statistics {
     pub fn json(&self) -> Value {
         let totals = self.totals.lock().unwrap_or_else(PoisonError::into_inner).clone();
         let usage = &totals.usage;
-        let speed = (totals.steps > 0 && usage.generation_seconds > 0.0)
-            .then_some(totals.steps as f64 / usage.generation_seconds);
+        let speed = (totals.steps > 0 && usage.generation_seconds > 0.0).then_some(totals.steps as f64 / usage.generation_seconds);
         json!({
             "uptime_seconds": self.started.elapsed().as_secs_f64(),
             "requests": {

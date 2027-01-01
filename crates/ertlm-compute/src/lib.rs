@@ -42,7 +42,6 @@ pub use weights::Weight;
 pub use workers::Workers;
 
 pub use ertlm_device::{
-    Activation, AttentionShape, AttentionSource, BackendKind, BlockSelection, Compression, DeltaNetShape, Device,
-    DeviceInfo, ExpertGate, GateActivation, Gating, HeadLayout, KVType, KeyGroups, NgramShape, PagedIndexer, PagedKV,
-    PagedKeys,
+    Activation, AttentionShape, AttentionSource, BackendKind, BlockSelection, Compression, DeltaNetShape, Device, DeviceInfo, ExpertGate, GateActivation,
+    Gating, HeadLayout, KVType, KeyGroups, NgramShape, PagedIndexer, PagedKV, PagedKeys,
 };

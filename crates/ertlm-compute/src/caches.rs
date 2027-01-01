@@ -56,9 +56,7 @@ impl CachePages {
     }
 
     fn page_bytes(&self, width: usize, tied: bool) -> Result<usize, ComputeError> {
-        self.type_for(width, tied)
-            .page_bytes(width, tied)
-            .ok_or_else(|| ComputeError::Unsupported(format!("a key/value cache of {width} values per position")))
+        self.type_for(width, tied).page_bytes(width, tied).ok_or_else(|| ComputeError::Unsupported(format!("a key/value cache of {width} values per position")))
     }
 
     fn check_indexer(dim: usize, block: usize) -> Result<(), ComputeError> {

@@ -34,18 +34,14 @@ impl Backend {
     /// An independent copy: where `state` is, or parked in host memory.
     pub(crate) fn copy_state(&self, state: &RecurrentState, park: bool) -> Result<RecurrentState, ComputeError> {
         Ok(match state {
-            RecurrentState::Host { history, state } => {
-                RecurrentState::Host { history: Arc::clone(history), state: Arc::clone(state) }
-            }
+            RecurrentState::Host { history, state } => RecurrentState::Host { history: Arc::clone(history), state: Arc::clone(state) },
             RecurrentState::Device { history, state } if park => {
                 let mut h = HostValues::zeros(history.len_f32())?;
                 let mut s = HostValues::zeros(state.len_f32())?;
                 self.device.download_many(&mut [(history, &mut h), (state, &mut s)])?;
                 RecurrentState::Host { history: Arc::new(h), state: Arc::new(s) }
             }
-            RecurrentState::Device { history, state } => {
-                RecurrentState::Device { history: history.duplicate()?.into(), state: state.duplicate()?.into() }
-            }
+            RecurrentState::Device { history, state } => RecurrentState::Device { history: history.duplicate()?.into(), state: state.duplicate()?.into() },
         })
     }
 

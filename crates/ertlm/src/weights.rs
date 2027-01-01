@@ -38,8 +38,7 @@ pub struct MetadataOverride {
 impl MetadataOverride {
     /// Parse `KEY=TYPE:VALUE` (see [`MetadataOverride`]).
     pub fn parse(text: &str) -> Result<MetadataOverride, EngineError> {
-        let bad =
-            |why: &str| EngineError::Request(format!("metadata override {text:?}: {why} (expected KEY=TYPE:VALUE)"));
+        let bad = |why: &str| EngineError::Request(format!("metadata override {text:?}: {why} (expected KEY=TYPE:VALUE)"));
         let (key, typed) = text.split_once('=').ok_or_else(|| bad("no '='"))?;
         let (kind, value) = typed.split_once(':').ok_or_else(|| bad("no ':' after the type"))?;
         if key.is_empty() || key.chars().any(char::is_whitespace) {
@@ -85,10 +84,7 @@ impl Weights {
         let mut map: HashMap<String, GGUFValue> = (*self.overrides).clone();
         for o in overrides {
             if !o.key.starts_with(&prefix) || o.key.len() == prefix.len() {
-                return Err(EngineError::Request(format!(
-                    "metadata override {}: only keys of the model's architecture ({prefix}…) can be overridden",
-                    o.key
-                )));
+                return Err(EngineError::Request(format!("metadata override {}: only keys of the model's architecture ({prefix}…) can be overridden", o.key)));
             }
             map.insert(o.key.clone(), o.value.clone());
         }
@@ -121,9 +117,7 @@ impl Weights {
 
     /// `<architecture>.<key>` as a float; missing is an error.
     pub fn f64(&self, key: &str) -> Result<f64, EngineError> {
-        self.get(key)
-            .and_then(GGUFValue::as_f64)
-            .ok_or_else(|| EngineError::Invalid(format!("missing or non-numeric {}.{key}", self.architecture)))
+        self.get(key).and_then(GGUFValue::as_f64).ok_or_else(|| EngineError::Invalid(format!("missing or non-numeric {}.{key}", self.architecture)))
     }
 
     /// `<architecture>.<key>` as a finite float above 0 (or 0 too, with
@@ -165,15 +159,9 @@ impl Weights {
     /// value for all, or a list with an entry per layer (or more).
     pub fn per_layer_f32(&self, key: &str, layers: usize) -> Result<Vec<f32>, EngineError> {
         if let Some(GGUFValue::Array(a)) = self.get(key) {
-            let list: Vec<f64> = a
-                .to_f64s()
-                .ok_or_else(|| EngineError::Invalid(format!("{}.{key} is not a list of numbers", self.architecture)))?;
+            let list: Vec<f64> = a.to_f64s().ok_or_else(|| EngineError::Invalid(format!("{}.{key} is not a list of numbers", self.architecture)))?;
             if list.len() < layers {
-                return Err(EngineError::Invalid(format!(
-                    "{}.{key} has {} entries for {layers} layers",
-                    self.architecture,
-                    list.len()
-                )));
+                return Err(EngineError::Invalid(format!("{}.{key} has {} entries for {layers} layers", self.architecture, list.len())));
             }
             let list: Vec<f32> = list[..layers].iter().map(|v| *v as f32).collect();
             return match list.iter().find(|v| !v.is_finite()) {
@@ -212,11 +200,7 @@ impl Weights {
         if let Some(GGUFValue::Array(_)) = self.get(key) {
             let list: Vec<u64> = self.unsigneds(key)?;
             if list.len() < layers {
-                return Err(EngineError::Invalid(format!(
-                    "{}.{key} has {} entries for {layers} layers",
-                    self.architecture,
-                    list.len()
-                )));
+                return Err(EngineError::Invalid(format!("{}.{key} has {} entries for {layers} layers", self.architecture, list.len())));
             }
             return Ok(list[..layers].iter().map(|v| *v as usize).collect());
         }
@@ -235,11 +219,7 @@ impl Weights {
     /// blocks `prediction` may be left out, which only guess what the model then
     /// checks, and those of which `unused` knows, given their block, that they
     /// change no answer.
-    pub fn check_unread(
-        &self,
-        prediction: Range<usize>,
-        unused: impl Fn(usize, &str) -> bool,
-    ) -> Result<(), EngineError> {
+    pub fn check_unread(&self, prediction: Range<usize>, unused: impl Fn(usize, &str) -> bool) -> Result<(), EngineError> {
         /// Tensors that the message names.
         const NAMED: usize = 5;
         let read = self.read.lock().unwrap_or_else(|e| e.into_inner());
@@ -276,8 +256,7 @@ impl Weights {
         let Some((axes, padding)) = dimensions.split_at_checked(shape.len()) else {
             return false;
         };
-        axes.iter().zip(shape).all(|(&axis, &expected)| axis == expected as u64)
-            && padding.iter().all(|&axis| axis == 1)
+        axes.iter().zip(shape).all(|(&axis, &expected)| axis == expected as u64) && padding.iter().all(|&axis| axis == 1)
     }
 
     /// The matrix `name`, which must have `columns` inputs and `rows` outputs.
@@ -298,9 +277,7 @@ impl Weights {
         let t: GGUFTensor<'_> = self.tensor(name)?;
         let dims: &[u64] = &t.info.dimensions;
         if !Self::matches_shape(dims, &[columns, rows, count]) {
-            return Err(EngineError::Invalid(format!(
-                "{name} has shape {dims:?}, expected [{columns}, {rows}, {count}]"
-            )));
+            return Err(EngineError::Invalid(format!("{name} has shape {dims:?}, expected [{columns}, {rows}, {count}]")));
         }
         let all: Matrix = Matrix::new(&self.split, t, columns, rows * count)?;
         Ok((0..count).map(|e| all.rows_view(e * rows..(e + 1) * rows)).collect())
@@ -326,8 +303,7 @@ impl Weights {
             return Err(EngineError::Invalid(format!("{name} is empty ({dims:?})")));
         }
         let mut out: Vec<f32> = Vec::new();
-        out.try_reserve_exact(values)
-            .map_err(|_| EngineError::Invalid(format!("{name}: no memory for its {values} values")))?;
+        out.try_reserve_exact(values).map_err(|_| EngineError::Invalid(format!("{name}: no memory for its {values} values")))?;
         out.resize(values, 0.0);
         t.info.element_type.dequantize(t.data(), &mut out).map_err(|e| EngineError::Invalid(format!("{name}: {e}")))?;
         Ok(out)
@@ -345,20 +321,14 @@ impl Weights {
         let w: &Weights = self;
         let yarn: Yarn = match w.get("rope.scaling.type") {
             // llama.cpp would apply a factor without a type as linear scaling.
-            None if w
-                .get("rope.scaling.factor")
-                .and_then(ertlm_gguf::GGUFValue::as_f64)
-                .is_some_and(|f| f != 0.0 && f != 1.0) =>
-            {
+            None if w.get("rope.scaling.factor").and_then(ertlm_gguf::GGUFValue::as_f64).is_some_and(|f| f != 0.0 && f != 1.0) => {
                 return Err(EngineError::Unsupported("a rope scaling factor without a scaling type".into()));
             }
             None => return Ok(None),
             Some(v) => match v.as_str() {
                 Some("none") => return Ok(None),
                 Some("yarn") => {
-                    let optional = |key: &str, default: f64| -> Result<f64, EngineError> {
-                        if w.get(key).is_some() { w.f64(key) } else { Ok(default) }
-                    };
+                    let optional = |key: &str, default: f64| -> Result<f64, EngineError> { if w.get(key).is_some() { w.f64(key) } else { Ok(default) } };
                     let original: usize = match w.get("rope.scaling.original_context_length") {
                         Some(_) => w.usize("rope.scaling.original_context_length")?,
                         None => w.usize("context_length")?,
@@ -412,24 +382,13 @@ impl Weights {
 
     /// The experts `0..count` of the merged tensors `<prefix>_{gate,up,down}_exps.weight`,
     /// which hold `count` matrices each (`[columns, rows, count]`).
-    pub fn experts(
-        &self,
-        prefix: &str,
-        hidden: usize,
-        feed_forward: usize,
-        count: usize,
-    ) -> Result<Vec<ExpertMatrices>, EngineError> {
+    pub fn experts(&self, prefix: &str, hidden: usize, feed_forward: usize, count: usize) -> Result<Vec<ExpertMatrices>, EngineError> {
         if self.has(&format!("{prefix}_gate_up_exps.weight")) {
             return Err(EngineError::Unsupported(format!("{prefix}_gate_up_exps.weight (merged expert gate and up)")));
         }
         let gate: Vec<Matrix> = self.matrices(&format!("{prefix}_gate_exps.weight"), hidden, feed_forward, count)?;
         let up: Vec<Matrix> = self.matrices(&format!("{prefix}_up_exps.weight"), hidden, feed_forward, count)?;
         let down: Vec<Matrix> = self.matrices(&format!("{prefix}_down_exps.weight"), feed_forward, hidden, count)?;
-        Ok(gate
-            .into_iter()
-            .zip(up)
-            .zip(down)
-            .map(|((gate, up), down)| ExpertMatrices { gate: Some(gate), up, down })
-            .collect())
+        Ok(gate.into_iter().zip(up).zip(down).map(|((gate, up), down)| ExpertMatrices { gate: Some(gate), up, down }).collect())
     }
 }

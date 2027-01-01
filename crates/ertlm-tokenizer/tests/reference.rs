@@ -25,8 +25,7 @@ impl Reference {
         let path = std::path::Path::new(&directory).join(format!("{name}.tokenizer.json"));
         let json: String = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
         let tokenizer: Tokenizer = Tokenizer::from_tokenizer_json(&json).unwrap();
-        let data: String =
-            std::fs::read_to_string(format!("{}/tests/data/{name}.json", env!("CARGO_MANIFEST_DIR"))).unwrap();
+        let data: String = std::fs::read_to_string(format!("{}/tests/data/{name}.json", env!("CARGO_MANIFEST_DIR"))).unwrap();
         let data: Value = serde_json::from_str(&data).unwrap();
         let cases: Vec<(String, Vec<u32>)> = data["cases"]
             .as_array()
@@ -69,11 +68,8 @@ fn decoding_restores_the_text() {
     for name in Reference::NAMES {
         let Some((tokenizer, cases)) = Reference::load(name) else { continue };
         for (text, ids) in cases {
-            let normalized: String = if tokenizer.options().nfc {
-                unicode_normalization::UnicodeNormalization::nfc(text.as_str()).collect()
-            } else {
-                text.clone()
-            };
+            let normalized: String =
+                if tokenizer.options().nfc { unicode_normalization::UnicodeNormalization::nfc(text.as_str()).collect() } else { text.clone() };
             assert_eq!(tokenizer.decode(&ids, false), normalized, "{name}");
             // Token by token through the stream decoder gives the same text.
             let mut stream: StreamDecoder = StreamDecoder::new();

@@ -7,9 +7,7 @@ use std::sync::Arc;
 
 use common::Devices;
 use common::engine::Fixture;
-use ertlm::{
-    Architectures, Backend, DeviceChoice, Engine, EngineConfig, EngineError, GenerationRequest, SamplerConfig, Weights,
-};
+use ertlm::{Architectures, Backend, DeviceChoice, Engine, EngineConfig, EngineError, GenerationRequest, SamplerConfig, Weights};
 use ertlm_gguf::{GGUFLimits, GGUFSplit};
 
 /// Where the memory of a device suffices for short passes only, a prompt that
@@ -31,8 +29,7 @@ fn a_prompt_goes_on_in_shorter_passes_when_memory_runs_out() {
             config.device_options.memory = Some(memory);
             config
         };
-        let request =
-            GenerationRequest::new(prompt.clone(), 4, SamplerConfig { temperature: 0.0, ..SamplerConfig::default() });
+        let request = GenerationRequest::new(prompt.clone(), 4, SamplerConfig { temperature: 0.0, ..SamplerConfig::default() });
         let run = |config: &EngineConfig| {
             let mut text = String::new();
             let engine = Engine::load(config)?;
@@ -49,9 +46,8 @@ fn a_prompt_goes_on_in_shorter_passes_when_memory_runs_out() {
         let base: usize = if info.unified_memory { 36 << 20 } else { 0 };
         for memory in (1..16).map(|i| base + (i << 18)) {
             // One pass over the prompt, without an engine to divide it.
-            let one = Backend::open(DeviceChoice::Interface(info.backend, 0), config(512, memory).device_options)
-                .map_err(EngineError::from)
-                .and_then(|backend| {
+            let one =
+                Backend::open(DeviceChoice::Interface(info.backend, 0), config(512, memory).device_options).map_err(EngineError::from).and_then(|backend| {
                     let split = GGUFSplit::open_paths(std::slice::from_ref(&path), GGUFLimits::default())?;
                     let model = Architectures::load(&Weights::new(Arc::new(split))?, Arc::new(backend))?;
                     model.new_sequence(512)?.forward(&prompt)

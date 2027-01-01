@@ -66,12 +66,7 @@ impl Held {
         if let Some(held) = known.into_iter().find(|h| h.backend == info.backend && h.index == info.index) {
             return held;
         }
-        let held = Arc::new(Held {
-            backend: info.backend,
-            index: info.index,
-            bytes: AtomicUsize::new(0),
-            in_place: AtomicUsize::new(0),
-        });
+        let held = Arc::new(Held { backend: info.backend, index: info.index, bytes: AtomicUsize::new(0), in_place: AtomicUsize::new(0) });
         open.push(Arc::downgrade(&held));
         held
     }
@@ -98,12 +93,7 @@ impl Drop for Account {
 
 impl Account {
     pub fn new(info: &DeviceInfo) -> Account {
-        Account {
-            hardware: Held::of(info),
-            given: AtomicUsize::new(0),
-            returned: AtomicUsize::new(0),
-            own: AtomicUsize::new(0),
-        }
+        Account { hardware: Held::of(info), given: AtomicUsize::new(0), returned: AtomicUsize::new(0), own: AtomicUsize::new(0) }
     }
 
     fn take(&self, bytes: usize) {
@@ -287,8 +277,7 @@ impl HostMemory {
     /// Drop parts that are used in turn, unless a copy still reads one. `next` is the one whose turn it is.
     fn release(parts: &mut Vec<(HostMemory, Option<Fence>)>, next: &mut usize) -> bool {
         // (A copy that failed is over, too.)
-        let idle =
-            |(_, busy): &(HostMemory, Option<Fence>)| busy.as_ref().is_none_or(|fence| fence.is_done().unwrap_or(true));
+        let idle = |(_, busy): &(HostMemory, Option<Fence>)| busy.as_ref().is_none_or(|fence| fence.is_done().unwrap_or(true));
         if parts.is_empty() || !parts.iter().all(idle) {
             return false;
         }
@@ -468,10 +457,7 @@ impl Device {
     }
 
     fn round(bytes: usize) -> Result<usize, DeviceError> {
-        bytes
-            .max(1)
-            .checked_next_multiple_of(Device::ALIGNMENT)
-            .ok_or_else(|| DeviceError::argument("allocation: size overflows"))
+        bytes.max(1).checked_next_multiple_of(Device::ALIGNMENT).ok_or_else(|| DeviceError::argument("allocation: size overflows"))
     }
 
     /// Bytes that are free for this device, and the most it may take. Pooled
@@ -581,15 +567,7 @@ impl Device {
     fn device_buffer(self: &Arc<Device>, memory: Buffer<u8>, bytes: usize, kind: BufferKind) -> DeviceBuffer {
         // (The driver gives memory out only after the work that used it.)
         let since = if matches!(kind, BufferKind::Pooled(_)) { self.position() } else { 0 };
-        DeviceBuffer {
-            device: Arc::clone(self),
-            memory,
-            bytes,
-            kind,
-            since,
-            behind: Mutex::new(None),
-            awaited: AtomicBool::new(false),
-        }
+        DeviceBuffer { device: Arc::clone(self), memory, bytes, kind, since, behind: Mutex::new(None), awaited: AtomicBool::new(false) }
     }
 
     /// A buffer for kernels to be given where they read nothing.
@@ -642,11 +620,7 @@ impl Device {
     /// Memory that lives as long as this device (dropping the buffer frees
     /// nothing), for weights, taking at most `budget` more bytes from the
     /// driver: `None` when that is not enough.
-    pub fn alloc_persistent(
-        self: &Arc<Device>,
-        bytes: usize,
-        budget: usize,
-    ) -> Result<Option<DeviceBuffer>, DeviceError> {
+    pub fn alloc_persistent(self: &Arc<Device>, bytes: usize, budget: usize) -> Result<Option<DeviceBuffer>, DeviceError> {
         let size = Device::round(bytes)?;
         let mut arena = Device::lock(&self.arena);
         if let Some(memory) = arena.take(size) {
@@ -656,11 +630,7 @@ impl Device {
             return Ok(None);
         }
         // Large matrices get an allocation of their own.
-        let chunk: usize = if size > Device::CHUNK / 4 {
-            size
-        } else {
-            Device::CHUNK.min(budget) / Device::ALIGNMENT * Device::ALIGNMENT
-        };
+        let chunk: usize = if size > Device::CHUNK / 4 { size } else { Device::CHUNK.min(budget) / Device::ALIGNMENT * Device::ALIGNMENT };
         let memory = match self.allocate(chunk) {
             Err(error) if error.is_out_of_memory() && chunk > size => self.allocate(size),
             result => result,
@@ -785,11 +755,7 @@ impl Device {
     /// meanwhile. Without an owner, they must stay mapped until this
     /// registration, the buffers made of it, and every other registration
     /// of the same pages are gone.
-    pub unsafe fn register(
-        self: &Arc<Device>,
-        data: &[u8],
-        owner: Option<Arc<dyn Any + Send + Sync>>,
-    ) -> Result<Arc<Registration>, DeviceError> {
+    pub unsafe fn register(self: &Arc<Device>, data: &[u8], owner: Option<Arc<dyn Any + Send + Sync>>) -> Result<Arc<Registration>, DeviceError> {
         let page = Device::page_size();
         let first = data.as_ptr() as usize;
         let (start, end) = (first / page * page, (first + data.len().max(1)).next_multiple_of(page));
@@ -820,8 +786,7 @@ impl Device {
             gaps.push((at, end));
         }
         for (start, end) in gaps {
-            let pointer = NonNull::new(std::ptr::with_exposed_provenance_mut::<u8>(start))
-                .ok_or_else(|| DeviceError::argument("register: no memory"))?;
+            let pointer = NonNull::new(std::ptr::with_exposed_provenance_mut::<u8>(start)).ok_or_else(|| DeviceError::argument("register: no memory"))?;
             // SAFETY: whole pages of the caller's mapping, which stays valid
             // for as long as the registration holds the range.
             let memory = unsafe { self.driver.import(NonNull::slice_from_raw_parts(pointer, end - start)) }?;
@@ -900,12 +865,7 @@ impl Device {
 
     /// What a copy into `target` beside the main queue waits for: `after`,
     /// and what the memory was used for before `target` had it.
-    fn before_copy(
-        &self,
-        target: &DeviceBuffer,
-        after: Option<&DeviceEvent>,
-        what: &str,
-    ) -> Result<Vec<Fence>, DeviceError> {
+    fn before_copy(&self, target: &DeviceBuffer, after: Option<&DeviceEvent>, what: &str) -> Result<Vec<Fence>, DeviceError> {
         self.owns(target, what)?;
         target.writable(what)?;
         if after.is_some_and(|event| !std::ptr::eq(Arc::as_ptr(&event.device), self)) {
@@ -919,12 +879,7 @@ impl Device {
     }
 
     /// Submit copies into `target` beside the main queue, after `fences`.
-    fn copy_behind(
-        &self,
-        target: &DeviceBuffer,
-        fences: &[Fence],
-        add: impl FnOnce(&mut Commands) -> Result<(), DeviceError>,
-    ) -> Result<Fence, DeviceError> {
+    fn copy_behind(&self, target: &DeviceBuffer, fences: &[Fence], add: impl FnOnce(&mut Commands) -> Result<(), DeviceError>) -> Result<Fence, DeviceError> {
         let mut commands = self.copies.commands();
         for fence in fences {
             commands.wait_for(fence);
@@ -1013,12 +968,7 @@ impl Device {
             if let Some(fence) = busy.take() {
                 fence.wait()?;
             }
-            let mut memory = PinnedBuffer {
-                device: Arc::clone(self),
-                memory: memory.clone(),
-                bytes: Device::STREAM_PART,
-                _counted: None,
-            };
+            let mut memory = PinnedBuffer { device: Arc::clone(self), memory: memory.clone(), bytes: Device::STREAM_PART, _counted: None };
             // SAFETY: the copy that read the part last is done, and the lock
             // keeps other streams out.
             let mut rest: &mut [u8] = unsafe { memory.as_mut_slice() }?;
@@ -1032,10 +982,8 @@ impl Device {
             }
             fill(&mut parts);
             // (The gaps between the pieces hold nothing: they are not copied.)
-            let sources: Vec<(PinnedSource<'_>, usize)> = group
-                .iter()
-                .map(|piece| (PinnedSource::Buffer(&memory, piece.start - start, piece.len()), piece.start))
-                .collect();
+            let sources: Vec<(PinnedSource<'_>, usize)> =
+                group.iter().map(|piece| (PinnedSource::Buffer(&memory, piece.start - start, piece.len()), piece.start)).collect();
             let fence = self.copy_behind(target, &fences, |commands| self.add_copies(commands, target, &sources))?;
             *busy = Some(fence.clone());
             last = Some(DeviceEvent { device: Arc::clone(self), fence, position: 0 });
@@ -1059,19 +1007,12 @@ impl Device {
         Ok(DeviceEvent { device: Arc::clone(self), fence, position: 0 })
     }
 
-    fn add_copies(
-        &self,
-        commands: &mut Commands,
-        target: &DeviceBuffer,
-        sources: &[(PinnedSource<'_>, usize)],
-    ) -> Result<(), DeviceError> {
+    fn add_copies(&self, commands: &mut Commands, target: &DeviceBuffer, sources: &[(PinnedSource<'_>, usize)]) -> Result<(), DeviceError> {
         const WHAT: &str = "copy to the device";
         for (source, to) in sources {
             let parts: Vec<Buffer<u8>> = match source {
                 PinnedSource::Buffer(buffer, from, bytes) => {
-                    if !std::ptr::eq(Arc::as_ptr(&buffer.device), self)
-                        || Size::sum(&[*from, *bytes], WHAT)? > buffer.bytes
-                    {
+                    if !std::ptr::eq(Arc::as_ptr(&buffer.device), self) || Size::sum(&[*from, *bytes], WHAT)? > buffer.bytes {
                         return Err(DeviceError::argument("copy to the device: invalid source buffer or range"));
                     }
                     if *bytes == 0 { Vec::new() } else { vec![buffer.memory.slice(*from..*from + *bytes)] }
@@ -1245,9 +1186,7 @@ impl DeviceBuffer {
     /// Memory of the host that is used in place belongs to its owner.
     fn writable(&self, what: &str) -> Result<(), DeviceError> {
         match self.kind {
-            BufferKind::Imported { .. } => {
-                Err(DeviceError::argument(format!("{what}: the buffer is memory that is only read")))
-            }
+            BufferKind::Imported { .. } => Err(DeviceError::argument(format!("{what}: the buffer is memory that is only read"))),
             _ => Ok(()),
         }
     }
@@ -1274,8 +1213,7 @@ impl DeviceBuffer {
 
     fn host_storage<T: Default + Clone>(count: usize) -> Result<Vec<T>, DeviceError> {
         let mut out: Vec<T> = Vec::new();
-        out.try_reserve_exact(count)
-            .map_err(|_| DeviceError::argument(format!("no host memory for {count} downloaded values")))?;
+        out.try_reserve_exact(count).map_err(|_| DeviceError::argument(format!("no host memory for {count} downloaded values")))?;
         out.resize(count, T::default());
         Ok(out)
     }
@@ -1323,13 +1261,7 @@ impl DeviceBuffer {
     }
 
     /// Copy `values` f32 of `source` from `from` to this buffer at `to`.
-    pub fn copy_f32(
-        &mut self,
-        to: usize,
-        source: &DeviceBuffer,
-        from: usize,
-        values: usize,
-    ) -> Result<(), DeviceError> {
+    pub fn copy_f32(&mut self, to: usize, source: &DeviceBuffer, from: usize, values: usize) -> Result<(), DeviceError> {
         self.device.owns(source, "copy source")?;
         if values == 0 {
             return Ok(());

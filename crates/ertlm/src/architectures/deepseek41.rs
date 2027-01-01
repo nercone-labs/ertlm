@@ -32,8 +32,8 @@ use std::sync::Arc;
 
 use ertlm_compute::operands::{HeadLayout, HeadNorm, HeadRope, KeyChoice};
 use ertlm_compute::{
-    AttentionShape, AttentionSource, Backend, BlockSelection, Compression, Compressor, ExpertGate, ExpertMatrices,
-    Experts, Gating, KeyGroups, Matrix, PagedKV, PagedKeys, Rope, Routing, SharedExpert, Tensor, Weight,
+    AttentionShape, AttentionSource, Backend, BlockSelection, Compression, Compressor, ExpertGate, ExpertMatrices, Experts, Gating, KeyGroups, Matrix, PagedKV,
+    PagedKeys, Rope, Routing, SharedExpert, Tensor, Weight,
 };
 use ertlm_gguf::GGUFValue;
 
@@ -205,11 +205,7 @@ impl DeepSeek41Config {
                 let source: usize = w.usize("attention.indexer.candidate_source_layer")?;
                 let blocks: usize = w.usize("attention.indexer.candidate_top_k_blocks")?;
                 let size: usize = w.usize("attention.indexer.candidate_block_size")?;
-                if source >= layers
-                    || index_source[source] != Some(source)
-                    || blocks == 0
-                    || !(1..=DeepSeek4Config::MAX_DIMENSION).contains(&size)
-                {
+                if source >= layers || index_source[source] != Some(source) || blocks == 0 || !(1..=DeepSeek4Config::MAX_DIMENSION).contains(&size) {
                     return Err(invalid("candidate selection without an index source, blocks or block size".into()));
                 }
                 for i in source + 1..layers {
@@ -230,9 +226,7 @@ impl DeepSeek41Config {
                     if engram_layers.windows(2).any(|p| p[1] <= p[0]) {
                         return Err(invalid("Engram layers out of order".into()));
                     }
-                    let map: Vec<i64> = w
-                        .integers("engram.token_map")
-                        .ok_or_else(|| invalid("missing or non-integer engram.token_map".into()))?;
+                    let map: Vec<i64> = w.integers("engram.token_map").ok_or_else(|| invalid("missing or non-integer engram.token_map".into()))?;
                     let hash: EngramHash = EngramHash {
                         ngram: w.usize("ple.ngram_size")?,
                         heads_per_ngram: w.usize("ple.heads_per_ngram")?,
@@ -265,16 +259,10 @@ impl DeepSeek41Model {
         let sources = || (0..base.layers).filter(|i| c.kv_source[*i] == Some(*i)).map(|i| base.compress_ratios[i]);
         b.plan_kv_cache(&[], base.context_length)?;
         b.plan_row_cache(&sources().map(|ratio| (base.head_dim, ratio)).collect::<Vec<_>>(), base.context_length)?;
-        b.plan_indexer_cache(
-            &sources().map(|ratio| (base.indexer_dim, ratio)).collect::<Vec<_>>(),
-            base.context_length,
-        )?;
-        let matrix = |name: &str, columns: usize, rows: usize| -> Result<Weight, EngineError> {
-            Ok(b.weight(&weights.matrix(name, columns, rows)?)?)
-        };
+        b.plan_indexer_cache(&sources().map(|ratio| (base.indexer_dim, ratio)).collect::<Vec<_>>(), base.context_length)?;
+        let matrix = |name: &str, columns: usize, rows: usize| -> Result<Weight, EngineError> { Ok(b.weight(&weights.matrix(name, columns, rows)?)?) };
         let host = |name: &str, shape: &[usize]| weights.vector(name, shape);
-        let vector =
-            |name: &str, shape: &[usize]| -> Result<Tensor, EngineError> { Ok(b.tensor(&host(name, shape)?)?) };
+        let vector = |name: &str, shape: &[usize]| -> Result<Tensor, EngineError> { Ok(b.tensor(&host(name, shape)?)?) };
         let (h, d, s) = (base.hidden, base.head_dim, base.streams);
         let (ih, id) = (base.indexer_heads, base.indexer_dim);
         let hyper = |prefix: &str| -> Result<HyperWeights, EngineError> {
@@ -293,12 +281,7 @@ impl DeepSeek41Model {
             None => (None, 0),
             Some((_, hash, dim)) => {
                 let name: &str = "per_layer_token_embd.weight";
-                let rows: u64 = weights
-                    .split()
-                    .tensor(name)
-                    .ok_or_else(|| EngineError::Invalid(format!("missing tensor {name}")))?
-                    .info
-                    .rows();
+                let rows: u64 = weights.split().tensor(name).ok_or_else(|| EngineError::Invalid(format!("missing tensor {name}")))?.info.rows();
                 hash.validate(rows)?;
                 (Some(weights.matrix(name, *dim, rows as usize)?), hash.heads() * dim)
             }
@@ -315,9 +298,7 @@ impl DeepSeek41Model {
                     weights.matrices(&n, group, base.output_rank, base.output_groups)?
                 } else {
                     let m: Matrix = weights.matrix(&n, group, base.output_rank * base.output_groups)?;
-                    (0..base.output_groups)
-                        .map(|g| m.rows_view(g * base.output_rank..(g + 1) * base.output_rank))
-                        .collect()
+                    (0..base.output_groups).map(|g| m.rows_view(g * base.output_rank..(g + 1) * base.output_rank)).collect()
                 };
                 parts.iter().map(|m| b.weight(m)).collect::<Result<_, _>>()?
             };
@@ -415,17 +396,7 @@ impl DeepSeek41Model {
             vocabulary_size: base.vocabulary,
             tensor_bytes: weights.split().tensor_bytes(),
         };
-        Ok(DeepSeek41Model {
-            ones: b.tensor(&vec![1.0; s * h])?,
-            embedding,
-            engram_table,
-            layers,
-            output_norm,
-            output,
-            info,
-            backend,
-            config: c,
-        })
+        Ok(DeepSeek41Model { ones: b.tensor(&vec![1.0; s * h])?, embedding, engram_table, layers, output_norm, output, info, backend, config: c })
     }
 
     pub fn config(&self) -> &DeepSeek41Config {
@@ -459,13 +430,7 @@ impl DeepSeek41Model {
     }
 
     /// Add layer `layer`'s Engram embedding of `tokens` to the residual.
-    fn engram(
-        &self,
-        w: &EngramWeights,
-        residual: &mut Tensor,
-        tokens: &[u32],
-        recent: &[u32],
-    ) -> Result<(), EngineError> {
+    fn engram(&self, w: &EngramWeights, residual: &mut Tensor, tokens: &[u32], recent: &[u32]) -> Result<(), EngineError> {
         let (Some((_, hash, dim)), Some(table)) = (&self.config.engram, &self.engram_table) else {
             unreachable!("only layers of a model with Engram have Engram weights");
         };
@@ -515,14 +480,7 @@ impl DeepSeek41Model {
 impl SourceRows {
     /// Add the compressor projections of `n` tokens from `start` on, and make the
     /// rows and keys of the blocks they complete.
-    fn append(
-        &mut self,
-        m: &DeepSeek41Model,
-        layer: &Layer,
-        w: &SourceWeights,
-        x: &Tensor,
-        [n, start, ratio]: [usize; 3],
-    ) -> Result<(), EngineError> {
+    fn append(&mut self, m: &DeepSeek41Model, layer: &Layer, w: &SourceWeights, x: &Tensor, [n, start, ratio]: [usize; 3]) -> Result<(), EngineError> {
         let (b, base) = (&m.backend, &m.config.base);
         let (d, id) = (base.head_dim, base.indexer_dim);
         let mut kv: Tensor = b.output(n * d)?;
@@ -564,16 +522,7 @@ impl Model for DeepSeek41Model {
             Ok(Some(SourceRows { state, rows: b.row_cache(d)?, keys: b.key_cache(id)? }))
         };
         let sources = self.layers.iter().zip(&base.compress_ratios).map(source).collect::<Result<_, _>>()?;
-        Ok(Box::new(DeepSeek41Sequence {
-            model: self,
-            windows,
-            sources,
-            recent: Vec::new(),
-            length: 0,
-            capacity,
-            broken: false,
-            states_touched: false,
-        }))
+        Ok(Box::new(DeepSeek41Sequence { model: self, windows, sources, recent: Vec::new(), length: 0, capacity, broken: false, states_touched: false }))
     }
 }
 
@@ -752,9 +701,7 @@ impl DeepSeek41Sequence {
             // Later index sources choose among the candidate blocks only.
             let groups = match c.candidates {
                 Some((source, top, size)) if source == i => KeyGroups::Choose { size, top },
-                Some((source, _, size)) if source < i => {
-                    KeyGroups::Among { size, groups: candidates.as_ref().expect("the candidate source ran before") }
-                }
+                Some((source, _, size)) if source < i => KeyGroups::Among { size, groups: candidates.as_ref().expect("the candidate source ran before") },
                 _ => KeyGroups::None,
             };
             let (queries, weights, top) = (&queries, Some(&of_heads), base.indexer_top_k);

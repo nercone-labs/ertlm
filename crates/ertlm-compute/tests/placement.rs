@@ -29,8 +29,7 @@ impl Fixture {
         file.set("general.architecture", GGUFValue::String("test".into()));
         for i in 0..Fixture::MATRICES {
             let blocks = Fixture::ROWS * Fixture::COLUMNS / 256;
-            let mut bytes: Vec<u8> =
-                Fixture::values(blocks * 144, i as u64).iter().map(|v| ((v + 1.0) * 127.0) as u8).collect();
+            let mut bytes: Vec<u8> = Fixture::values(blocks * 144, i as u64).iter().map(|v| ((v + 1.0) * 127.0) as u8).collect();
             for block in bytes.chunks_mut(144) {
                 // 2^-10 for both.
                 block[..4].copy_from_slice(&[0x00, 0x14, 0x00, 0x14]);
@@ -48,12 +47,7 @@ impl Fixture {
     /// Weights copied as to a card, on any device, with room for `room` bytes.
     fn options(room: usize) -> DeviceOptions {
         const MEMORY: usize = 256 << 20;
-        DeviceOptions {
-            in_place: false,
-            memory: Some(MEMORY),
-            reserve: Some(MEMORY - room),
-            ..DeviceOptions::default()
-        }
+        DeviceOptions { in_place: false, memory: Some(MEMORY), reserve: Some(MEMORY - room), ..DeviceOptions::default() }
     }
 }
 
@@ -66,8 +60,7 @@ fn products_do_not_depend_on_where_matrices_are() {
             Matrix::new(&split, tensor, Fixture::COLUMNS, Fixture::ROWS).unwrap()
         })
         .collect();
-    let infos: Vec<GGUFTensorInfo> =
-        (0..Fixture::MATRICES).map(|i| split.tensor(&format!("{i}")).unwrap().info.clone()).collect();
+    let infos: Vec<GGUFTensorInfo> = (0..Fixture::MATRICES).map(|i| split.tensor(&format!("{i}")).unwrap().info.clone()).collect();
     let bytes: usize = matrices.iter().map(|m| m.bytes().len()).sum();
     let mut devices: Vec<DeviceInfo> = Device::list();
     devices.retain(|info| info.backend != ertlm_compute::BackendKind::CPU);
@@ -76,9 +69,7 @@ fn products_do_not_depend_on_where_matrices_are() {
     for info in devices {
         // All fit, none does, and a fifth does not: then every matrix is split.
         let mut results: Vec<Vec<Vec<f32>>> = Vec::new();
-        for (room, copy_tokens) in
-            [(2 * bytes, 16), (0, 16), (0, usize::MAX), (bytes / 5 * 4, 16), (bytes / 5 * 4, usize::MAX)]
-        {
+        for (room, copy_tokens) in [(2 * bytes, 16), (0, 16), (0, usize::MAX), (bytes / 5 * 4, 16), (bytes / 5 * 4, usize::MAX)] {
             let options = DeviceOptions { copy_tokens, exact: true, ..Fixture::options(room) };
             let b = Backend::open_device(&info, options).unwrap();
             let place = b.dense_loader(infos.iter()).unwrap();

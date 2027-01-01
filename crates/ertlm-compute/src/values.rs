@@ -13,8 +13,7 @@ impl HostValues {
         if len == 0 {
             return Ok(Vec::new());
         }
-        let layout = Layout::array::<f32>(len)
-            .map_err(|_| ComputeError::OutOfMemory(format!("CPU tensor of {len} values is too large")))?;
+        let layout = Layout::array::<f32>(len).map_err(|_| ComputeError::OutOfMemory(format!("CPU tensor of {len} values is too large")))?;
         // SAFETY: this layout is nonempty and checked against isize::MAX.
         let ptr = unsafe { alloc_zeroed(layout) }.cast::<f32>();
         if ptr.is_null() {
@@ -29,8 +28,7 @@ impl HostValues {
     /// Reserve before copying large host buffers, including optional snapshots.
     pub fn copy<T: Clone>(src: &[T]) -> Result<Vec<T>, ComputeError> {
         let mut out = Vec::new();
-        out.try_reserve_exact(src.len())
-            .map_err(|_| ComputeError::OutOfMemory(format!("cannot copy {} host values", src.len())))?;
+        out.try_reserve_exact(src.len()).map_err(|_| ComputeError::OutOfMemory(format!("cannot copy {} host values", src.len())))?;
         out.extend_from_slice(src);
         Ok(out)
     }

@@ -51,9 +51,11 @@ impl BenchArgs {
             let contents = std::fs::read_to_string(path)?;
             let mut ids = Vec::new();
             for (index, value) in contents.split_whitespace().enumerate() {
-                let id: u32 = value.parse().ok().filter(|&id| (id as usize) < vocabulary).ok_or_else(|| {
-                    Failure(format!("{}: invalid token ID at position {}", path.display(), index + 1))
-                })?;
+                let id: u32 = value
+                    .parse()
+                    .ok()
+                    .filter(|&id| (id as usize) < vocabulary)
+                    .ok_or_else(|| Failure(format!("{}: invalid token ID at position {}", path.display(), index + 1)))?;
                 ids.push(id);
             }
             ids
@@ -77,10 +79,7 @@ impl BenchArgs {
         for run in 1..=self.repetitions.get() {
             let result = engine.generate(&request, &mut |_| true)?;
             if result.usage.completion_tokens != generate {
-                return Err(Failure(format!(
-                    "benchmark run {run} generated {} of {generate} tokens",
-                    result.usage.completion_tokens
-                )));
+                return Err(Failure(format!("benchmark run {run} generated {} of {generate} tokens", result.usage.completion_tokens)));
             }
             self.report(run, engine.device(), &result.usage);
         }
@@ -89,9 +88,7 @@ impl BenchArgs {
 
     fn check_room(prompt: usize, generate: usize, room: usize) -> Result<(), Failure> {
         if prompt > room {
-            return Err(Failure(format!(
-                "the context cannot hold {prompt} prompt tokens and {generate} generated tokens"
-            )));
+            return Err(Failure(format!("the context cannot hold {prompt} prompt tokens and {generate} generated tokens")));
         }
         Ok(())
     }
@@ -119,10 +116,7 @@ impl BenchArgs {
             if usage.cached_tokens > 0 {
                 Console::show(&format!("cached: {} tokens\n", usage.cached_tokens));
             }
-            Console::show(&format!(
-                "generate: {} tokens in {:.2}s ({decode:.2} tok/s)\n",
-                usage.completion_tokens, usage.generation_seconds
-            ));
+            Console::show(&format!("generate: {} tokens in {:.2}s ({decode:.2} tok/s)\n", usage.completion_tokens, usage.generation_seconds));
         }
     }
 }

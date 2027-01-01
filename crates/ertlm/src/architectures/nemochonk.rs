@@ -194,30 +194,16 @@ impl Linear {
         Self::project_many(backend, input, n, [self]).map(|[out]| out)
     }
 
-    fn project_many<const N: usize>(
-        backend: &Backend,
-        input: &Tensor,
-        n: usize,
-        projections: [&Linear; N],
-    ) -> Result<[Tensor; N], EngineError> {
-        let mut outputs: Vec<Tensor> =
-            projections.iter().map(|p| backend.output(n * p.rows)).collect::<Result<_, _>>()?;
-        let mut products: Vec<(&Weight, &mut Tensor)> =
-            projections.iter().zip(&mut outputs).map(|(p, out)| (&p.weight, out)).collect();
+    fn project_many<const N: usize>(backend: &Backend, input: &Tensor, n: usize, projections: [&Linear; N]) -> Result<[Tensor; N], EngineError> {
+        let mut outputs: Vec<Tensor> = projections.iter().map(|p| backend.output(n * p.rows)).collect::<Result<_, _>>()?;
+        let mut products: Vec<(&Weight, &mut Tensor)> = projections.iter().zip(&mut outputs).map(|(p, out)| (&p.weight, out)).collect();
         backend.matmuls(input, n, &mut products)?;
         outputs.try_into().map_err(|_| EngineError::Invalid("NemoChonk projection count".into()))
     }
 }
 
 impl DenseBlock {
-    fn load(
-        w: &Weights,
-        backend: &Backend,
-        path: &str,
-        suffix: &str,
-        hidden: usize,
-        width: usize,
-    ) -> Result<DenseBlock, EngineError> {
+    fn load(w: &Weights, backend: &Backend, path: &str, suffix: &str, hidden: usize, width: usize) -> Result<DenseBlock, EngineError> {
         Ok(DenseBlock {
             up: Linear::load(w, backend, &format!("{path}.ffn_up{suffix}.weight"), hidden, width)?,
             down: Linear::load(w, backend, &format!("{path}.ffn_down{suffix}.weight"), width, hidden)?,
@@ -272,11 +258,7 @@ impl NemoChonkModel {
         let h: usize = c.hidden;
         let w: &Weights = weights;
         let b: &Backend = &backend;
-        let info: &GGUFTensorInfo = w
-            .split()
-            .tensor("token_embd.weight")
-            .ok_or_else(|| EngineError::Invalid("missing token_embd.weight".into()))?
-            .info;
+        let info: &GGUFTensorInfo = w.split().tensor("token_embd.weight").ok_or_else(|| EngineError::Invalid("missing token_embd.weight".into()))?.info;
         let vocab: usize = usize::try_from(info.rows())
             .ok()
             .filter(|&rows| rows > 0 && rows <= 262_144)
@@ -292,8 +274,7 @@ impl NemoChonkModel {
         let mut experts: Vec<Vec<ExpertMatrices>> = Vec::new();
         for (i, shape) in c.layers.iter().enumerate() {
             let path: String = format!("blk.{i}");
-            let mixer_read: StreamRead =
-                StreamRead::load(w, b, &format!("{path}.hc_attn_read.weight"), &format!("{path}.attn_norm.weight"), h)?;
+            let mixer_read: StreamRead = StreamRead::load(w, b, &format!("{path}.hc_attn_read.weight"), &format!("{path}.attn_norm.weight"), h)?;
             let mixer_post: StreamPost = StreamPost::load(w, &format!("{path}.hc_attn"))?;
             let mixer: Mixer = if shape.recurrent {
                 Mixer::DeltaProduct(Box::new(DeltaProduct::load(w, b, &path, h, c.gdp.shape(c.eps))?))
@@ -311,13 +292,7 @@ impl NemoChonkModel {
             };
             let feed_forward: Option<FeedForward> = match block {
                 Some(block) => Some(FeedForward {
-                    read: StreamRead::load(
-                        w,
-                        b,
-                        &format!("{path}.hc_ffn_read.weight"),
-                        &format!("{path}.ffn_norm.weight"),
-                        h,
-                    )?,
+                    read: StreamRead::load(w, b, &format!("{path}.hc_ffn_read.weight"), &format!("{path}.ffn_norm.weight"), h)?,
                     post: StreamPost::load(w, &format!("{path}.hc_ffn"))?,
                     block,
                 }),
@@ -351,9 +326,7 @@ impl Model for NemoChonkModel {
 
     fn new_sequence(self: Arc<Self>, capacity: usize) -> Result<Box<dyn Sequence>, EngineError> {
         if capacity == 0 || capacity > self.info.context_length {
-            return Err(EngineError::Request(format!(
-                "NemoChonk sequence capacity {capacity} is outside the model context"
-            )));
+            return Err(EngineError::Request(format!("NemoChonk sequence capacity {capacity} is outside the model context")));
         }
         let b: &Backend = &self.backend;
         let mixer: Vec<MixerState> = self
@@ -362,10 +335,9 @@ impl Model for NemoChonkModel {
             .map(|layer| -> Result<MixerState, EngineError> {
                 Ok(match &layer.mixer {
                     Mixer::DeltaProduct(gdp) => MixerState::DeltaProduct(b.recurrent_state(&gdp.shape)?),
-                    Mixer::Attention(attention) => MixerState::Attention(Box::new(AttentionState {
-                        rows: b.kv_cache(attention.c.dim())?,
-                        index: b.key_cache(attention.c.index_dim())?,
-                    })),
+                    Mixer::Attention(attention) => {
+                        MixerState::Attention(Box::new(AttentionState { rows: b.kv_cache(attention.c.dim())?, index: b.key_cache(attention.c.index_dim())? }))
+                    }
                 })
             })
             .collect::<Result<_, _>>()?;
@@ -389,9 +361,7 @@ impl NemoChonkSequence {
             let input: Tensor = layer.mixer_read.run(b, &residual, n, m.eps)?;
             let update: Tensor = match (&layer.mixer, cache) {
                 (Mixer::DeltaProduct(gdp), MixerState::DeltaProduct(state)) => gdp.run(b, &input, n, state)?,
-                (Mixer::Attention(attn), MixerState::Attention(state)) => {
-                    attn.run(b, &input, n, self.length, &mut state.rows, &mut state.index)?
-                }
+                (Mixer::Attention(attn), MixerState::Attention(state)) => attn.run(b, &input, n, self.length, &mut state.rows, &mut state.index)?,
                 _ => return Err(EngineError::Invalid("NemoChonk mixer state mismatch".into())),
             };
             layer.mixer_post.run(b, &mut residual, &update, n)?;
@@ -399,9 +369,7 @@ impl NemoChonkSequence {
                 let input: Tensor = ffn.read.run(b, &residual, n, m.eps)?;
                 let update: Tensor = match (&ffn.block, shortcut) {
                     (FeedForwardBlock::Dense(mlp), _) => mlp.run(b, &input, n)?,
-                    (FeedForwardBlock::Shortcut(experts), Some(shortcut)) => {
-                        experts.run(b, &input, &shortcut, n, m.eps)?
-                    }
+                    (FeedForwardBlock::Shortcut(experts), Some(shortcut)) => experts.run(b, &input, &shortcut, n, m.eps)?,
                     _ => return Err(EngineError::Invalid("NemoChonk MoE shortcut missing".into())),
                 };
                 ffn.post.run(b, &mut residual, &update, n)?;
@@ -478,12 +446,6 @@ impl Sequence for NemoChonkSequence {
                 })
             })
             .collect::<Result<_, _>>()?;
-        Ok(Box::new(NemoChonkSequence {
-            model: Arc::clone(&self.model),
-            mixer,
-            length: self.length,
-            capacity: self.capacity,
-            failed: false,
-        }))
+        Ok(Box::new(NemoChonkSequence { model: Arc::clone(&self.model), mixer, length: self.length, capacity: self.capacity, failed: false }))
     }
 }

@@ -69,11 +69,7 @@ impl Manifold {
             _ => false,
         };
         if s == 0 || !shapes_ok {
-            return Err(EngineError::Invalid(format!(
-                "hyper-connection of {s} streams with {} scales and {} biases",
-                self.scale.len(),
-                self.base.len()
-            )));
+            return Err(EngineError::Invalid(format!("hyper-connection of {s} streams with {} scales and {} biases", self.scale.len(), self.base.len())));
         }
         Ok(())
     }

@@ -73,13 +73,7 @@ impl Shortcut {
         routing.validate()?;
         let experts = up.into_iter().zip(down).map(|(up, down)| ExpertMatrices { gate: None, up, down }).collect();
         let shortcut = Shortcut {
-            read: StreamRead::load(
-                w,
-                b,
-                &format!("{path}.hc_moe_read.weight"),
-                &format!("{path}.ffn_pre_exp_norm.weight"),
-                h,
-            )?,
+            read: StreamRead::load(w, b, &format!("{path}.hc_moe_read.weight"), &format!("{path}.ffn_pre_exp_norm.weight"), h)?,
             router: Linear::load(w, b, &format!("{path}.ffn_gate_inp.weight"), h, c.experts)?,
             latent_down: Linear::load(w, b, &format!("{path}.ffn_latent_down.weight"), h, c.latent)?,
             latent_up: Linear::load(w, b, &format!("{path}.ffn_latent_up.weight"), c.latent, h)?,
@@ -91,17 +85,9 @@ impl Shortcut {
         Ok((shortcut, experts))
     }
 
-    pub(super) fn run(
-        &self,
-        b: &Backend,
-        input: &Tensor,
-        shortcut: &Tensor,
-        n: usize,
-        eps: f32,
-    ) -> Result<Tensor, EngineError> {
+    pub(super) fn run(&self, b: &Backend, input: &Tensor, shortcut: &Tensor, n: usize, eps: f32) -> Result<Tensor, EngineError> {
         let [logits, latent] = Linear::project_many(b, shortcut, n, [&self.router, &self.latent_down])?;
-        let experts =
-            self.experts.as_ref().ok_or_else(|| EngineError::Invalid("NemoChonk experts not placed".into()))?;
+        let experts = self.experts.as_ref().ok_or_else(|| EngineError::Invalid("NemoChonk experts not placed".into()))?;
         let mut combined: Tensor = b.output(latent.len())?;
         b.moe(&latent, n, &logits, None, experts, &self.routing, None, &mut combined)?;
         let mut normalized: Tensor = b.output(latent.len())?;

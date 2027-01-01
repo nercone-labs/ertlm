@@ -23,12 +23,7 @@ impl LogitRows<'_> {
         }
     }
 
-    pub(crate) fn finish(
-        self,
-        backend: &Backend,
-        logits: Tensor,
-        vocabulary: usize,
-    ) -> Result<Vec<Vec<f32>>, EngineError> {
+    pub(crate) fn finish(self, backend: &Backend, logits: Tensor, vocabulary: usize) -> Result<Vec<Vec<f32>>, EngineError> {
         if let Self::Greedy(ids) = self {
             backend.greedy(logits, vocabulary, ids)?;
             Ok(Vec::new())
@@ -40,17 +35,11 @@ impl LogitRows<'_> {
 
 /// Check every id and the full range before decoding a row or changing
 /// sequence state. This also covers direct callers of Sequence.
-pub(crate) fn check_batch(
-    tokens: &[u32],
-    length: usize,
-    capacity: usize,
-    vocabulary: usize,
-) -> Result<usize, EngineError> {
+pub(crate) fn check_batch(tokens: &[u32], length: usize, capacity: usize, vocabulary: usize) -> Result<usize, EngineError> {
     if tokens.is_empty() {
         return Err(EngineError::Request("no tokens to run".into()));
     }
-    let end =
-        length.checked_add(tokens.len()).ok_or_else(|| EngineError::Request("sequence length overflow".into()))?;
+    let end = length.checked_add(tokens.len()).ok_or_else(|| EngineError::Request("sequence length overflow".into()))?;
     if end > capacity {
         return Err(EngineError::Request(format!("{end} tokens exceed the capacity of {capacity}")));
     }
@@ -70,8 +59,7 @@ pub(crate) fn logit_rows(values: Vec<f32>, vocabulary: usize) -> Result<Vec<Vec<
         return Ok(vec![values]);
     }
     let mut rows = Vec::new();
-    rows.try_reserve_exact(values.len() / vocabulary)
-        .map_err(|_| EngineError::OutOfMemory("cannot allocate logit rows".into()))?;
+    rows.try_reserve_exact(values.len() / vocabulary).map_err(|_| EngineError::OutOfMemory("cannot allocate logit rows".into()))?;
     for row in values.chunks_exact(vocabulary) {
         rows.push(HostValues::copy(row)?);
     }

@@ -72,11 +72,7 @@ impl DraftModel {
                 return Err(EngineError::Invalid(format!("draft vocabulary differs at token {i}")));
             }
         }
-        Ok(Self {
-            model: draft.model,
-            context: draft.context_length.min(target.context_length),
-            chunk: draft.prefill_chunk,
-        })
+        Ok(Self { model: draft.model, context: draft.context_length.min(target.context_length), chunk: draft.prefill_chunk })
     }
 
     pub(super) fn start(&self, engine: &Engine, request: &GenerationRequest, waited: &mut f64) -> Option<Draft<'_>> {
@@ -104,13 +100,7 @@ impl DraftModel {
 }
 
 impl Draft<'_> {
-    pub(super) fn propose(
-        &mut self,
-        history: &[u32],
-        token: u32,
-        limit: usize,
-        request: &GenerationRequest,
-    ) -> Result<Vec<u32>, EngineError> {
+    pub(super) fn propose(&mut self, history: &[u32], token: u32, limit: usize, request: &GenerationRequest) -> Result<Vec<u32>, EngineError> {
         self.branch = None;
         let limit = limit.min(self.window.width).min(self.model.context.saturating_sub(history.len()));
         if limit == 0 || request.cancelled() {
@@ -118,9 +108,7 @@ impl Draft<'_> {
         }
         let mut guesses = Vec::new();
         // Leave room for the current token in the target verification pass.
-        guesses
-            .try_reserve_exact(limit.saturating_add(1))
-            .map_err(|_| EngineError::OutOfMemory("cannot allocate draft window".into()))?;
+        guesses.try_reserve_exact(limit.saturating_add(1)).map_err(|_| EngineError::OutOfMemory("cannot allocate draft window".into()))?;
         // Catch up with any accepted suffix (including prompt lookup)
         // in batches, feeding only tokens committed by the target.
         let Some(mut gap) = history.get(self.sequence.len()..) else {
@@ -138,8 +126,7 @@ impl Draft<'_> {
         let input = if gap.is_empty() {
             std::slice::from_ref(&token)
         } else {
-            seed.try_reserve_exact(gap.len().saturating_add(1))
-                .map_err(|_| EngineError::OutOfMemory("cannot allocate draft input".into()))?;
+            seed.try_reserve_exact(gap.len().saturating_add(1)).map_err(|_| EngineError::OutOfMemory("cannot allocate draft input".into()))?;
             seed.extend_from_slice(gap);
             seed.push(token);
             &seed

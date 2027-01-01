@@ -93,13 +93,7 @@ impl DeltaNetWeights {
         Ok(b.matmuls(&out, n, &mut [(&self.output, y)])?)
     }
 
-    pub(super) fn restore(
-        &self,
-        b: &Backend,
-        state: &mut RecurrentState,
-        saved: DeltaUndo,
-        kept: usize,
-    ) -> Result<(), EngineError> {
+    pub(super) fn restore(&self, b: &Backend, state: &mut RecurrentState, saved: DeltaUndo, kept: usize) -> Result<(), EngineError> {
         let mut before = saved.state;
         if let Some(inputs) = saved.replay {
             let inner = self.shape.value_heads * self.shape.value_dim;

@@ -27,12 +27,7 @@ impl<'a> ExpertParts<'a> {
     /// expert kernels read them (gate and up alike, rows of whole blocks).
     pub fn shape(&self) -> Option<ExpertShape> {
         let (gate, up, down) = (&self.gate.place, &self.up.place, &self.down.place);
-        let shape = ExpertShape {
-            hidden: gate.columns,
-            ff: gate.rows,
-            gate_type: gate.element_type,
-            down_type: down.element_type,
-        };
+        let shape = ExpertShape { hidden: gate.columns, ff: gate.rows, gate_type: gate.element_type, down_type: down.element_type };
         let fits = Device::takes_experts(shape)
             && (up.rows, up.columns, up.element_type) == (gate.rows, gate.columns, gate.element_type)
             && (down.rows, down.columns) == (gate.columns, gate.rows)
@@ -78,11 +73,7 @@ impl Backend {
 
     /// The layout of experts in one buffer, one after another, until `limit`
     /// bytes are reached, and the bytes.
-    pub(super) fn packed_layout<'a>(
-        &self,
-        experts: impl Iterator<Item = &'a ExpertMatrices>,
-        limit: usize,
-    ) -> (Vec<ExpertLayout>, usize) {
+    pub(super) fn packed_layout<'a>(&self, experts: impl Iterator<Item = &'a ExpertMatrices>, limit: usize) -> (Vec<ExpertLayout>, usize) {
         let mut layouts = Vec::new();
         let mut bytes = 0;
         for expert in experts {

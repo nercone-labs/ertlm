@@ -23,8 +23,7 @@ impl Profile {
 impl Drop for Profile {
     fn drop(&mut self) {
         let table = self.table.locked();
-        let mut rows: Vec<(&str, u64, f64)> =
-            table.iter().map(|(name, (calls, time))| (*name, *calls, time.as_secs_f64())).collect();
+        let mut rows: Vec<(&str, u64, f64)> = table.iter().map(|(name, (calls, time))| (*name, *calls, time.as_secs_f64())).collect();
         rows.sort_by(|a, b| b.2.total_cmp(&a.2));
         let total: f64 = rows.iter().map(|row| row.2).sum();
         // (Nobody may read it any more: that is no reason to panic while dropping.)

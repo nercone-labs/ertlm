@@ -30,12 +30,7 @@ pub struct Matrix {
 impl Matrix {
     /// `tensor`, which belongs to a file of `split`, as `rows` rows of
     /// `columns` elements.
-    pub fn new(
-        split: &Arc<GGUFSplit>,
-        tensor: GGUFTensor<'_>,
-        columns: usize,
-        rows: usize,
-    ) -> Result<Matrix, ComputeError> {
+    pub fn new(split: &Arc<GGUFSplit>, tensor: GGUFTensor<'_>, columns: usize, rows: usize) -> Result<Matrix, ComputeError> {
         let (name, element_type) = (&tensor.info.name, tensor.info.element_type);
         if element_type.is_integer() {
             return Err(ComputeError::Unsupported(format!("{name} has integer type {}", element_type.name())));
@@ -47,9 +42,7 @@ impl Matrix {
         let data: &[u8] = tensor.data();
         let row_bytes: usize = tensor.info.row_bytes() as usize;
         let layout = element_type.layout();
-        if !columns.is_multiple_of(layout.elements)
-            || columns / layout.elements * layout.bytes != row_bytes
-            || row_bytes.checked_mul(rows) != Some(data.len())
+        if !columns.is_multiple_of(layout.elements) || columns / layout.elements * layout.bytes != row_bytes || row_bytes.checked_mul(rows) != Some(data.len())
         {
             return Err(ComputeError::Invalid(format!("{name} does not hold {rows} rows of {columns} elements")));
         }

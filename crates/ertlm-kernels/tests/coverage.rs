@@ -45,9 +45,7 @@ impl Compiled {
 
     #[cfg(target_arch = "x86_64")]
     fn is_for_this_processor() -> bool {
-        std::arch::is_x86_feature_detected!("avx2")
-            && std::arch::is_x86_feature_detected!("fma")
-            && std::arch::is_x86_feature_detected!("f16c")
+        std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") && std::arch::is_x86_feature_detected!("f16c")
     }
 
     #[cfg(not(target_arch = "x86_64"))]
@@ -67,9 +65,7 @@ fn check_products(device: &Arc<Device>, f: &Fixture, rows: usize, n: usize) -> R
     for (i, got) in out.download_f32(n * rows)?.into_iter().enumerate().step_by(37) {
         let (token, row) = (i / rows, i % rows);
         let pairs = values[row * columns..][..columns].iter().zip(&x[token * columns..][..columns]);
-        let (sum, size) = pairs.fold((0.0f64, 0.0f64), |(sum, size), (a, b)| {
-            (sum + f64::from(*a) * f64::from(*b), size + f64::from(a.abs()))
-        });
+        let (sum, size) = pairs.fold((0.0f64, 0.0f64), |(sum, size), (a, b)| (sum + f64::from(*a) * f64::from(*b), size + f64::from(a.abs())));
         // (Inputs, none above 1, may be rounded to eight bits: by 1/254 at most.)
         let error = (f64::from(got) - sum).abs();
         assert!(error <= size / 254.0, "{name}, {n} tokens: token {token} row {row}: {got}, exactly {sum}");

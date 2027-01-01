@@ -71,15 +71,7 @@ fn convolve(x: &[f32], history: &[f32], conv: &[f32], out: &mut [f32], channels:
 /// The last `taps - 1` inputs become the history. With `keeps_first`, `first`
 /// gets the history as it is after the first token.
 #[kernel]
-fn update_history(
-    x: &[f32],
-    history: &mut [f32],
-    first: &mut [f32],
-    channels: u32,
-    tokens: u32,
-    #[constant] taps: u32,
-    #[constant] keeps_first: bool,
-) {
+fn update_history(x: &[f32], history: &mut [f32], first: &mut [f32], channels: u32, tokens: u32, #[constant] taps: u32, #[constant] keeps_first: bool) {
     let c = Global::id().x;
     let held = host!(taps - 1);
     // Every row above `i` still is the old history when row `i` is written.
@@ -185,8 +177,7 @@ fn delta_by_token(
     for token in 0..sizes.tokens {
         let start = token * sizes.channels;
         let of_head = token * sizes.value_heads + head;
-        let decay =
-            host!(DeltaPlan::decay(sizes, alpha.at(of_head).get(), a.at(head).get(), dt_bias.at(head).get())).exp();
+        let decay = host!(DeltaPlan::decay(sizes, alpha.at(of_head).get(), a.at(head).get(), dt_bias.at(head).get())).exp();
         let query = start + key_head * plan.key_dim + part * plan.rows();
         #[unroll]
         for update in 0..plan.updates {
@@ -196,9 +187,7 @@ fn delta_by_token(
                 held.set(kept);
                 kept * x[key + row]
             });
-            let values = start
-                + (plan.updates + 1) * sizes.key_heads * plan.key_dim
-                + (update * sizes.value_heads + head) * sizes.value_dim;
+            let values = start + (plan.updates + 1) * sizes.key_heads * plan.key_dim + (update * sizes.value_heads + head) * sizes.value_dim;
             let value = if has_column { x[values + column] } else { 0.0 };
             let weight = Activations::sigmoid(beta[(token * plan.updates + update) * sizes.value_heads + head]);
             let change = (value - plan.sum(memory)) * weight;
@@ -330,16 +319,7 @@ impl ChunkPlan {
 /// What [`delta_by_chunk`] needs of the tokens alone, for all chunks at once:
 /// a workgroup for each chunk and head.
 #[kernel(workgroup = plan.chunk * plan.chunk)]
-fn prepare_chunks(
-    x: &[f32],
-    alpha: &[f32],
-    beta: &[f32],
-    a: &[f32],
-    dt_bias: &[f32],
-    sizes: DeltaSizes,
-    prepared: &mut [f32],
-    #[constant] plan: ChunkPlan,
-) {
+fn prepare_chunks(x: &[f32], alpha: &[f32], beta: &[f32], a: &[f32], dt_bias: &[f32], sizes: DeltaSizes, prepared: &mut [f32], #[constant] plan: ChunkPlan) {
     let body = || {
         let (head, key_head) = (Group::id().y, Group::id().y % sizes.key_heads);
         let (chunk, d, threads) = (plan.chunk, plan.key_dim, host!(plan.chunk * plan.chunk));
@@ -370,8 +350,7 @@ fn prepare_chunks(
         if me < chunk {
             let exists = me < length;
             let of_head = (start + me.min(length - 1)) * sizes.value_heads + head;
-            let decay =
-                host!(DeltaPlan::decay(sizes, alpha.at(of_head).get(), a.at(head).get(), dt_bias.at(head).get()));
+            let decay = host!(DeltaPlan::decay(sizes, alpha.at(of_head).get(), a.at(head).get(), dt_bias.at(head).get()));
             let weight = Activations::sigmoid(beta[of_head]);
             logarithms[me] = if exists { decay } else { 0.0 };
             weights[me] = if exists { weight } else { 0.0 };
@@ -454,14 +433,7 @@ fn prepare_chunks(
 /// how long a chunk takes: the lanes keep all in registers and hand each
 /// other what they need, without shared memory or barriers.
 #[kernel(workgroup = plan.lanes)]
-fn delta_by_chunk(
-    x: &[f32],
-    prepared: &[f32],
-    sizes: DeltaSizes,
-    state: &mut [f32],
-    out: &mut [f32],
-    #[constant] plan: ChunkPlan,
-) {
+fn delta_by_chunk(x: &[f32], prepared: &[f32], sizes: DeltaSizes, state: &mut [f32], out: &mut [f32], #[constant] plan: ChunkPlan) {
     let body = || {
         let (head, key_head) = (Group::id().y, Group::id().y % sizes.key_heads);
         let lane = Subgroup::lane();
@@ -475,12 +447,8 @@ fn delta_by_chunk(
         let has_column = column < sizes.value_dim;
         // Where a row of a column of the state is. Beyond the last column the
         // last is read, and nothing written.
-        let place = |row: u32, slot: u32| {
-            (head * d + first_row + row) * sizes.value_dim + (first_column + slot).min(sizes.value_dim - 1)
-        };
-        let held: Vec<Vec<Place<f32>>> = (0..columns)
-            .map(|slot| (0..rows).map(|row| Flow::variable(state.at(place(row, slot)).get())).collect())
-            .collect();
+        let place = |row: u32, slot: u32| (head * d + first_row + row) * sizes.value_dim + (first_column + slot).min(sizes.value_dim - 1);
+        let held: Vec<Vec<Place<f32>>> = (0..columns).map(|slot| (0..rows).map(|row| Flow::variable(state.at(place(row, slot)).get())).collect()).collect();
         for start in (0..sizes.tokens).step_by(chunk) {
             let length = (sizes.tokens - start).min(chunk);
             let entry = (start / chunk * sizes.value_heads + head) * plan.prepared();
@@ -492,9 +460,7 @@ fn delta_by_chunk(
             // `prepared`, and are not written.)
             let token = |t: u32| (start + (length - 1).min(t)) * sizes.channels;
             let read = |first: Expr<u32>| -> Vec<Vec<Expr<f32>>> {
-                (0..chunk)
-                    .map(|t| (0..rows).map(|row| x.at(token(t) + first + row).get()).collect::<Vec<_>>())
-                    .collect()
+                (0..chunk).map(|t| (0..rows).map(|row| x.at(token(t) + first + row).get()).collect::<Vec<_>>()).collect()
             };
             let of_head = key_head * d + first_row;
             let queries: Vec<Vec<Expr<f32>>> = read(of_head);
@@ -514,8 +480,7 @@ fn delta_by_chunk(
             );
             // The updates of the lane's column, in the lanes of the keys and then
             // in all.
-            let missing: Vec<Expr<f32>> =
-                values.into_iter().zip(given.iter().copied()).map(|(value, given)| value - given).collect();
+            let missing: Vec<Expr<f32>> = values.into_iter().zip(given.iter().copied()).map(|(value, given)| value - given).collect();
             let updates: Vec<Expr<f32>> = (0..chunk)
                 .map(|t| {
                     let sum = missing.iter().copied().zip(0..t + 1).map(|(missing, s)| of_updates(t, s) * missing);
@@ -531,12 +496,10 @@ fn delta_by_chunk(
                 }
             }
             let keep = host!(decay(chunk - 1));
-            let weighted: Vec<Expr<f32>> =
-                updates.iter().copied().zip(0..chunk).map(|(update, t)| update * rest(t)).collect();
+            let weighted: Vec<Expr<f32>> = updates.iter().copied().zip(0..chunk).map(|(update, t)| update * rest(t)).collect();
             #[unroll]
             for (slot, held) in (0u32..).zip(held.iter()) {
-                let updates: Vec<Expr<f32>> =
-                    weighted.iter().map(|update| host!(Subgroup::shuffle(*update, slot.constant()))).collect();
+                let updates: Vec<Expr<f32>> = weighted.iter().map(|update| host!(Subgroup::shuffle(*update, slot.constant()))).collect();
                 #[unroll]
                 for (row, held) in held.iter().enumerate() {
                     let added = host!(keys.iter().zip(&updates).map(|(keys, update)| keys[row] * *update));
@@ -562,16 +525,7 @@ fn delta_by_chunk(
 /// `out = norm(out) * f(z)`, or `norm(out * f(z))`: one workgroup for each of
 /// the `heads` heads of a token.
 #[kernel(workgroup = threads)]
-fn gate_outputs(
-    out: &mut [f32],
-    z: &[f32],
-    norm: &[f32],
-    eps: f32,
-    width: u32,
-    heads: u32,
-    #[constant] gate: GateActivation,
-    #[constant] threads: u32,
-) {
+fn gate_outputs(out: &mut [f32], z: &[f32], norm: &[f32], eps: f32, width: u32, heads: u32, #[constant] gate: GateActivation, #[constant] threads: u32) {
     let (me, start) = (Local::index(), Group::id().x * width);
     let gates_first = host!(gate == GateActivation::SiLUFirst);
     let gate_of = |i: Expr<u32>| {
@@ -642,15 +596,7 @@ fn gate_ngrams(
 
 /// `hidden += gated + silu(sum_k conv[k, c] * inputs[t + k * dilation, c])`.
 #[kernel]
-fn convolve_ngrams(
-    inputs: &[f32],
-    gated: &[f32],
-    conv: &[f32],
-    hidden: &mut [f32],
-    channels: u32,
-    dilation: u32,
-    #[constant] taps: u32,
-) {
+fn convolve_ngrams(inputs: &[f32], gated: &[f32], conv: &[f32], hidden: &mut [f32], channels: u32, dilation: u32, #[constant] taps: u32) {
     let (c, token) = (Global::id().x, Global::id().y);
     let mut sum = 0.0f32;
     #[unroll]
@@ -734,10 +680,7 @@ impl Device {
         let (x, scratch) = (d.qkv.typed::<f32>(total)?, self.alloc(total * 4)?);
         let mixed = scratch.typed::<f32>(total)?;
         let past = if held > 0 { history.typed(held)? } else { unused.clone() };
-        self.run(
-            convolve(&x, &past, &d.conv.floats()?, &mixed, sizes.channels, taps),
-            [sizes.channels, sizes.tokens].into(),
-        )?;
+        self.run(convolve(&x, &past, &d.conv.floats()?, &mixed, sizes.channels, taps), [sizes.channels, sizes.tokens].into())?;
         let (first_history, first_state) = match first {
             Some((history, state)) if held > 0 => (Some(history.typed::<f32>(held)?), Some(state.typed(states)?)),
             Some((_, state)) => (None, Some(state.typed::<f32>(states)?)),

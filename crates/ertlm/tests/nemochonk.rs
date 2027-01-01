@@ -151,25 +151,16 @@ impl TestWeights {
         self.norm(&format!("{path}.{block}_norm.weight"), Shape::HIDDEN);
         self.tensor(&format!("{path}.hc_{block}_read.weight"), &[3], &[0.17, 0.26, 0.85]);
         self.tensor(&format!("{path}.hc_{block}_write.weight"), &[3], &[0.12, 0.49, 0.78]);
-        self.tensor(
-            &format!("{path}.hc_{block}_mix.weight"),
-            &[3, 3],
-            &[0.91, 0.03, 0.01, 0.02, 0.89, 0.04, 0.05, 0.01, 0.98],
-        );
+        self.tensor(&format!("{path}.hc_{block}_mix.weight"), &[3, 3], &[0.91, 0.03, 0.01, 0.02, 0.89, 0.04, 0.05, 0.01, 0.98]);
     }
 
     fn gdp(&mut self, path: &str) {
         use Shape as S;
         let q: u64 = S::GDP_HEADS * S::GDP_KEY;
         let v: u64 = S::GDP_HEADS * S::GDP_VALUE;
-        for (name, width) in [
-            ("attn_q", q),
-            ("attn_k", q * 3),
-            ("attn_v", v * 3),
-            ("attn_gate", v),
-            ("ssm_alpha", S::GDP_HEADS),
-            ("ssm_beta", S::GDP_HEADS * 3),
-        ] {
+        for (name, width) in
+            [("attn_q", q), ("attn_k", q * 3), ("attn_v", v * 3), ("attn_gate", v), ("ssm_alpha", S::GDP_HEADS), ("ssm_beta", S::GDP_HEADS * 3)]
+        {
             self.matrix(&format!("{path}.{name}.weight"), S::HIDDEN, width);
         }
         self.matrix(&format!("{path}.attn_output.weight"), v, S::HIDDEN);
@@ -228,8 +219,7 @@ impl TestWeights {
     fn open(self) -> Weights {
         static CALLS: AtomicUsize = AtomicUsize::new(0);
         let call: usize = CALLS.fetch_add(1, Ordering::Relaxed);
-        let path: PathBuf =
-            std::env::temp_dir().join(format!("ertlm-test-{}-{call}-nemochonk.gguf", std::process::id()));
+        let path: PathBuf = std::env::temp_dir().join(format!("ertlm-test-{}-{call}-nemochonk.gguf", std::process::id()));
         self.write(&path);
         let split: GGUFSplit = GGUFSplit::open_paths(std::slice::from_ref(&path), GGUFLimits::default()).unwrap();
         std::fs::remove_file(path).unwrap();
@@ -253,8 +243,7 @@ fn export_reference_inputs() {
 
 #[test]
 fn rejects_multiple_key_value_heads() {
-    let result: Result<Arc<dyn Model>, ertlm::EngineError> =
-        TestWeights::new(false, false, true).load(&Devices::cpu(true));
+    let result: Result<Arc<dyn Model>, ertlm::EngineError> = TestWeights::new(false, false, true).load(&Devices::cpu(true));
     assert!(matches!(result, Err(ertlm::EngineError::Invalid(_))));
 }
 
@@ -273,10 +262,8 @@ fn compare(actual: &[f32], reference: &[f32], tolerance: f32) {
 
 #[test]
 fn score_and_logit_bias_match_llama_cpp() {
-    let fixtures: [(bool, bool, &[u8]); 2] = [
-        (false, true, include_bytes!("data/nemochonk-score.logits.bin")),
-        (true, false, include_bytes!("data/nemochonk-logit.logits.bin")),
-    ];
+    let fixtures: [(bool, bool, &[u8]); 2] =
+        [(false, true, include_bytes!("data/nemochonk-score.logits.bin")), (true, false, include_bytes!("data/nemochonk-logit.logits.bin"))];
     for (logit_bias, pad_rank, bytes) in fixtures {
         let positions: usize = u32::from_le_bytes(bytes[..4].try_into().unwrap()) as usize;
         let vocabulary: usize = u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize;

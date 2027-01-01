@@ -6,8 +6,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
 use ertlm_device::{
-    AttentionSource, BlockSelection, Device, DeviceBuffer, DeviceInfo, DeviceSettings, HeadNorm as DeviceHeadNorm,
-    KeyGroups, KeyQuery, PagedIndexer, PagedKV, PagedKeys, Rotation, Turn,
+    AttentionSource, BlockSelection, Device, DeviceBuffer, DeviceInfo, DeviceSettings, HeadNorm as DeviceHeadNorm, KeyGroups, KeyQuery, PagedIndexer, PagedKV,
+    PagedKeys, Rotation, Turn,
 };
 
 use crate::caches::CachePages;
@@ -18,8 +18,8 @@ use crate::experts::{CallQueue, Copier, CopyRing, ExpertCaches, Experts};
 use crate::lock::Locked;
 use crate::matrix::Matrix;
 use crate::operands::{
-    Activation, AttentionInput, AttentionShape, BlockSelectShape, DeltaNetInput, DeltaNetShape, HeadLayout, HeadNorm,
-    HeadRope, KeyChoice, NgramMixInput, SharedExpert,
+    Activation, AttentionInput, AttentionShape, BlockSelectShape, DeltaNetInput, DeltaNetShape, HeadLayout, HeadNorm, HeadRope, KeyChoice, NgramMixInput,
+    SharedExpert,
 };
 use crate::options::DeviceOptions;
 use crate::profile::Profile;
@@ -111,11 +111,7 @@ impl Backend {
         // Passes are short where the device uses the host's memory, and there is no other for pages.
         let unified = device.info().unified_memory;
         let kv_floor = if unified { options.kv_floor.min(device.margin() / 2) } else { options.kv_floor };
-        let caches = Arc::new(CachePages::new(
-            options.kv_type,
-            kv_floor,
-            options.kv_positions.unwrap_or(DeviceOptions::DEFAULT_KV_POSITIONS),
-        ));
+        let caches = Arc::new(CachePages::new(options.kv_type, kv_floor, options.kv_positions.unwrap_or(DeviceOptions::DEFAULT_KV_POSITIONS)));
         // An allocation that finds no memory takes what caches left unused, then experts'.
         // (The pages hold the device, which holds this.)
         let (reclaimed, pages) = (Arc::clone(&expert_caches), Arc::downgrade(&caches));
@@ -179,8 +175,7 @@ impl Backend {
         if let Some(processor) = self.processor.get() {
             return Ok(processor);
         }
-        let info = Device::processor()
-            .ok_or_else(|| ComputeError::Unsupported("Mibri has no kernels for this processor".into()))?;
+        let info = Device::processor().ok_or_else(|| ComputeError::Unsupported("Mibri has no kernels for this processor".into()))?;
         let opened = Device::open(&info, Backend::settings(&self.options, None))?;
         // (Another thread may have been faster.)
         Ok(self.processor.get_or_init(|| opened))
@@ -188,11 +183,7 @@ impl Backend {
 
     /// Run `f` as operation `name`: when profiling, wait for the device
     /// before and after and count the time.
-    pub(crate) fn timed<T>(
-        &self,
-        name: &'static str,
-        f: impl FnOnce() -> Result<T, ComputeError>,
-    ) -> Result<T, ComputeError> {
+    pub(crate) fn timed<T>(&self, name: &'static str, f: impl FnOnce() -> Result<T, ComputeError>) -> Result<T, ComputeError> {
         let Some(profile) = &self.profile else { return f() };
         self.device.synchronize()?;
         let started = Instant::now();
@@ -243,13 +234,7 @@ impl Backend {
 
     /// `rope` with its table of frequencies.
     fn rotation<'a>(rope: &Rope, table: &'a DeviceBuffer) -> Rotation<'a> {
-        Rotation {
-            inverse_frequencies: table,
-            pairs: rope.dimensions / 2,
-            offset: rope.offset,
-            interleaved: rope.interleaved,
-            magnitude: rope.magnitude(),
-        }
+        Rotation { inverse_frequencies: table, pairs: rope.dimensions / 2, offset: rope.offset, interleaved: rope.interleaved, magnitude: rope.magnitude() }
     }
 
     pub(crate) fn check(condition: bool, what: &str) -> Result<(), ComputeError> {
@@ -257,9 +242,7 @@ impl Backend {
     }
 
     fn tensor_bytes(len: usize) -> Result<usize, ComputeError> {
-        len.checked_mul(size_of::<f32>())
-            .filter(|bytes| *bytes <= isize::MAX as usize)
-            .ok_or_else(|| ComputeError::Invalid("tensor byte size overflow".into()))
+        len.checked_mul(size_of::<f32>()).filter(|bytes| *bytes <= isize::MAX as usize).ok_or_else(|| ComputeError::Invalid("tensor byte size overflow".into()))
     }
 
     /// The name for messages: the device's as a user names it (see
@@ -285,11 +268,7 @@ impl Backend {
         &self,
         tensors: impl Iterator<Item = &'a ertlm_gguf::GGUFTensorInfo>,
     ) -> Result<impl Fn(&Matrix) -> Result<Weight, ComputeError>, ComputeError> {
-        let plan = if self.options.copy_tokens > 1 && !self.is_unified() {
-            dense::Plan::new(tensors, self.room())
-        } else {
-            dense::Plan::default()
-        };
+        let plan = if self.options.copy_tokens > 1 && !self.is_unified() { dense::Plan::new(tensors, self.room()) } else { dense::Plan::default() };
         Ok(move |m: &Matrix| plan.place(self, m))
     }
 
@@ -354,14 +333,7 @@ impl Backend {
     /// `out = x / rms(x) * weight` where each row of `weight.len()` values is
     /// normalized in groups of `group` values (`rms` taken over one group),
     /// and every group has its own part of `weight`.
-    pub fn group_rms_norm(
-        &self,
-        x: &Tensor,
-        weight: &Tensor,
-        group: usize,
-        eps: f32,
-        out: &mut Tensor,
-    ) -> Result<(), ComputeError> {
+    pub fn group_rms_norm(&self, x: &Tensor, weight: &Tensor, group: usize, eps: f32, out: &mut Tensor) -> Result<(), ComputeError> {
         self.timed("group_rms_norm", || {
             Backend::check(group > 0 && weight.len > 0 && weight.len.is_multiple_of(group), "norm group")?;
             Backend::check(x.len == out.len && x.len.is_multiple_of(weight.len), "norm sizes")?;
@@ -407,22 +379,10 @@ impl Backend {
     /// streams: `out[t] = mean_s(normed[t, s] * sigmoid(gate[t, s]))` for the
     /// `n` tokens. `normed` and `gate` hold per token `streams` rows of
     /// `out`'s width.
-    pub fn hyper_mix(
-        &self,
-        normed: &Tensor,
-        gate: &Tensor,
-        n: usize,
-        streams: usize,
-        out: &mut Tensor,
-    ) -> Result<(), ComputeError> {
+    pub fn hyper_mix(&self, normed: &Tensor, gate: &Tensor, n: usize, streams: usize, out: &mut Tensor) -> Result<(), ComputeError> {
         self.timed("hyper_mix", || {
             Backend::check(
-                n > 0
-                    && streams > 0
-                    && normed.len == gate.len
-                    && out.len > 0
-                    && out.len.checked_mul(streams) == Some(normed.len)
-                    && out.len.is_multiple_of(n),
+                n > 0 && streams > 0 && normed.len == gate.len && out.len > 0 && out.len.checked_mul(streams) == Some(normed.len) && out.len.is_multiple_of(n),
                 "hyper-connection mix sizes",
             )?;
             let width: usize = out.len / n;
@@ -446,20 +406,14 @@ impl Backend {
         normed: &mut Tensor,
     ) -> Result<(), ComputeError> {
         // One pass when each stream of a row is one group of the norm.
-        if streams == 0
-            || group.checked_mul(streams) != Some(norm.len)
-            || block.len.checked_mul(streams) != Some(residual.len)
-        {
+        if streams == 0 || group.checked_mul(streams) != Some(norm.len) || block.len.checked_mul(streams) != Some(residual.len) {
             self.hyper_combine(residual, block, weights, streams)?;
             return self.group_rms_norm(residual, norm, group, eps, normed);
         }
         self.timed("hyper_combine_norm", || {
             Backend::check(weights.len.is_multiple_of(streams), "hyper-connection combine sizes")?;
             let n: usize = weights.len / streams;
-            Backend::check(
-                n > 0 && group > 0 && n.checked_mul(group) == Some(block.len) && normed.len == residual.len,
-                "hyper-connection combine rows",
-            )?;
+            Backend::check(n > 0 && group > 0 && n.checked_mul(group) == Some(block.len) && normed.len == residual.len, "hyper-connection combine rows")?;
             Ok(self.device.hyper_combine_norm(
                 &mut residual.buffer,
                 &block.buffer,
@@ -476,43 +430,21 @@ impl Backend {
 
     /// The output of a block added to a hyper-connected residual:
     /// `residual[t, s] += block[t] * 2 * sigmoid(weights[t, s])`.
-    pub fn hyper_combine(
-        &self,
-        residual: &mut Tensor,
-        block: &Tensor,
-        weights: &Tensor,
-        streams: usize,
-    ) -> Result<(), ComputeError> {
+    pub fn hyper_combine(&self, residual: &mut Tensor, block: &Tensor, weights: &Tensor, streams: usize) -> Result<(), ComputeError> {
         self.timed("hyper_combine", || {
             Backend::check(
-                streams > 0
-                    && block.len > 0
-                    && block.len.checked_mul(streams) == Some(residual.len)
-                    && weights.len.is_multiple_of(streams),
+                streams > 0 && block.len > 0 && block.len.checked_mul(streams) == Some(residual.len) && weights.len.is_multiple_of(streams),
                 "hyper-connection combine sizes",
             )?;
             let n: usize = weights.len / streams;
             Backend::check(n > 0 && block.len.is_multiple_of(n), "hyper-connection combine rows")?;
-            Ok(self.device.hyper_combine(
-                &mut residual.buffer,
-                &block.buffer,
-                &weights.buffer,
-                n,
-                streams,
-                block.len / n,
-            )?)
+            Ok(self.device.hyper_combine(&mut residual.buffer, &block.buffer, &weights.buffer, n, streams, block.len / n)?)
         })
     }
 
     /// Add `value` to each stream of a hyper-connected residual as far as the
     /// stream asks for it (see [`Device::add_gated`]).
-    pub fn add_gated(
-        &self,
-        hidden: &mut Tensor,
-        [key, value, weight]: [&Tensor; 3],
-        [n, streams, width]: [usize; 3],
-        eps: f32,
-    ) -> Result<(), ComputeError> {
+    pub fn add_gated(&self, hidden: &mut Tensor, [key, value, weight]: [&Tensor; 3], [n, streams, width]: [usize; 3], eps: f32) -> Result<(), ComputeError> {
         self.timed("add_gated", || {
             let (key, value, weight) = (&key.buffer, &value.buffer, &weight.buffer);
             Ok(self.device.add_gated(n, [streams, width], key, value, weight, eps, &mut hidden.buffer)?)
@@ -544,12 +476,7 @@ impl Backend {
     /// [`NgramMixInput`]). `history` holds the last
     /// `(conv_kernel - 1) * dilation` inputs of the convolution, time-major,
     /// and is updated.
-    pub fn ngram_mix(
-        &self,
-        input: NgramMixInput<'_>,
-        history: &mut Tensor,
-        hidden: &mut Tensor,
-    ) -> Result<(), ComputeError> {
+    pub fn ngram_mix(&self, input: NgramMixInput<'_>, history: &mut Tensor, hidden: &mut Tensor) -> Result<(), ComputeError> {
         self.timed("ngram_mix", || {
             let norms = [&input.key_norm.buffer, &input.query_norm.buffer, &input.conv_norm.buffer];
             Ok(self.device.ngram_mix(
@@ -577,14 +504,7 @@ impl Backend {
 
     /// `out[t] = sum_s weights[t, s] * x[t, s]`: `x` holds per token `streams`
     /// rows of `out`'s width (`n` tokens, `weights` `n` rows of `streams`).
-    pub fn stream_mix(
-        &self,
-        x: &Tensor,
-        weights: &Tensor,
-        n: usize,
-        streams: usize,
-        out: &mut Tensor,
-    ) -> Result<(), ComputeError> {
+    pub fn stream_mix(&self, x: &Tensor, weights: &Tensor, n: usize, streams: usize, out: &mut Tensor) -> Result<(), ComputeError> {
         self.timed("stream_mix", || {
             Backend::check(n > 0 && out.len.is_multiple_of(n), "stream mix sizes")?;
             let width: usize = out.len / n;
@@ -608,16 +528,7 @@ impl Backend {
         self.timed("stream_post", || {
             Backend::check(n > 0 && block.len.is_multiple_of(n), "stream post sizes")?;
             let width: usize = block.len / n;
-            Ok(self.device.stream_post(
-                &block.buffer,
-                &x.buffer,
-                &post.buffer,
-                &comb.buffer,
-                n,
-                streams,
-                width,
-                &mut out.buffer,
-            )?)
+            Ok(self.device.stream_post(&block.buffer, &x.buffer, &post.buffer, &comb.buffer, n, streams, width, &mut out.buffer)?)
         })
     }
 
@@ -635,27 +546,14 @@ impl Backend {
         n: usize,
         width: usize,
     ) -> Result<(), ComputeError> {
-        self.timed("copy_columns", || {
-            Ok(self.device.copy_columns(
-                (&src.buffer, src_row, src_at),
-                (&mut dst.buffer, dst_row, dst_at),
-                n,
-                width,
-            )?)
-        })
+        self.timed("copy_columns", || Ok(self.device.copy_columns((&src.buffer, src_row, src_at), (&mut dst.buffer, dst_row, dst_at), n, width)?))
     }
 
     /// Normalize and/or rotate the heads of `x` in place: token `t`, head
     /// `h` is the `layout.width` values at `x[t * row + h * stride + offset ..]`.
     /// The norm (if any) runs first, over the whole head; the rope (if any)
     /// rotates token `t` for position `start + t`, or undoes that rotation.
-    pub fn heads(
-        &self,
-        x: &mut Tensor,
-        layout: HeadLayout,
-        norm: HeadNorm<'_>,
-        rope: Option<HeadRope<'_>>,
-    ) -> Result<(), ComputeError> {
+    pub fn heads(&self, x: &mut Tensor, layout: HeadLayout, norm: HeadNorm<'_>, rope: Option<HeadRope<'_>>) -> Result<(), ComputeError> {
         self.timed("heads", || {
             let norm = match norm {
                 HeadNorm::None => DeviceHeadNorm::None,
@@ -686,12 +584,7 @@ impl Backend {
     }
 
     /// Keep the indexer keys of the first `len` positions (blocks of `block`).
-    pub fn truncate_indexer_cache(
-        &self,
-        cache: &mut PagedIndexer,
-        len: usize,
-        _block: usize,
-    ) -> Result<(), ComputeError> {
+    pub fn truncate_indexer_cache(&self, cache: &mut PagedIndexer, len: usize, _block: usize) -> Result<(), ComputeError> {
         Ok(cache.truncate(len)?)
     }
 
@@ -760,12 +653,7 @@ impl Backend {
     }
 
     /// The keys that tokens choose (see [`PagedKeys::select`]).
-    pub fn select(
-        &self,
-        keys: &mut PagedKeys,
-        input: &KeyChoice<'_>,
-        groups: KeyGroups<'_>,
-    ) -> Result<(BlockSelection, Option<BlockSelection>), ComputeError> {
+    pub fn select(&self, keys: &mut PagedKeys, input: &KeyChoice<'_>, groups: KeyGroups<'_>) -> Result<(BlockSelection, Option<BlockSelection>), ComputeError> {
         self.timed("select", || {
             let KeyChoice { queries, weights, n, start, heads, per_key, top } = *input;
             Backend::check(queries.len == n * heads * keys.dim(), "indexer queries")?;
@@ -796,13 +684,7 @@ impl Backend {
 
     /// Update only the KV state of a prediction layer. Backends without
     /// a separate store can run attention and discard its output.
-    pub fn store_kv(
-        &self,
-        s: AttentionShape,
-        keys: &Tensor,
-        values: &Tensor,
-        cache: &mut PagedKV,
-    ) -> Result<(), ComputeError> {
+    pub fn store_kv(&self, s: AttentionShape, keys: &Tensor, values: &Tensor, cache: &mut PagedKV) -> Result<(), ComputeError> {
         Backend::check(s.valid_kv(cache.len(), cache.width(), keys.len, values.len), "KV update")?;
         cache.append(&keys.buffer, &values.buffer, s.n)?;
         Ok(())
@@ -810,12 +692,7 @@ impl Backend {
 
     /// Causal softmax attention with an output gate (see [`AttentionInput`]);
     /// the new keys and values are appended to `cache`.
-    pub fn gated_attention(
-        &self,
-        input: AttentionInput<'_>,
-        cache: &mut PagedKV,
-        out: &mut Tensor,
-    ) -> Result<(), ComputeError> {
+    pub fn gated_attention(&self, input: AttentionInput<'_>, cache: &mut PagedKV, out: &mut Tensor) -> Result<(), ComputeError> {
         self.timed("gated_attention", || {
             let AttentionInput { shape: s, query_gate, keys, values, selection } = input;
             Backend::check(s.valid_queries(query_gate.len, out.len), "attention geometry")?;
@@ -928,12 +805,7 @@ impl Backend {
     /// For a two-token verification pass, optionally run both tokens and
     /// return the recurrent state after just the first. Returning None
     /// leaves all buffers untouched so the caller can use normal replay.
-    pub fn delta_net_pair(
-        &self,
-        input: &DeltaNetInput<'_>,
-        state: &mut RecurrentState,
-        out: &mut Tensor,
-    ) -> Result<Option<RecurrentState>, ComputeError> {
+    pub fn delta_net_pair(&self, input: &DeltaNetInput<'_>, state: &mut RecurrentState, out: &mut Tensor) -> Result<Option<RecurrentState>, ComputeError> {
         if input.n != 2 {
             return Ok(None);
         }
@@ -945,12 +817,7 @@ impl Backend {
     /// scaled by `1 / sqrt(key_dim)`), the gated delta rule, and the gated
     /// RMSNorm of the output with `z`. Value head `h` reads query/key head
     /// `h % key_heads`.
-    pub fn delta_net(
-        &self,
-        input: DeltaNetInput<'_>,
-        state: &mut RecurrentState,
-        out: &mut Tensor,
-    ) -> Result<(), ComputeError> {
+    pub fn delta_net(&self, input: DeltaNetInput<'_>, state: &mut RecurrentState, out: &mut Tensor) -> Result<(), ComputeError> {
         self.timed("delta_net", || self.step_delta_net(&input, state, out, false)).map(drop)
     }
 
@@ -969,16 +836,7 @@ impl Backend {
     /// `streams * width` rows, `width` being `out`'s per token), without
     /// keeping the gate where a backend can.
     #[allow(clippy::too_many_arguments)]
-    pub fn hyper_up_mix(
-        &self,
-        x: &Tensor,
-        up: &Weight,
-        normed: &Tensor,
-        n: usize,
-        streams: usize,
-        width: usize,
-        out: &mut Tensor,
-    ) -> Result<(), ComputeError> {
+    pub fn hyper_up_mix(&self, x: &Tensor, up: &Weight, normed: &Tensor, n: usize, streams: usize, width: usize, out: &mut Tensor) -> Result<(), ComputeError> {
         let values = n
             .checked_mul(streams)
             .and_then(|r| r.checked_mul(width))
@@ -1008,15 +866,7 @@ impl Backend {
     }
 
     /// RMS-normalize (with `weight`) and rotate the heads of `x` (see [`Backend::heads`]).
-    pub fn head_norm_rope(
-        &self,
-        x: &mut Tensor,
-        layout: HeadLayout,
-        weight: &Tensor,
-        eps: f32,
-        rope: &Rope,
-        start: usize,
-    ) -> Result<(), ComputeError> {
+    pub fn head_norm_rope(&self, x: &mut Tensor, layout: HeadLayout, weight: &Tensor, eps: f32, rope: &Rope, start: usize) -> Result<(), ComputeError> {
         self.heads(x, layout, HeadNorm::Weighted(weight, eps), Some(HeadRope::from(rope, start)))
     }
 }

@@ -30,15 +30,11 @@ impl ExpertCache {
         // working set. Adapt on each early decode round, then amortize scans.
         let warming = decoding && self.calls <= ExpertCache::WARMUP;
         let room = ExpertCache::MOVES.saturating_sub(moving.len());
-        if self.slots.is_empty()
-            || (empty.is_empty() && (room == 0 || (!warming && !self.calls.is_multiple_of(ExpertCache::REBALANCE))))
-        {
+        if self.slots.is_empty() || (empty.is_empty() && (room == 0 || (!warming && !self.calls.is_multiple_of(ExpertCache::REBALANCE)))) {
             return Vec::new();
         }
         let counts = &self.counts;
-        let mut outside: Vec<_> = (0..counts.len())
-            .filter(|&e| counts[e] > 0.0 && self.resident[e].is_none() && !moving.contains(&e))
-            .collect();
+        let mut outside: Vec<_> = (0..counts.len()).filter(|&e| counts[e] > 0.0 && self.resident[e].is_none() && !moving.contains(&e)).collect();
         shortlist(&mut outside, empty.len().max(room), |a, b| counts[*b].total_cmp(&counts[*a]));
         let mut candidates = outside.into_iter();
         let mut plan: Vec<_> = candidates.by_ref().take(empty.len()).zip(empty).collect();
@@ -80,8 +76,7 @@ mod tests {
     fn warmup_respects_pending_moves_and_the_eviction_margin() {
         use crate::experts::cache::Slot;
         use crate::weights::Placement;
-        let layout =
-            Placement { offset: 0, element_type: ertlm_quant::GGMLType::F32, rows: 1, columns: 1, row_bytes: 4 };
+        let layout = Placement { offset: 0, element_type: ertlm_quant::GGMLType::F32, rows: 1, columns: 1, row_bytes: 4 };
         let mut cache = ExpertCache {
             slots: vec![
                 Slot { memory: None, holds: Some(0), moving: None },

@@ -81,11 +81,7 @@ fn invalid_draft_options_fail_before_opening_either_model() {
         (&["--draft-model", "draft.gguf", "--draft", "65"], "at most 64"),
         (&["--draft-model", "draft.gguf", "--lookup-draft", "65"], "at most 64"),
     ] {
-        let output = Command::new(env!("CARGO_BIN_EXE_ertlm"))
-            .args(["bench", "/nonexistent/unused.gguf"])
-            .args(args)
-            .output()
-            .unwrap();
+        let output = Command::new(env!("CARGO_BIN_EXE_ertlm")).args(["bench", "/nonexistent/unused.gguf"]).args(args).output().unwrap();
         let message = String::from_utf8_lossy(&output.stderr);
         assert!(!output.status.success());
         assert!(message.contains(reason), "{args:?}: {message}");
@@ -151,8 +147,7 @@ fn names_of_a_model_file_are_shown_without_their_control_characters() {
     writer.write_to(&mut bytes).unwrap();
     let path: PathBuf = std::env::temp_dir().join(format!("ertlm-cli-test-{}.gguf", std::process::id()));
     std::fs::write(&path, bytes).unwrap();
-    let output: Output =
-        Command::new(env!("CARGO_BIN_EXE_ertlm")).arg("info").arg(&path).arg("--tensors").output().unwrap();
+    let output: Output = Command::new(env!("CARGO_BIN_EXE_ertlm")).arg("info").arg(&path).arg("--tensors").output().unwrap();
     std::fs::remove_file(&path).unwrap();
     let text: String = String::from_utf8(output.stdout).unwrap();
     assert!(output.status.success());

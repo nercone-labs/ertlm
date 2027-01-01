@@ -96,10 +96,7 @@ fn no_partial_tag_is_ever_emitted() {
 fn thinking_off_and_plain_content() {
     assert_eq!(Run::whole("\n\nHello <b>world</b>", false), vec![ChatEvent::Content("Hello <b>world</b>".into())]);
     // A model that opens reasoning on its own.
-    assert_eq!(
-        Run::whole("<think>\nhmm\n</think>\n\nok", false),
-        vec![ChatEvent::Reasoning("hmm".into()), ChatEvent::Content("ok".into())]
-    );
+    assert_eq!(Run::whole("<think>\nhmm\n</think>\n\nok", false), vec![ChatEvent::Reasoning("hmm".into()), ChatEvent::Content("ok".into())]);
 }
 
 #[test]
@@ -159,7 +156,8 @@ fn argument_types_follow_the_schema() {
 
 #[test]
 fn mistral_reasoning_and_tool_calls_stream_at_arbitrary_boundaries() {
-    let output: &str = r#"[THINK]確認[/THINK]Searching[TOOL_CALLS]get_weather[ARGS]{"city":"東京","text":"}\"[TOOL_CALLS]"}[TOOL_CALLS]test[ARGS]{"list":[3,{"a":true}]}!"#;
+    let output: &str =
+        r#"[THINK]確認[/THINK]Searching[TOOL_CALLS]get_weather[ARGS]{"city":"東京","text":"}\"[TOOL_CALLS]"}[TOOL_CALLS]test[ARGS]{"list":[3,{"a":true}]}!"#;
     let characters: Vec<char> = output.chars().collect();
     let expected: Vec<ChatEvent> = vec![
         ChatEvent::Reasoning("確認".into()),
@@ -199,21 +197,9 @@ fn the_start_of_reasoning_is_read_the_same_however_it_arrives() {
     // is text.
     let cases: [(&str, bool, Vec<ChatEvent>); 6] = [
         ("<think>abc</think>x", true, vec![ChatEvent::Reasoning("abc".into()), ChatEvent::Content("x".into())]),
-        (
-            "abc<think>def</think>x",
-            true,
-            vec![ChatEvent::Reasoning("abc<think>def".into()), ChatEvent::Content("x".into())],
-        ),
-        (
-            "<think>\n\nhmm\n</think>\n\nok",
-            false,
-            vec![ChatEvent::Reasoning("hmm".into()), ChatEvent::Content("ok".into())],
-        ),
-        (
-            "<think>\nhmm\n</think>\n\nok",
-            true,
-            vec![ChatEvent::Reasoning("hmm".into()), ChatEvent::Content("ok".into())],
-        ),
+        ("abc<think>def</think>x", true, vec![ChatEvent::Reasoning("abc<think>def".into()), ChatEvent::Content("x".into())]),
+        ("<think>\n\nhmm\n</think>\n\nok", false, vec![ChatEvent::Reasoning("hmm".into()), ChatEvent::Content("ok".into())]),
+        ("<think>\nhmm\n</think>\n\nok", true, vec![ChatEvent::Reasoning("hmm".into()), ChatEvent::Content("ok".into())]),
         ("<thin air</think>y", true, vec![ChatEvent::Reasoning("<thin air".into()), ChatEvent::Content("y".into())]),
         ("\nkept</think>y", true, vec![ChatEvent::Reasoning("\nkept".into()), ChatEvent::Content("y".into())]),
     ];
@@ -229,9 +215,7 @@ fn the_start_of_reasoning_is_read_the_same_however_it_arrives() {
 fn a_long_tool_call_in_small_pieces_is_one_call() {
     // Its end is looked for in each new piece, across the pieces' seams.
     let value: String = "多 words </tool_cal and <tool_call> again ".repeat(400);
-    let text: String = format!(
-        "<tool_call>\n<function=get_weather>\n<parameter=city>\n{value}\n</parameter>\n</function>\n</tool_call>after"
-    );
+    let text: String = format!("<tool_call>\n<function=get_weather>\n<parameter=city>\n{value}\n</parameter>\n</function>\n</tool_call>after");
     for size in [1, 2, 3, 7, 11, 12, 13, 64] {
         let events: Vec<ChatEvent> = Run::chunked(&text, size, false);
         assert_eq!(events.len(), 2, "pieces of {size}");
@@ -269,26 +253,15 @@ fn a_call_written_as_json_is_a_call() {
         events,
         vec![
             ChatEvent::Content("I will check.".into()),
-            ChatEvent::ToolCall(ertlm_chat::ToolCall {
-                id: "call_0".into(),
-                name: "get_weather".into(),
-                arguments: first.as_object().unwrap().clone(),
-            }),
-            ChatEvent::ToolCall(ertlm_chat::ToolCall {
-                id: "call_1".into(),
-                name: "now".into(),
-                arguments: serde_json::Map::new(),
-            }),
+            ChatEvent::ToolCall(ertlm_chat::ToolCall { id: "call_0".into(), name: "get_weather".into(), arguments: first.as_object().unwrap().clone() }),
+            ChatEvent::ToolCall(ertlm_chat::ToolCall { id: "call_1".into(), name: "now".into(), arguments: serde_json::Map::new() }),
         ]
     );
     for size in 1..=24 {
-        let text: &str =
-            "<tool_call>{\"name\":\"get_weather\",\"arguments\":{\"city\":\"a</b>\\\"c\"}}</tool_call> done";
+        let text: &str = "<tool_call>{\"name\":\"get_weather\",\"arguments\":{\"city\":\"a</b>\\\"c\"}}</tool_call> done";
         let events: Vec<ChatEvent> = Run::chunked(text, size, false);
         assert_eq!(events.len(), 2, "pieces of {size}: {events:?}");
-        assert!(
-            matches!(&events[0], ChatEvent::ToolCall(c) if c.name == "get_weather" && c.arguments["city"] == "a</b>\"c")
-        );
+        assert!(matches!(&events[0], ChatEvent::ToolCall(c) if c.name == "get_weather" && c.arguments["city"] == "a</b>\"c"));
         // (After a call, as after reasoning, newlines are dropped; a space is text.)
         assert_eq!(events[1], ChatEvent::Content(" done".into()));
     }
@@ -405,8 +378,7 @@ fn white_space_without_end_is_read_in_time_proportional_to_it() {
         events.extend(p.finish());
         Run::normalize(events)
     };
-    let call: &str =
-        "<tool_call>\n<function=get_weather>\n<parameter=city>\nKyoto\n</parameter>\n</function>\n</tool_call>";
+    let call: &str = "<tool_call>\n<function=get_weather>\n<parameter=city>\nKyoto\n</parameter>\n</function>\n</tool_call>";
     // Before a call, white space is not content; before text, it is.
     let events: Vec<ChatEvent> = stream("answer", "                ", call, false);
     assert_eq!(events.len(), 2);
@@ -452,15 +424,13 @@ fn what_is_not_written_as_a_call_is_text_with_the_text_around_it() {
         }
     }
     // A call takes the white space before it and the newlines after it.
-    let events: Vec<ChatEvent> =
-        Run::whole("Hello \n\n<tool_call>\n<function=get_weather>\n</function>\n</tool_call>\n\nmore", false);
+    let events: Vec<ChatEvent> = Run::whole("Hello \n\n<tool_call>\n<function=get_weather>\n</function>\n</tool_call>\n\nmore", false);
     assert_eq!(events.len(), 3, "{events:?}");
     assert_eq!(events[0], ChatEvent::Content("Hello".into()));
     assert!(matches!(&events[1], ChatEvent::ToolCall(c) if c.name == "get_weather" && c.arguments.is_empty()));
     assert_eq!(events[2], ChatEvent::Content("more".into()));
     // `</function>` may be left out before the end tag.
-    let events: Vec<ChatEvent> =
-        Run::whole("<tool_call>\n<function=get_weather>\n<parameter=city>\nKyoto\n</parameter>\n</tool_call>", false);
+    let events: Vec<ChatEvent> = Run::whole("<tool_call>\n<function=get_weather>\n<parameter=city>\nKyoto\n</parameter>\n</tool_call>", false);
     assert!(matches!(&events[..], [ChatEvent::ToolCall(c)] if c.arguments["city"] == "Kyoto"));
 }
 
@@ -478,8 +448,7 @@ fn an_argument_of_several_types_is_read_as_the_one_it_is_written_as() {
     }];
     let read = |key: &str, raw: &str| -> Value {
         let mut p: QwenParser = QwenParser::new(false, tools.clone(), "c");
-        let text: String =
-            format!("<tool_call>\n<function=f>\n<parameter={key}>\n{raw}\n</parameter>\n</function>\n</tool_call>");
+        let text: String = format!("<tool_call>\n<function=f>\n<parameter={key}>\n{raw}\n</parameter>\n</function>\n</tool_call>");
         let mut events: Vec<ChatEvent> = p.push(&text);
         events.extend(p.finish());
         let [ChatEvent::ToolCall(call)] = &events[..] else { panic!("{events:?}") };
@@ -545,8 +514,7 @@ fn argument_types_are_found_wherever_the_schema_gives_them() {
     }
     // Any number of schemas, each made of all the others, takes no time.
     let all: Vec<Value> = (0..5000).map(|i| json!({"$ref": format!("#/$defs/{i}")})).collect();
-    let defs: serde_json::Map<String, Value> =
-        (0..200).map(|i| (i.to_string(), json!({"anyOf": all.clone()}))).collect();
+    let defs: serde_json::Map<String, Value> = (0..200).map(|i| (i.to_string(), json!({"anyOf": all.clone()}))).collect();
     let large = Tool { parameters: json!({"properties": {"a": {"$ref": "#/$defs/0"}}, "$defs": defs}), ..tool };
     let started: std::time::Instant = std::time::Instant::now();
     assert!(large.argument_types("a").is_empty());
@@ -569,8 +537,7 @@ fn no_argument_is_given_as_another_value() {
         }}),
     }];
     let read = |key: &str, raw: &str| -> Value {
-        let text: String =
-            format!("<tool_call>\n<function=f>\n<parameter={key}>\n{raw}\n</parameter>\n</function>\n</tool_call>");
+        let text: String = format!("<tool_call>\n<function=f>\n<parameter={key}>\n{raw}\n</parameter>\n</function>\n</tool_call>");
         let events: Vec<ChatEvent> = Run::pieces(QwenParser::new(false, tools.clone(), "c"), &text, usize::MAX);
         let [ChatEvent::ToolCall(call)] = &events[..] else { panic!("{events:?}") };
         call.arguments[key].clone()
@@ -600,8 +567,7 @@ fn no_argument_is_given_as_another_value() {
     assert_eq!(read("object", &format!("{{\"id\": {long}, \"share\": 0.250}}")), expected);
     // The arguments of a call written as JSON likewise, in either syntax.
     let arguments: String = format!("{{\"id\": {long}, \"share\": 0.250}}");
-    let qwen: Vec<ChatEvent> =
-        Run::whole(&format!("<tool_call>{{\"name\": \"f\", \"arguments\": {arguments}}}</tool_call>"), false);
+    let qwen: Vec<ChatEvent> = Run::whole(&format!("<tool_call>{{\"name\": \"f\", \"arguments\": {arguments}}}</tool_call>"), false);
     let mistral: Vec<ChatEvent> = Run::mistral(&format!("[TOOL_CALLS]f[ARGS]{arguments}"), usize::MAX, false);
     for events in [qwen, mistral] {
         let [ChatEvent::ToolCall(call)] = &events[..] else { panic!("{events:?}") };
@@ -635,8 +601,7 @@ fn a_value_may_hold_the_end_tag_of_a_call() {
 fn a_broken_call_takes_nothing_of_what_follows_it() {
     // A value without its end: neither it nor the text and the calls after
     // it are arguments.
-    let call: &str =
-        "<tool_call>\n<function=get_weather>\n<parameter=city>\nKyoto\n</parameter>\n</function>\n</tool_call>";
+    let call: &str = "<tool_call>\n<function=get_weather>\n<parameter=city>\nKyoto\n</parameter>\n</function>\n</tool_call>";
     for broken in [
         "<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Osaka}}\n</tool_call>",
         "<tool_call>{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Osaka}}</tool_call>",
@@ -650,13 +615,9 @@ fn a_broken_call_takes_nothing_of_what_follows_it() {
                 if before.starts_with(broken) && call.arguments["city"] == "Kyoto"),
             "{quoted:?}: {events:?}"
         );
-        let one_line: String =
-            format!("{broken}<tool_call>{{\"name\": \"now\", \"arguments\": {{\"zone\": \"UTC\"}}}}</tool_call>");
+        let one_line: String = format!("{broken}<tool_call>{{\"name\": \"now\", \"arguments\": {{\"zone\": \"UTC\"}}}}</tool_call>");
         let events: Vec<ChatEvent> = Run::whole(&one_line, false);
-        assert!(
-            matches!(&events[..], [_, ChatEvent::ToolCall(call)] if call.name == "now"),
-            "{one_line:?}: {events:?}"
-        );
+        assert!(matches!(&events[..], [_, ChatEvent::ToolCall(call)] if call.name == "now"), "{one_line:?}: {events:?}");
         for size in [1, 4, 1000] {
             let events: Vec<ChatEvent> = Run::chunked(&text, size, false);
             assert!(
@@ -731,8 +692,7 @@ fn one_piece_of_many_tags_is_read_in_time_proportional_to_it() {
     assert!(events.is_empty(), "{} events", events.len());
     let events: Vec<ChatEvent> = Run::whole(&"<tool_call>x</tool_call>".repeat(count), false);
     assert!(events == [ChatEvent::Content("<tool_call>x</tool_call>".repeat(count))]);
-    let call: &str =
-        "<tool_call>\n<function=get_weather>\n<parameter=city>\nKyoto\n</parameter>\n</function>\n</tool_call>\n";
+    let call: &str = "<tool_call>\n<function=get_weather>\n<parameter=city>\nKyoto\n</parameter>\n</function>\n</tool_call>\n";
     let events: Vec<ChatEvent> = Run::whole(&call.repeat(count / 10), false);
     assert_eq!(events.len(), count / 10);
     assert!(events.iter().all(|e| matches!(e, ChatEvent::ToolCall(c) if c.arguments["city"] == "Kyoto")));
@@ -756,17 +716,9 @@ fn without_tools_a_call_is_text() {
     let template = "{% for m in messages %}{{ m.content }}{% endfor %}";
     let tool = Tool { name: "f".into(), description: None, parameters: serde_json::json!({"type": "object"}) };
     for (syntax, output, call) in [
-        (
-            OutputSyntax::Qwen,
-            "<think>why</think>a <tool_call>\n{\"name\": \"f\", \"arguments\": {}}\n</tool_call>",
-            true,
-        ),
+        (OutputSyntax::Qwen, "<think>why</think>a <tool_call>\n{\"name\": \"f\", \"arguments\": {}}\n</tool_call>", true),
         (OutputSyntax::Mistral, "[THINK]why[/THINK]a [TOOL_CALLS]f[ARGS]{}", true),
-        (
-            OutputSyntax::Thinking,
-            "<think>why</think>a <tool_call>{\"name\": \"f\", \"arguments\": {}}</tool_call>",
-            false,
-        ),
+        (OutputSyntax::Thinking, "<think>why</think>a <tool_call>{\"name\": \"f\", \"arguments\": {}}</tool_call>", false),
     ] {
         let format = ChatFormat::new(JinjaFormat::new(template, specials.clone(), "", "").unwrap(), syntax);
         for tools in [vec![], vec![tool.clone()]] {

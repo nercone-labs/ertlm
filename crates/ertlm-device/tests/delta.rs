@@ -13,9 +13,7 @@ use ertlm_device::{DeltaNetArguments, DeltaNetShape, Device, DeviceBuffer, GateA
 #[test]
 fn two_token_delta_checkpoints_match_separate_steps() {
     Fixture::each(|device| {
-        for (dim, vd, taps) in
-            [(8, 7, 1), (16, 17, 2), (32, 31, 3), (64, 128, 4), (128, 128, 4), (256, 13, 6), (12, 9, 3), (96, 40, 4)]
-        {
+        for (dim, vd, taps) in [(8, 7, 1), (16, 17, 2), (32, 31, 3), (64, 128, 4), (128, 128, 4), (256, 13, 6), (12, 9, 3), (96, 40, 4)] {
             let (kh, vh) = (2, 4);
             let width = kh * dim * 2 + vh * vd;
             let hist = (taps - 1) * width;
@@ -115,8 +113,7 @@ fn delta_net_in_chunks(device: &Arc<Device>, sizes: [usize; 4], taps: usize, n: 
             out.copy_f32(0, b, first * width, count * width).unwrap();
             out
         };
-        let (q, zz, al, be) =
-            (slice(&qb, channels), slice(&zb, inner), slice(&ab, value_heads), slice(&bb, value_heads));
+        let (q, zz, al, be) = (slice(&qb, channels), slice(&zb, inner), slice(&ab, value_heads), slice(&bb, value_heads));
         let mut out: DeviceBuffer = device.alloc(count * inner * 4).unwrap();
         let arguments = DeltaNetArguments {
             n: count,
@@ -151,9 +148,7 @@ fn delta_net_in_chunks(device: &Arc<Device>, sizes: [usize; 4], taps: usize, n: 
     for t in 0..n {
         one.extend(run(t, 1, &mut h2, &mut s2));
     }
-    let worst = |a: &[f32], b: &[f32]| -> f32 {
-        a.iter().zip(b).map(|(x, y)| (x - y).abs() / (1.0 + y.abs())).fold(0.0, f32::max)
-    };
+    let worst = |a: &[f32], b: &[f32]| -> f32 { a.iter().zip(b).map(|(x, y)| (x - y).abs() / (1.0 + y.abs())).fold(0.0, f32::max) };
     let (sa, sb) = (s1.download_f32(start.len()).unwrap(), s2.download_f32(start.len()).unwrap());
     let (ha, hb) = (h1.download_f32((taps - 1) * channels).unwrap(), h2.download_f32((taps - 1) * channels).unwrap());
     assert!(worst(&all, &one) < 1e-4, "outputs differ by {}", worst(&all, &one));
@@ -193,11 +188,8 @@ fn delta_products_equal_their_definition() {
         let mut expected: Vec<f64> = Vec::new();
         let inputs = [wide(&history), wide(&qkv)].concat();
         for t in 0..n {
-            let mut row: Vec<f64> = (0..channels)
-                .map(|c| {
-                    silu((0..taps).map(|j| inputs[(t + j) * channels + c] * f64::from(conv[j * channels + c])).sum())
-                })
-                .collect();
+            let mut row: Vec<f64> =
+                (0..channels).map(|c| silu((0..taps).map(|j| inputs[(t + j) * channels + c] * f64::from(conv[j * channels + c])).sum())).collect();
             for head in row[..(1 + updates) * heads * d].chunks_mut(d) {
                 let length = (head.iter().map(|v| v * v).sum::<f64>() + 1e-6).sqrt();
                 head.iter_mut().for_each(|v| *v /= length);
@@ -235,18 +227,8 @@ fn delta_products_equal_their_definition() {
             for (from, to) in [(0, cut), (cut, n)].into_iter().filter(|(from, to)| to > from) {
                 let part = |values: &[f32]| up(&values[from * values.len() / n..to * values.len() / n]);
                 let (qkv, z, alpha, beta) = (part(&qkv), part(&z), part(&alpha), part(&beta));
-                let arguments = DeltaNetArguments {
-                    n: to - from,
-                    shape,
-                    qkv: &qkv,
-                    z: &z,
-                    alpha: &alpha,
-                    beta: &beta,
-                    conv: &conv,
-                    a: &a,
-                    dt_bias: &bias,
-                    norm: &norm,
-                };
+                let arguments =
+                    DeltaNetArguments { n: to - from, shape, qkv: &qkv, z: &z, alpha: &alpha, beta: &beta, conv: &conv, a: &a, dt_bias: &bias, norm: &norm };
                 let mut out = device.alloc((to - from) * heads * vd * 4).unwrap();
                 device.delta_net(arguments, &mut history, &mut state, &mut out, None).unwrap();
                 got.extend(out.download_f32((to - from) * heads * vd).unwrap());

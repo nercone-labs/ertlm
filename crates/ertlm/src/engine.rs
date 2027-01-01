@@ -64,10 +64,7 @@ pub struct Engine {
 impl Engine {
     pub fn load(config: &EngineConfig) -> Result<Engine, EngineError> {
         if config.draft_tokens.max(config.lookup_draft_tokens.unwrap_or(0)) > EngineConfig::MAX_DRAFT_TOKENS {
-            return Err(EngineError::Request(format!(
-                "at most {} draft tokens are allowed",
-                EngineConfig::MAX_DRAFT_TOKENS
-            )));
+            return Err(EngineError::Request(format!("at most {} draft tokens are allowed", EngineConfig::MAX_DRAFT_TOKENS)));
         }
         // What needs no model to refuse is refused before the model is read.
         if config.context_length == Some(0) || config.prefill_chunk == Some(0) {
@@ -86,8 +83,7 @@ impl Engine {
             return Err(EngineError::Invalid(format!("a tokenizer of {known} tokens for a model of {rows}")));
         }
         let dense: bool = weights.get("expert_count").and_then(GGUFValue::as_u64).is_none_or(|experts| experts == 0);
-        let default =
-            if dense { EngineConfig::DEFAULT_PREFILL_CHUNK_DENSE } else { EngineConfig::DEFAULT_PREFILL_CHUNK_GPU };
+        let default = if dense { EngineConfig::DEFAULT_PREFILL_CHUNK_DENSE } else { EngineConfig::DEFAULT_PREFILL_CHUNK_GPU };
         let prefill_chunk: usize = config.prefill_chunk.unwrap_or(default);
         // The longest pass: a chunk and a short tail merged into it (see
         // Engine::pass_length), no longer than the context.
@@ -100,16 +96,12 @@ impl Engine {
             options.reserve.get_or_insert(DeviceOptions::DENSE_RESERVE);
         }
         let backend = Arc::new(Backend::open(config.device, options)?);
-        let prefill_chunk: usize = if config.prefill_chunk.is_none() && backend.is_unified() {
-            EngineConfig::DEFAULT_PREFILL_CHUNK_UNIFIED
-        } else {
-            prefill_chunk
-        };
+        let prefill_chunk: usize =
+            if config.prefill_chunk.is_none() && backend.is_unified() { EngineConfig::DEFAULT_PREFILL_CHUNK_UNIFIED } else { prefill_chunk };
         let device = backend.name();
         let model: Arc<dyn Model> = Architectures::load(&weights, Arc::clone(&backend))?;
         let chat: Option<ChatFormat> = Engine::chat_format(&weights, &tokenizer, config.chat_template.as_deref())?;
-        let context_length: usize =
-            config.context_length.unwrap_or(model.info().context_length.min(EngineConfig::DEFAULT_CONTEXT));
+        let context_length: usize = config.context_length.unwrap_or(model.info().context_length.min(EngineConfig::DEFAULT_CONTEXT));
         if context_length == 0 || prefill_chunk == 0 {
             return Err(EngineError::Request("context length and prefill chunk must be positive".into()));
         }
@@ -152,22 +144,15 @@ impl Engine {
         let of_file = w.split().get("tokenizer.chat_template");
         let template: &str = match (template, of_file) {
             (Some(template), _) => template,
-            (None, Some(value)) => {
-                value.as_str().ok_or_else(|| EngineError::Invalid("tokenizer.chat_template is not a string".into()))?
-            }
+            (None, Some(value)) => value.as_str().ok_or_else(|| EngineError::Invalid("tokenizer.chat_template is not a string".into()))?,
             (None, None) => return Ok(None),
         };
         // (Of a file with a template of its own the tokenizer asks for them.)
         if w.split().get(Tokenizer::KINDS_KEY).is_none() {
-            return Err(EngineError::Invalid(format!(
-                "a chat template needs {}, which is missing",
-                Tokenizer::KINDS_KEY
-            )));
+            return Err(EngineError::Invalid(format!("a chat template needs {}, which is missing", Tokenizer::KINDS_KEY)));
         }
         let pre: &str = w.split().get("tokenizer.ggml.pre").and_then(GGUFValue::as_str).unwrap_or("");
-        let text = |token: Option<u32>| -> String {
-            token.map(|id| String::from_utf8_lossy(t.token_bytes(id)).into_owned()).unwrap_or_default()
-        };
+        let text = |token: Option<u32>| -> String { token.map(|id| String::from_utf8_lossy(t.token_bytes(id)).into_owned()).unwrap_or_default() };
         let specials: Vec<String> = t.special_texts().map(str::to_string).collect();
         let jinja: JinjaFormat = JinjaFormat::new(template, specials, &text(t.bos), &text(t.eos))?;
         Ok(Some(ChatFormat::new(jinja, OutputSyntax::for_gguf_pre(pre))))
@@ -268,25 +253,15 @@ impl Engine {
     }
 
     /// Render a conversation to prompt tokens, with the parser for the reply.
-    pub fn chat_prompt(
-        &self,
-        conversation: &Conversation,
-        id_prefix: &str,
-    ) -> Result<(Vec<u32>, Box<dyn OutputParser>), EngineError> {
+    pub fn chat_prompt(&self, conversation: &Conversation, id_prefix: &str) -> Result<(Vec<u32>, Box<dyn OutputParser>), EngineError> {
         self.chat_prompt_bounded(conversation, id_prefix, usize::MAX)
     }
 
     /// Render a chat prompt, counting an optional BOS against the limit.
     /// A server can stop tokenizing once the context is full, while token
     /// counting endpoints can keep using [`Self::chat_prompt`].
-    pub fn chat_prompt_bounded(
-        &self,
-        conversation: &Conversation,
-        id_prefix: &str,
-        limit: usize,
-    ) -> Result<(Vec<u32>, Box<dyn OutputParser>), EngineError> {
-        let chat: &ChatFormat =
-            self.chat.as_ref().ok_or_else(|| EngineError::Unsupported("the model has no chat template".into()))?;
+    pub fn chat_prompt_bounded(&self, conversation: &Conversation, id_prefix: &str, limit: usize) -> Result<(Vec<u32>, Box<dyn OutputParser>), EngineError> {
+        let chat: &ChatFormat = self.chat.as_ref().ok_or_else(|| EngineError::Unsupported("the model has no chat template".into()))?;
         let prompt: Prompt = chat.render(conversation)?;
         let mut tokens: Vec<u32> = Vec::new();
         if self.tokenizer.options().add_bos

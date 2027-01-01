@@ -127,10 +127,8 @@ impl Qwen35Config {
             Some(_) => w.usize("nextn_predict_layers")?,
             None => 0,
         };
-        let layers: usize = blocks
-            .checked_sub(predict)
-            .filter(|l| *l > 0)
-            .ok_or_else(|| EngineError::Invalid(format!("{predict} prediction layers of {blocks} blocks")))?;
+        let layers: usize =
+            blocks.checked_sub(predict).filter(|l| *l > 0).ok_or_else(|| EngineError::Invalid(format!("{predict} prediction layers of {blocks} blocks")))?;
         // Before anything is sized by it.
         if layers > Qwen35Config::MAX_DIMENSION {
             return Err(EngineError::Invalid(format!("layers = {layers} is out of range")));
@@ -162,24 +160,15 @@ impl Qwen35Config {
         if heads == 0 || kv_heads == 0 || !heads.is_multiple_of(kv_heads) {
             return Err(EngineError::Invalid(format!("{heads} heads over {kv_heads} key/value heads")));
         }
-        if key_heads == 0
-            || value_heads == 0
-            || !value_heads.is_multiple_of(key_heads)
-            || !inner.is_multiple_of(value_heads)
-        {
-            return Err(EngineError::Invalid(format!(
-                "Gated DeltaNet with {key_heads} key heads, {value_heads} value heads, inner size {inner}"
-            )));
+        if key_heads == 0 || value_heads == 0 || !value_heads.is_multiple_of(key_heads) || !inner.is_multiple_of(value_heads) {
+            return Err(EngineError::Invalid(format!("Gated DeltaNet with {key_heads} key heads, {value_heads} value heads, inner size {inner}")));
         }
         let rope_dimensions: usize = w.usize("rope.dimension_count")?;
         if rope_dimensions > head_dim || !rope_dimensions.is_multiple_of(2) {
             return Err(EngineError::Invalid(format!("rope over {rope_dimensions} of {head_dim} dimensions")));
         }
-        let embedding: &ertlm_gguf::GGUFTensorInfo = w
-            .split()
-            .tensor("token_embd.weight")
-            .ok_or_else(|| EngineError::Invalid("missing token_embd.weight".into()))?
-            .info;
+        let embedding: &ertlm_gguf::GGUFTensorInfo =
+            w.split().tensor("token_embd.weight").ok_or_else(|| EngineError::Invalid("missing token_embd.weight".into()))?.info;
         let config: Qwen35Config = Qwen35Config {
             layers,
             blocks,
@@ -257,9 +246,7 @@ impl Qwen35Config {
 impl Qwen35Model {
     /// Load the model's weights onto `backend`.
     pub fn load(weights: &Weights, backend: Arc<Backend>) -> Result<Qwen35Model, EngineError> {
-        let vector = |name: &str, shape: &[usize]| -> Result<Tensor, EngineError> {
-            Ok(backend.tensor(&weights.vector(name, shape)?)?)
-        };
+        let vector = |name: &str, shape: &[usize]| -> Result<Tensor, EngineError> { Ok(backend.tensor(&weights.vector(name, shape)?)?) };
         let c: Qwen35Config = Qwen35Config::from_weights(weights)?;
         let attention: usize = c.recurrent.iter().take(c.layers).filter(|r| !**r).count();
         backend.plan_kv_cache(&vec![c.kv_heads * c.head_dim; attention], c.context_length)?;
@@ -272,9 +259,7 @@ impl Qwen35Model {
             _ => Weights::block_of(name).is_some_and(|i| i < c.layers),
         };
         let load = backend.dense_loader(weights.split().tensors().map(|t| t.info).filter(|t| used(&t.name)))?;
-        let matrix = |name: &str, columns: usize, rows: usize| -> Result<Weight, EngineError> {
-            Ok(load(&weights.matrix(name, columns, rows)?)?)
-        };
+        let matrix = |name: &str, columns: usize, rows: usize| -> Result<Weight, EngineError> { Ok(load(&weights.matrix(name, columns, rows)?)?) };
         // Place the largest projection while a contiguous allocation remains.
         let output = if separate { matrix("output.weight", h, c.vocabulary)? } else { load(&embedding)? };
         let mut layers: Vec<Layer> = Vec::with_capacity(c.layers);
@@ -293,12 +278,9 @@ impl Qwen35Model {
                     dt_bias: vector(&name("ssm_dt.bias"), &[c.value_heads])?,
                     conv: backend.tensor(&{
                         // Stored channel-major (taps innermost); kept tap-major.
-                        let stored: Vec<f32> =
-                            weights.vector(&name("ssm_conv1d.weight"), &[c.conv_kernel, c.conv_channels()])?;
+                        let stored: Vec<f32> = weights.vector(&name("ssm_conv1d.weight"), &[c.conv_kernel, c.conv_channels()])?;
                         let channels: usize = c.conv_channels();
-                        (0..c.conv_kernel * channels)
-                            .map(|i| stored[(i % channels) * c.conv_kernel + i / channels])
-                            .collect::<Vec<f32>>()
+                        (0..c.conv_kernel * channels).map(|i| stored[(i % channels) * c.conv_kernel + i / channels]).collect::<Vec<f32>>()
                     })?,
                     norm: vector(&name("ssm_norm.weight"), &[c.value_dim])?,
                     output: matrix(&name("ssm_out.weight"), inner, h)?,
@@ -355,15 +337,7 @@ impl Qwen35Model {
         self.config.delta_net_shape()
     }
 
-    fn attention(
-        &self,
-        w: &AttentionWeights,
-        x: &Tensor,
-        n: usize,
-        start: usize,
-        cache: &mut PagedKV,
-        y: &mut Tensor,
-    ) -> Result<(), EngineError> {
+    fn attention(&self, w: &AttentionWeights, x: &Tensor, n: usize, start: usize, cache: &mut PagedKV, y: &mut Tensor) -> Result<(), EngineError> {
         let c: &Qwen35Config = &self.config;
         let b: &Backend = &self.backend;
         let (hd, heads, kv_heads) = (c.head_dim, c.heads, c.kv_heads);
@@ -373,13 +347,11 @@ impl Qwen35Model {
         b.matmuls(x, n, &mut [(&w.query_gate, &mut query_gate), (&w.key, &mut keys), (&w.value, &mut values)])?;
         let queries: HeadLayout = HeadLayout { n, heads, row: 2 * heads * hd, stride: 2 * hd, offset: 0, width: hd };
         b.head_norm_rope(&mut query_gate, queries, &w.query_norm, c.eps, &self.rope, start)?;
-        let key_heads: HeadLayout =
-            HeadLayout { n, heads: kv_heads, row: kv_heads * hd, stride: hd, offset: 0, width: hd };
+        let key_heads: HeadLayout = HeadLayout { n, heads: kv_heads, row: kv_heads * hd, stride: hd, offset: 0, width: hd };
         b.head_norm_rope(&mut keys, key_heads, &w.key_norm, c.eps, &self.rope, start)?;
         let mut out: Tensor = b.output(n * heads * hd)?;
         let shape: AttentionShape = AttentionShape { n, start, heads, kv_heads, head_dim: hd };
-        let input: AttentionInput<'_> =
-            AttentionInput { shape, query_gate: &query_gate, keys: &keys, values: &values, selection: None };
+        let input: AttentionInput<'_> = AttentionInput { shape, query_gate: &query_gate, keys: &keys, values: &values, selection: None };
         b.gated_attention(input, cache, &mut out)?;
         Ok(b.matmuls(&out, n, &mut [(&w.output, y)])?)
     }
@@ -403,15 +375,7 @@ impl Model for Qwen35Model {
             return Err(EngineError::Invalid("convolution kernel of size 0".into()));
         }
         let states: Vec<LayerState> = self.layers.iter().map(|l| self.new_state(l)).collect::<Result<_, _>>()?;
-        Ok(Box::new(Qwen35Sequence {
-            model: self,
-            states,
-            length: 0,
-            capacity,
-            broken: false,
-            states_touched: false,
-            undo: None,
-        }))
+        Ok(Box::new(Qwen35Sequence { model: self, states, length: 0, capacity, broken: false, states_touched: false, undo: None }))
     }
 }
 
@@ -475,8 +439,7 @@ impl Sequence for Qwen35Sequence {
     fn forward_tentative_greedy(&mut self, tokens: &[u32]) -> Result<Option<Vec<Option<u32>>>, EngineError> {
         crate::model::check_batch(tokens, self.length, self.capacity, self.model.config.vocabulary)?;
         let mut ids = Vec::new();
-        ids.try_reserve_exact(tokens.len())
-            .map_err(|_| EngineError::OutOfMemory("cannot allocate greedy ids".into()))?;
+        ids.try_reserve_exact(tokens.len()).map_err(|_| EngineError::OutOfMemory("cannot allocate greedy ids".into()))?;
         ids.resize(tokens.len(), None);
         self.consume(tokens, LogitRows::Greedy(&mut ids), true)?;
         Ok(Some(ids))
@@ -540,9 +503,7 @@ impl Qwen35Sequence {
         let mut x = b.embeddings(&m.embedding, tokens, 1)?;
         let mut undo = if record {
             let mut layers = Vec::new();
-            layers
-                .try_reserve_exact(m.layers.len())
-                .map_err(|_| EngineError::OutOfMemory("cannot allocate layer checkpoints".into()))?;
+            layers.try_reserve_exact(m.layers.len()).map_err(|_| EngineError::OutOfMemory("cannot allocate layer checkpoints".into()))?;
             layers.resize_with(m.layers.len(), || None);
             Some(Undo { start: self.length, layers })
         } else {
@@ -557,9 +518,7 @@ impl Qwen35Sequence {
         for (i, (layer, state)) in m.layers.iter().zip(&mut self.states).enumerate() {
             b.rms_norm(&x, &layer.input_norm, c.eps, &mut normed)?;
             match (&layer.mixer, state) {
-                (Mixer::Attention(w), LayerState::Attention(cache)) => {
-                    m.attention(w, &normed, n, self.length, cache, &mut projected)?
-                }
+                (Mixer::Attention(w), LayerState::Attention(cache)) => m.attention(w, &normed, n, self.length, cache, &mut projected)?,
                 (Mixer::DeltaNet(w), LayerState::DeltaNet(state)) => {
                     w.project(b, &normed, n, state, undo.as_mut().map(|u| &mut u.layers[i]), &mut projected)?
                 }
@@ -567,14 +526,7 @@ impl Qwen35Sequence {
             }
             b.add(&mut x, &projected)?;
             b.rms_norm(&x, &layer.post_norm, c.eps, &mut normed)?;
-            b.dense_swiglu(
-                &normed,
-                n,
-                [&layer.ffn_gate, &layer.ffn_up, &layer.ffn_down],
-                c.feed_forward,
-                None,
-                &mut projected,
-            )?;
+            b.dense_swiglu(&normed, n, [&layer.ffn_gate, &layer.ffn_up, &layer.ffn_down], c.feed_forward, None, &mut projected)?;
             b.add(&mut x, &projected)?;
         }
         drop(projected);

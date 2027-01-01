@@ -13,18 +13,10 @@ pub(super) enum Prediction {
 
 impl Prediction {
     pub fn forward(sequence: &mut dyn Sequence, tokens: &[u32], greedy: bool) -> Result<Self, EngineError> {
-        if greedy {
-            sequence.forward_greedy(tokens).map(Self::Greedy)
-        } else {
-            sequence.forward(tokens).map(Self::Scores)
-        }
+        if greedy { sequence.forward_greedy(tokens).map(Self::Greedy) } else { sequence.forward(tokens).map(Self::Scores) }
     }
 
-    pub fn tentative(
-        sequence: &mut dyn Sequence,
-        tokens: &[u32],
-        greedy: bool,
-    ) -> Result<Option<Vec<Self>>, EngineError> {
+    pub fn tentative(sequence: &mut dyn Sequence, tokens: &[u32], greedy: bool) -> Result<Option<Vec<Self>>, EngineError> {
         Ok(if greedy {
             sequence.forward_tentative_greedy(tokens)?.map(|rows| rows.into_iter().map(Self::Greedy).collect())
         } else {
@@ -46,8 +38,6 @@ impl Prediction {
             Self::Scores(row) => sampler.sample_counted(row, counts),
             Self::Greedy(id) => *id,
         }
-        .ok_or_else(|| {
-            EngineError::Invalid("the model computed no finite logit (its weights or its state are broken)".into())
-        })
+        .ok_or_else(|| EngineError::Invalid("the model computed no finite logit (its weights or its state are broken)".into()))
     }
 }

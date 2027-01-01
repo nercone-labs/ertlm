@@ -69,21 +69,14 @@ impl DeltaProductConfig {
 }
 
 impl DeltaProduct {
-    pub(super) fn load(
-        w: &Weights,
-        b: &Backend,
-        path: &str,
-        h: usize,
-        shape: DeltaNetShape,
-    ) -> Result<DeltaProduct, EngineError> {
+    pub(super) fn load(w: &Weights, b: &Backend, path: &str, h: usize, shape: DeltaNetShape) -> Result<DeltaProduct, EngineError> {
         use DeltaProductConfig as D;
         let heads: usize = shape.value_heads;
         let q_width: usize = heads * D::KEY;
         let value_width: usize = heads * D::VALUE;
         let channels: usize = shape.channels();
         let raw: Vec<f32> = w.vector(&format!("{path}.ssm_conv1d.weight"), &[D::TAPS, channels])?;
-        let convolution: Vec<f32> =
-            (0..D::TAPS).flat_map(|tap| raw.as_chunks::<{ D::TAPS }>().0.iter().map(move |row| row[tap])).collect();
+        let convolution: Vec<f32> = (0..D::TAPS).flat_map(|tap| raw.as_chunks::<{ D::TAPS }>().0.iter().map(move |row| row[tap])).collect();
         Ok(DeltaProduct {
             shape,
             q: Linear::load(w, b, &format!("{path}.attn_q.weight"), h, q_width)?,
@@ -100,15 +93,8 @@ impl DeltaProduct {
         })
     }
 
-    pub(super) fn run(
-        &self,
-        b: &Backend,
-        x: &Tensor,
-        n: usize,
-        state: &mut RecurrentState,
-    ) -> Result<Tensor, EngineError> {
-        let [q, k, v, z, alpha, beta] =
-            Linear::project_many(b, x, n, [&self.q, &self.k, &self.v, &self.gate, &self.alpha, &self.beta])?;
+    pub(super) fn run(&self, b: &Backend, x: &Tensor, n: usize, state: &mut RecurrentState) -> Result<Tensor, EngineError> {
+        let [q, k, v, z, alpha, beta] = Linear::project_many(b, x, n, [&self.q, &self.k, &self.v, &self.gate, &self.alpha, &self.beta])?;
         let channels: usize = self.shape.channels();
         let mut qkv: Tensor = b.output(n * channels)?;
         let mut at: usize = 0;

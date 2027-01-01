@@ -42,13 +42,7 @@ impl Proposer {
             if id != next || &recent[i - 3..i] != suffix {
                 continue;
             }
-            let matched = 4 + recent[..i - 3]
-                .iter()
-                .rev()
-                .zip(recent[..recent.len() - 3].iter().rev())
-                .take(MAX_MATCH - 4)
-                .take_while(|(a, b)| a == b)
-                .count();
+            let matched = 4 + recent[..i - 3].iter().rev().zip(recent[..recent.len() - 3].iter().rev()).take(MAX_MATCH - 4).take_while(|(a, b)| a == b).count();
             if matched > best {
                 at = Some(i);
                 best = matched;
@@ -67,8 +61,7 @@ impl Proposer {
 
     pub(super) fn observe(&mut self, proposed: usize, accepted: usize) {
         if self.adaptive && proposed > 0 {
-            self.width =
-                if proposed == accepted { (2 * self.width + 1).min(self.limit) } else { accepted.clamp(1, self.width) };
+            self.width = if proposed == accepted { (2 * self.width + 1).min(self.limit) } else { accepted.clamp(1, self.width) };
         }
     }
 }
@@ -94,10 +87,7 @@ mod tests {
         let p = Lookup::Fixed(1).start(true);
         let history = [9, 1, 2, 3, 4, 5, 8, 1, 2, 3, 4, 6, 9, 1, 2, 3];
         assert_eq!(p.window(&history, 4, 1).unwrap(), [4, 5]);
-        assert_eq!(
-            p.window(&history[..12].iter().copied().chain([1, 2, 3]).collect::<Vec<_>>(), 4, 1).unwrap(),
-            [4, 6]
-        );
+        assert_eq!(p.window(&history[..12].iter().copied().chain([1, 2, 3]).collect::<Vec<_>>(), 4, 1).unwrap(), [4, 6]);
     }
     #[test]
     fn confidence_belongs_to_one_greedy_request() {

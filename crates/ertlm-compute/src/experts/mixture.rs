@@ -137,12 +137,7 @@ impl Backend {
 
     /// Queue experts on the device that holds them and the input, those of one
     /// shape in one launch.
-    fn queue_experts(
-        &self,
-        call: &Call<'_>,
-        experts: Vec<Queued<'_>>,
-        slots: &mut DeviceBuffer,
-    ) -> Result<(), ComputeError> {
+    fn queue_experts(&self, call: &Call<'_>, experts: Vec<Queued<'_>>, slots: &mut DeviceBuffer) -> Result<(), ComputeError> {
         let mut groups: Vec<(ExpertShape, ExpertGate, Vec<ExpertJob<'_>>)> = Vec::new();
         for e in &experts {
             let Some(shape) = e.parts.shape() else {
@@ -191,14 +186,7 @@ impl Backend {
 
     /// The rows of the experts that the processor computes, one batch after
     /// another, for `input` (`n` rows).
-    fn on_processor(
-        &self,
-        experts: &Experts,
-        batches: &[&ExpertBatch],
-        input: &[f32],
-        n: usize,
-        gate: ExpertGate,
-    ) -> Result<Vec<f32>, ComputeError> {
+    fn on_processor(&self, experts: &Experts, batches: &[&ExpertBatch], input: &[f32], n: usize, gate: ExpertGate) -> Result<Vec<f32>, ComputeError> {
         let processor = self.processor()?;
         let x = processor.upload_f32(input)?;
         let mut rows = 0;
@@ -222,16 +210,10 @@ impl Backend {
     /// expert, most tokens first, goes where the work queued so far ends
     /// sooner. Without pinned memory, all go to the host. Returns the host's,
     /// then those to copy.
-    fn share_misses<'a>(
-        &self,
-        experts: &Experts,
-        mut misses: Vec<&'a ExpertBatch>,
-    ) -> (Vec<&'a ExpertBatch>, Vec<&'a ExpertBatch>) {
+    fn share_misses<'a>(&self, experts: &Experts, mut misses: Vec<&'a ExpertBatch>) -> (Vec<&'a ExpertBatch>, Vec<&'a ExpertBatch>) {
         // On a short decoding step, sending a few multi-megabyte matrices
         // over PCIe costs more than computing those rows on the host.
-        let quick = |batch: &&ExpertBatch| {
-            batch.1.len() <= 4 && experts.matrices[batch.0].matrices().all(|m| m.element_type == GGMLType::Q8_0)
-        };
+        let quick = |batch: &&ExpertBatch| batch.1.len() <= 4 && experts.matrices[batch.0].matrices().all(|m| m.element_type == GGMLType::Q8_0);
         if experts.pinned.is_empty() || misses.len() < 2 || (misses.len() <= 8 && misses.iter().all(quick)) {
             return (misses, Vec::new());
         }
@@ -286,11 +268,7 @@ impl Backend {
             }
             let Some((group, layouts, memory, copy)) = ahead.pop_front() else { return Ok(()) };
             copy.wait_on_device()?;
-            let queued = group
-                .iter()
-                .zip(&layouts)
-                .map(|(batch, layout)| Queued::routed(call, ExpertParts::within(&memory, layout), batch))
-                .collect();
+            let queued = group.iter().zip(&layouts).map(|(batch, layout)| Queued::routed(call, ExpertParts::within(&memory, layout), batch)).collect();
             self.queue_experts(call, queued, slots)?;
         }
     }
@@ -298,9 +276,7 @@ impl Backend {
     /// The parts of a shared expert whose matrices are on the device in a
     /// form the expert kernels read: it then runs with the routed ones.
     fn fused<'a>(shared: Option<&SharedExpert<'a>>, hidden: usize) -> Option<ExpertParts<'a>> {
-        let SharedExpert { gate: Weight::Device(gate), up: Weight::Device(up), down: Weight::Device(down), .. } =
-            shared?
-        else {
+        let SharedExpert { gate: Weight::Device(gate), up: Weight::Device(up), down: Weight::Device(down), .. } = shared? else {
             return None;
         };
         let parts = ExpertParts { gate: gate.view(), up: up.view(), down: down.view() };
@@ -321,10 +297,7 @@ impl Backend {
         out: &mut Tensor,
     ) -> Result<(), ComputeError> {
         Backend::check(
-            n > 0
-                && routing.experts > 0
-                && experts.matrices.len() == routing.experts
-                && n.checked_mul(routing.experts) == Some(logits.len),
+            n > 0 && routing.experts > 0 && experts.matrices.len() == routing.experts && n.checked_mul(routing.experts) == Some(logits.len),
             "router size",
         )?;
         let hidden = experts.matrices[0].up.columns;
@@ -335,9 +308,7 @@ impl Backend {
         let gate = shared.as_ref().filter(|_| fused.is_some()).and_then(|shared| shared.gate_logits);
         Backend::check(gate.is_none_or(|gate| gate.len >= n), "shared expert gate size")?;
         let fused = fused.map(|parts| (parts, shared.as_ref().and_then(|shared| shared.limit)));
-        let on_device = fixed.is_none()
-            && self
-                .timed("moe:on_device", || self.route_on_device(x, n, logits, experts, routing, fused, gate, out))?;
+        let on_device = fixed.is_none() && self.timed("moe:on_device", || self.route_on_device(x, n, logits, experts, routing, fused, gate, out))?;
         if !on_device {
             self.route_on_host(x, n, logits, fixed, experts, routing, fused, gate, out)?;
         }
@@ -368,10 +339,7 @@ impl Backend {
         out: &mut Tensor,
     ) -> Result<bool, ComputeError> {
         let (k, count) = (routing.top_k, routing.experts);
-        if n < Backend::PREFETCH_TOKENS
-            || count > ertlm_device::Device::ROUTE_EXPERTS
-            || k > ertlm_device::Device::ROUTE_TOP_K
-        {
+        if n < Backend::PREFETCH_TOKENS || count > ertlm_device::Device::ROUTE_EXPERTS || k > ertlm_device::Device::ROUTE_TOP_K {
             return Ok(false);
         }
         let cache = experts.cache.locked();
@@ -509,8 +477,7 @@ impl Backend {
         let call = Call { x: &x.buffer, n, k, rows, gate: routing.gate };
 
         self.timed("moe:resident", || {
-            let mut queued: Vec<Queued<'_>> =
-                resident.iter().map(|(parts, batch)| Queued::routed(&call, *parts, batch)).collect();
+            let mut queued: Vec<Queued<'_>> = resident.iter().map(|(parts, batch)| Queued::routed(&call, *parts, batch)).collect();
             queued.extend(fused.map(|(parts, limit)| Queued::shared(&call, parts, limit)));
             self.queue_experts(&call, queued, &mut slots.buffer)
         })?;
@@ -548,18 +515,7 @@ impl Backend {
         }
         let shared = fused.is_some();
         if !by_slot.is_empty() && packed {
-            self.timed("moe:mixed", || {
-                Ok(self.device.moe_combine_rows(
-                    &slots.buffer,
-                    &weights,
-                    &by_slot,
-                    shared,
-                    n,
-                    k,
-                    hidden,
-                    &mut out.buffer,
-                )?)
-            })?;
+            self.timed("moe:mixed", || Ok(self.device.moe_combine_rows(&slots.buffer, &weights, &by_slot, shared, n, k, hidden, &mut out.buffer)?))?;
         } else {
             if sums {
                 let mut partial = HostValues::zeros(x.len)?;
@@ -572,18 +528,7 @@ impl Backend {
                 slots.buffer.write_f32_at((n * k + shared_rows) * hidden, &partial)?;
             }
             let weights = self.tensor(&weights)?;
-            self.timed("moe:combine", || {
-                Ok(self.device.moe_combine(
-                    &slots.buffer,
-                    &weights.buffer,
-                    shared,
-                    sums,
-                    n,
-                    k,
-                    hidden,
-                    &mut out.buffer,
-                )?)
-            })?;
+            self.timed("moe:combine", || Ok(self.device.moe_combine(&slots.buffer, &weights.buffer, shared, sums, n, k, hidden, &mut out.buffer)?))?;
         }
         self.timed("moe:count", || experts.count(self, &routes))
     }

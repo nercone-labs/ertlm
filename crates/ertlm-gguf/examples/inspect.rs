@@ -11,8 +11,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let path: &str = args.get(1).ok_or("usage: inspect FILE [FILTER]")?;
     let filter: &str = args.get(2).map(String::as_str).unwrap_or("");
     let path: &std::path::Path = std::path::Path::new(path);
-    let split: GGUFSplit =
-        if std::env::var_os("ERTLM_SINGLE").is_some() { GGUFSplit::open_single(path)? } else { GGUFSplit::open(path)? };
+    let split: GGUFSplit = if std::env::var_os("ERTLM_SINGLE").is_some() { GGUFSplit::open_single(path)? } else { GGUFSplit::open(path)? };
     for (key, value) in split.metadata() {
         match value {
             GGUFValue::Array(a) if a.len() > 16 => println!("{key} = [{} × {:?}]", a.len(), a.element_type()),

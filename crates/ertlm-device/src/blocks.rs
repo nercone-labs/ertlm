@@ -42,9 +42,7 @@ impl BlockFormat {
     /// Bytes of a row of `columns` values, if they fill whole blocks.
     pub fn row_bytes(self, columns: usize) -> Result<usize, DeviceError> {
         let bytes = self.0.row_bytes(columns as u64).and_then(|bytes| usize::try_from(bytes).ok());
-        bytes
-            .filter(|bytes| *bytes > 0)
-            .ok_or_else(|| DeviceError::argument(format!("{columns} values are not whole blocks of {}", self.0)))
+        bytes.filter(|bytes| *bytes > 0).ok_or_else(|| DeviceError::argument(format!("{columns} values are not whole blocks of {}", self.0)))
     }
 
     /// What an address of the type's blocks is always a multiple of, for
@@ -59,16 +57,7 @@ impl BlockFormat {
 
     /// Whether kernels need the [`Grids`] to decode the type.
     pub fn needs_grids(self) -> bool {
-        matches!(
-            self.0,
-            GGMLType::IQ1_S
-                | GGMLType::IQ1_M
-                | GGMLType::IQ2_XXS
-                | GGMLType::IQ2_XS
-                | GGMLType::IQ2_S
-                | GGMLType::IQ3_XXS
-                | GGMLType::IQ3_S
-        )
+        matches!(self.0, GGMLType::IQ1_S | GGMLType::IQ1_M | GGMLType::IQ2_XXS | GGMLType::IQ2_XS | GGMLType::IQ2_S | GGMLType::IQ3_XXS | GGMLType::IQ3_S)
     }
 }
 
@@ -264,8 +253,7 @@ impl Bytes {
         // of four.
         let words: View<u32> = unsafe { PointerValue::<u32>::from_address(start - (start & 3u64)).view(count + 1) };
         let last = (within + (bytes - 1)) >> 2u32;
-        let loaded: Vec<Expr<u32>> =
-            (0..=count).map(|i| if i < count { words.at(i).get() } else { words.at(last).get() }).collect();
+        let loaded: Vec<Expr<u32>> = (0..=count).map(|i| if i < count { words.at(i).get() } else { words.at(last).get() }).collect();
         let shift = within << 3u32;
         // (Two shifts, as one by 32 is none.)
         loaded.windows(2).map(|pair| (pair[0] >> shift) | ((pair[1] << 1u32) << (31 - shift))).collect()
@@ -373,9 +361,7 @@ impl Codes {
                 let of_lanes = |first: u32| {
                     // The word that holds the lane's code is one of a few.
                     let words = (0..lanes.div_ceil(4)).map(|i| word((first / 4 + i).constant()));
-                    let own = (0u32..)
-                        .zip(words)
-                        .reduce(|(_, all), (i, word)| (i, Language::lt(lane, i * 4).select::<u32>(all, word)));
+                    let own = (0u32..).zip(words).reduce(|(_, all), (i, word)| (i, Language::lt(lane, i * 4).select::<u32>(all, word)));
                     let (_, own) = own.expect("a subgroup has lanes");
                     (own >> ((lane & 3u32) << 3u32)) & 0xFFu32
                 };
@@ -505,13 +491,10 @@ impl CodedRuns {
     /// Adds this lane's part of the product with an input to `sum`.
     pub fn add_dot(&self, sum: Expr<f32>, input: &CodedInputs) -> Expr<f32> {
         let of_run = |value: Expr<f32>, run: u32| Subgroup::shuffle(value, run);
-        let of_half =
-            |[first, second]: Halves| Language::lt(Subgroup::lane(), Share::WORDS / 2).select::<f32>(first, second);
-        let products =
-            (0u32..).zip(&self.runs).map(|(run, own)| (run, own.codes.parts[0].dot4_signed(input.codes(run))));
-        let add = |sum: Expr<f32>, factor: &dyn Fn(u32) -> Expr<f32>| {
-            products.clone().fold(sum, |sum, (run, product)| sum + product.cast::<f32>() * factor(run))
-        };
+        let of_half = |[first, second]: Halves| Language::lt(Subgroup::lane(), Share::WORDS / 2).select::<f32>(first, second);
+        let products = (0u32..).zip(&self.runs).map(|(run, own)| (run, own.codes.parts[0].dot4_signed(input.codes(run))));
+        let add =
+            |sum: Expr<f32>, factor: &dyn Fn(u32) -> Expr<f32>| products.clone().fold(sum, |sum, (run, product)| sum + product.cast::<f32>() * factor(run));
         let units = input.units();
         match &self.scales {
             RunScales::Whole { scale, minimum } => {
@@ -599,9 +582,7 @@ impl Decoder {
 
     /// Entry `code` (0 to 15) of a table of sixteen signed bytes.
     fn lookup(table: [i8; 16], code: Expr<u32>) -> Expr<f32> {
-        let half = |values: &[i8]| -> u64 {
-            values.iter().enumerate().fold(0, |bits, (i, v)| bits | (u64::from(v.cast_unsigned()) << (8 * i)))
-        };
+        let half = |values: &[i8]| -> u64 { values.iter().enumerate().fold(0, |bits, (i, v)| bits | (u64::from(v.cast_unsigned()) << (8 * i))) };
         let (low, high) = (half(&table[..8]), half(&table[8..]));
         let bits = Language::lt(code, 8u32).select::<u64>(low, high);
         Decoder::signed((bits >> ((code & 7u32) << 3u32).cast::<u64>()).cast::<u32>() & 0xFFu32)
@@ -747,9 +728,8 @@ impl BlockFormat {
     fn listed(self, block: Bytes, run: Expr<u32>, share: Share) -> RunValues {
         const IQ4: [i8; 16] = Tables::KVALUES_IQ4NL;
         const FP4: [i8; 16] = Tables::KVALUES_FP4;
-        let of = |codes: Codes, table: [i8; 16], scales: [Expr<f32>; 2]| {
-            Decoder::values(share, |at| Decoder::lookup(table, codes.at(at)) * scales[at.first / 16])
-        };
+        let of =
+            |codes: Codes, table: [i8; 16], scales: [Expr<f32>; 2]| Decoder::values(share, |at| Decoder::lookup(table, codes.at(at)) * scales[at.first / 16]);
         match self.0 {
             GGMLType::IQ4_NL => of(block.nibbles(2u32, share), IQ4, [block.half(0u32); 2]),
             GGMLType::IQ4_XS => of(block.nibbles(run * 16 + 8, share), IQ4, [Decoder::iq4_scale(block, run); 2]),
@@ -806,9 +786,7 @@ impl BlockFormat {
                 let high = Codes::single_bits(block.word(4u32), share);
                 CodedRun::new(block.nibbles(8u32, share).below(&high, 4), block.half(0u32), -block.half(2u32))
             }
-            GGMLType::IQ4_NL => {
-                CodedRun::signed(block.nibbles(2u32, share).entries(Tables::KVALUES_IQ4NL), [block.half(0u32); 2])
-            }
+            GGMLType::IQ4_NL => CodedRun::signed(block.nibbles(2u32, share).entries(Tables::KVALUES_IQ4NL), [block.half(0u32); 2]),
             GGMLType::IQ4_XS => {
                 let codes = block.nibbles(run * 16 + 8, share).entries(Tables::KVALUES_IQ4NL);
                 CodedRun::signed(codes, [Decoder::iq4_scale(block, run); 2])
@@ -855,11 +833,7 @@ impl BlockFormat {
                 let (scale, minimum) = (block.half(80u32), block.half(82u32));
                 let both = block.word_of_half(run * 2);
                 let parts = [both & 0xFFu32, both >> 8u32].map(nibbles);
-                CodedRun::moved(
-                    codes,
-                    parts.map(|[own, _]| scale * own.cast::<f32>()),
-                    parts.map(|[_, own]| minimum * own.cast::<f32>()),
-                )
+                CodedRun::moved(codes, parts.map(|[own, _]| scale * own.cast::<f32>()), parts.map(|[_, own]| minimum * own.cast::<f32>()))
             }
             GGMLType::TQ2_0 => {
                 let scale = block.half(64u32);
@@ -902,9 +876,7 @@ impl BlockFormat {
         let split = |word: Expr<u32>| (word >> 1u32, word & 1u32);
         let scale = || block.half(0u32);
         let quarters = |scale: Expr<f32>, code: Expr<u32>| scale * (code.cast::<f32>() + 0.5) * 0.25;
-        let signed = |grid: Expr<u32>, signs: Expr<u32>, four: Expr<u32>| {
-            Codes::negated(block.grid(grid), signs >> (four << 2u32))
-        };
+        let signed = |grid: Expr<u32>, signs: Expr<u32>, four: Expr<u32>| Codes::negated(block.grid(grid), signs >> (four << 2u32));
         match self.0 {
             GGMLType::IQ2_XXS => {
                 let words = block.words(run * 8 + 2, 8);
@@ -972,10 +944,7 @@ impl BlockFormat {
                 }
                 let words = block.words(48u32, 8);
                 let halves = [words[0] & 0xFFFFu32, words[0] >> 16u32, words[1] & 0xFFFFu32, words[1] >> 16u32];
-                let bits = (halves[0] >> 12u32)
-                    | ((halves[1] >> 8u32) & 0xF0u32)
-                    | ((halves[2] >> 4u32) & 0xF00u32)
-                    | (halves[3] & 0xF000u32);
+                let bits = (halves[0] >> 12u32) | ((halves[1] >> 8u32) & 0xF0u32) | ((halves[2] >> 4u32) & 0xF00u32) | (halves[3] & 0xF000u32);
                 let own = pick(&words, run >> 2u32) >> (((run >> 1u32) & 1u32) << 4u32);
                 let own = own >> ((run & 1u32) * 6);
                 CodedRun::signed(codes, [own, own >> 3u32].map(|own| Decoder::half(bits) * odd(own)))
@@ -994,9 +963,7 @@ impl BlockFormat {
             let index = if blocks == 1 { index } else { index.min(columns / self.elements() as u32 - 1) };
             row.skip(index * self.bytes() as u32)
         };
-        let runs: Vec<CodedRun> = (0..8)
-            .map(|run| self.coded(block((run / self.runs()).constant()), (run % self.runs()).constant(), share))
-            .collect();
+        let runs: Vec<CodedRun> = (0..8).map(|run| self.coded(block((run / self.runs()).constant()), (run % self.runs()).constant(), share)).collect();
         let scales = match self.0 {
             GGMLType::Q4_K | GGMLType::Q5_K => {
                 let block = block(0u32.constant());
@@ -1007,8 +974,7 @@ impl BlockFormat {
             // (Of the lane's run only the scales are used.)
             _ => {
                 let lane = Subgroup::lane();
-                let CodedRun { scales, minimums, .. } =
-                    self.coded(block(lane / self.runs()), lane % self.runs(), share);
+                let CodedRun { scales, minimums, .. } = self.coded(block(lane / self.runs()), lane % self.runs(), share);
                 if scales[0].id() == scales[1].id() {
                     RunScales::Whole { scale: scales[0], minimum: minimums.map(|[minimum, _]| minimum) }
                 } else {

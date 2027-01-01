@@ -122,9 +122,7 @@ impl CacheView {
                     let codes = PointerValue::<i8>::from_address(page).view(u32::MAX);
                     let scales = PointerValue::<f16>::from_address(page).view(u32::MAX);
                     let first_scale = self.first_scale();
-                    let scale: Vec<_> = (0..count.div_ceil(32))
-                        .map(|i| scales.at(first_scale + at / 32 + i).get().cast::<f32>())
-                        .collect();
+                    let scale: Vec<_> = (0..count.div_ceil(32)).map(|i| scales.at(first_scale + at / 32 + i).get().cast::<f32>()).collect();
                     (0..count).map(|i| codes.at(at + i).get().cast::<f32>() * scale[(i / 32) as usize]).collect()
                 }
             }
@@ -139,15 +137,7 @@ impl CacheView {
     ///
     /// # Safety
     /// The position must be in the cache.
-    pub unsafe fn load_spread(
-        self,
-        position: Expr<u32>,
-        half: Half,
-        first: Expr<u32>,
-        columns: &[Expr<u32>],
-        share: Share,
-        is_even: bool,
-    ) -> Vec<Expr<f32>> {
+    pub unsafe fn load_spread(self, position: Expr<u32>, half: Half, first: Expr<u32>, columns: &[Expr<u32>], share: Share, is_even: bool) -> Vec<Expr<f32>> {
         if share == Share::Runs {
             // Each lane's lie together.
             // SAFETY: the caller vouches for the position.
@@ -218,12 +208,7 @@ fn store_bytes(rows: &[f32], values: &[f32], pages: &[u64], width: u32, start: u
         let inverse = if scale != 0.0 { 1.0 / scale } else { 0.0 };
         let (page, at) = host!(cache.place(start + row, half, group * 32u32));
         // SAFETY: as above.
-        let (codes, scales) = unsafe {
-            (
-                PointerValue::<i8>::from_address(page).view(u32::MAX),
-                PointerValue::<f16>::from_address(page).view(u32::MAX),
-            )
-        };
+        let (codes, scales) = unsafe { (PointerValue::<i8>::from_address(page).view(u32::MAX), PointerValue::<f16>::from_address(page).view(u32::MAX)) };
         for i in 0..32 {
             let value = from[row * width + group * 32 + i] * inverse;
             // To the nearest, halves away from zero.
@@ -325,13 +310,7 @@ impl PagePool {
 
     fn cut(&self, chunk: &Buffer<u8>) -> Vec<PageMemory> {
         let pages = chunk.len() / self.page_bytes;
-        (0..pages)
-            .rev()
-            .map(|i| PageMemory {
-                page: chunk.slice(i * self.page_bytes..(i + 1) * self.page_bytes),
-                chunk: chunk.clone(),
-            })
-            .collect()
+        (0..pages).rev().map(|i| PageMemory { page: chunk.slice(i * self.page_bytes..(i + 1) * self.page_bytes), chunk: chunk.clone() }).collect()
     }
 
     /// A page: device memory if the pool has one free, is within its budget
@@ -440,14 +419,7 @@ impl ChunkList {
 
 impl PageList {
     pub fn new(pool: &Arc<PagePool>, rows: usize) -> PageList {
-        PageList {
-            pool: Arc::clone(pool),
-            rows,
-            pages: Vec::new(),
-            chunks: ChunkList::default(),
-            table: None,
-            table_valid: 0,
-        }
+        PageList { pool: Arc::clone(pool), rows, pages: Vec::new(), chunks: ChunkList::default(), table: None, table_valid: 0 }
     }
 
     pub fn pool(&self) -> &Arc<PagePool> {
@@ -629,8 +601,7 @@ impl PagedKV {
         }
         self.pages.prepare(self.length, end)?;
         let table = self.pages.table()?;
-        let (width, start, rows) =
-            (Size::index(self.width, "width")?, Size::index(self.length, "start")?, Size::index(n, "n")?);
+        let (width, start, rows) = (Size::index(self.width, "width")?, Size::index(self.length, "start")?, Size::index(n, "n")?);
         let (keys, values) = (keys.typed(new)?, values.typed(new)?);
         let (mut kernel, columns) = match self.kv_type {
             KVType::F16 => (store_halves(&keys, &values, &table, width, start, self.tied), width),

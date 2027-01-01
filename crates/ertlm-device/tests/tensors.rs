@@ -36,19 +36,13 @@ fn hyper_combine_norm_equals_combine_then_norm() {
             for t in 0..n {
                 for st in 0..streams {
                     let gain: f64 = 2.0 / (1.0 + (-(weights[t * streams + st] as f64)).exp());
-                    let row: Vec<f64> = (0..width)
-                        .map(|h| residual[(t * streams + st) * width + h] as f64 + block[t * width + h] as f64 * gain)
-                        .collect();
+                    let row: Vec<f64> = (0..width).map(|h| residual[(t * streams + st) * width + h] as f64 + block[t * width + h] as f64 * gain).collect();
                     let rms: f64 = (row.iter().map(|v| v * v).sum::<f64>() / width as f64 + eps as f64).sqrt();
                     for h in 0..width {
                         let i: usize = (t * streams + st) * width + h;
                         assert!((got_residual[i] as f64 - row[h]).abs() <= 1e-5 * (1.0 + row[h].abs()), "residual {i}");
                         let exact: f64 = row[h] / rms * norm[st * width + h] as f64;
-                        assert!(
-                            (got[i] as f64 - exact).abs() <= 1e-4 * (1.0 + exact.abs()),
-                            "normed {i}: {} against {exact}",
-                            got[i]
-                        );
+                        assert!((got[i] as f64 - exact).abs() <= 1e-4 * (1.0 + exact.abs()), "normed {i}: {} against {exact}", got[i]);
                     }
                 }
             }
@@ -203,8 +197,7 @@ fn rows_are_scaled_copied_and_normalized() {
             let scales = Fixture::random(rows, 4);
             let mut scaled = up(&x);
             device.scale_rows(&mut scaled, &up(&scales), rows, width).unwrap();
-            let exact: Vec<f64> =
-                x.iter().enumerate().map(|(i, v)| f64::from(*v) * f64::from(scales[i / width])).collect();
+            let exact: Vec<f64> = x.iter().enumerate().map(|(i, v)| f64::from(*v) * f64::from(scales[i / width])).collect();
             Exact::close("scale_rows", &scaled.download_f32(x.len()).unwrap(), &exact);
 
             let weight = Fixture::random(groups * width, 5);
@@ -240,12 +233,9 @@ fn streams_are_mixed_and_combined() {
             let weights = Fixture::random(n * streams, 9);
             let comb = Fixture::random(n * streams * streams, 10);
             let at = |t: usize, s: usize, i: usize| (t * streams + s) * width + i;
-            let over = |f: &dyn Fn(usize, usize) -> f64| -> Vec<f64> {
-                (0..n).flat_map(|t| (0..width).map(move |i| (t, i))).map(|(t, i)| f(t, i)).collect()
-            };
-            let over_streams = |f: &dyn Fn(usize, usize, usize) -> f64| -> Vec<f64> {
-                (0..all).map(|j| f(j / width / streams, j / width % streams, j % width)).collect()
-            };
+            let over = |f: &dyn Fn(usize, usize) -> f64| -> Vec<f64> { (0..n).flat_map(|t| (0..width).map(move |i| (t, i))).map(|(t, i)| f(t, i)).collect() };
+            let over_streams =
+                |f: &dyn Fn(usize, usize, usize) -> f64| -> Vec<f64> { (0..all).map(|j| f(j / width / streams, j / width % streams, j % width)).collect() };
             let mut out = device.zeros(n * width * 4).unwrap();
             device.hyper_mix(&up(&x), &up(&gate), n, streams, width, &mut out).unwrap();
             let exact = over(&|t, i| {
@@ -255,16 +245,13 @@ fn streams_are_mixed_and_combined() {
             Exact::close("hyper_mix", &out.download_f32(n * width).unwrap(), &exact);
 
             device.stream_mix(&up(&x), &up(&weights), n, streams, width, &mut out).unwrap();
-            let exact = over(&|t, i| {
-                (0..streams).map(|s| f64::from(weights[t * streams + s]) * f64::from(x[at(t, s, i)])).sum()
-            });
+            let exact = over(&|t, i| (0..streams).map(|s| f64::from(weights[t * streams + s]) * f64::from(x[at(t, s, i)])).sum());
             Exact::close("stream_mix", &out.download_f32(n * width).unwrap(), &exact);
 
             let mut residual = up(&x);
             device.hyper_combine(&mut residual, &up(&block), &up(&weights), n, streams, width).unwrap();
             let exact = over_streams(&|t, s, i| {
-                f64::from(x[at(t, s, i)])
-                    + f64::from(block[t * width + i]) * 2.0 * Exact::sigmoid(f64::from(weights[t * streams + s]))
+                f64::from(x[at(t, s, i)]) + f64::from(block[t * width + i]) * 2.0 * Exact::sigmoid(f64::from(weights[t * streams + s]))
             });
             Exact::close("hyper_combine", &residual.download_f32(all).unwrap(), &exact);
 
@@ -304,11 +291,7 @@ fn heads_are_normalized_and_rotated_in_place() {
                     let normed = Exact::normalized(head, &weight, eps);
                     head.copy_from_slice(&normed);
                     for (i, f) in inverse.iter().enumerate() {
-                        let (a, b) = if interleaved {
-                            (offset + 2 * i, offset + 2 * i + 1)
-                        } else {
-                            (offset + i, offset + i + pairs)
-                        };
+                        let (a, b) = if interleaved { (offset + 2 * i, offset + 2 * i + 1) } else { (offset + i, offset + i + pairs) };
                         // (The angle as the kernels compute it, in f32.)
                         let angle = f64::from((start + t * step) as f32 * f);
                         let (sine, cosine) = angle.sin_cos();
@@ -319,22 +302,13 @@ fn heads_are_normalized_and_rotated_in_place() {
                 }
             }
             let mut heads = up(&x);
-            device
-                .heads(
-                    &mut heads,
-                    layout,
-                    HeadNorm::Weighted(&up(&weight), eps),
-                    Some(Turn { rotation, start, step, inverse: false }),
-                )
-                .unwrap();
+            device.heads(&mut heads, layout, HeadNorm::Weighted(&up(&weight), eps), Some(Turn { rotation, start, step, inverse: false })).unwrap();
             let got = heads.download_f32(x.len()).unwrap();
             for (i, (g, e)) in got.iter().zip(&exact).enumerate() {
                 assert!((f64::from(*g) - e).abs() < 2e-3, "interleaved {interleaved} value {i}: {g} against {e}");
             }
             // Undone, only the norm is left.
-            device
-                .heads(&mut heads, layout, HeadNorm::None, Some(Turn { rotation, start, step, inverse: true }))
-                .unwrap();
+            device.heads(&mut heads, layout, HeadNorm::None, Some(Turn { rotation, start, step, inverse: true })).unwrap();
             let mut normed = up(&x);
             device.heads(&mut normed, layout, HeadNorm::Weighted(&up(&weight), eps), None).unwrap();
             let (a, b) = (heads.download_f32(x.len()).unwrap(), normed.download_f32(x.len()).unwrap());
@@ -382,9 +356,7 @@ fn ngram_embeddings_equal_their_definition_across_calls() {
                 inputs.push(input);
                 let last = inputs.len() - 1;
                 for c in 0..channels {
-                    let sum: f64 = (0..taps)
-                        .map(|k| f64::from(conv[k * channels + c]) * inputs[last - (taps - 1 - k) * dilation][c])
-                        .sum();
+                    let sum: f64 = (0..taps).map(|k| f64::from(conv[k * channels + c]) * inputs[last - (taps - 1 - k) * dilation][c]).sum();
                     exact[t * channels + c] += gated[c] + Exact::silu(sum);
                 }
             }

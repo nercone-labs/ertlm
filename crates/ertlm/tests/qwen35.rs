@@ -181,13 +181,7 @@ impl HFModel {
                 down: Linear::random(r, h, Shape::FFN),
             })
             .collect();
-        HFModel {
-            embed: r.values(Shape::VOCAB * h, 1.0),
-            layers,
-            norm: r.values(h, 0.3),
-            lm_head: Linear::random(r, Shape::VOCAB, h),
-            yarn: None,
-        }
+        HFModel { embed: r.values(Shape::VOCAB * h, 1.0), layers, norm: r.values(h, 0.3), lm_head: Linear::random(r, Shape::VOCAB, h), yarn: None }
     }
 
     /// `Qwen3_5RMSNorm`: zero-centred weight.
@@ -212,9 +206,7 @@ impl HFModel {
         let base: f64 = Shape::ROPE_BASE;
         let extrapolation: Vec<f64> = (0..Shape::ROPE_DIMS / 2).map(|i| base.powf(-((2 * i) as f64) / dim)).collect();
         let Some((factor, original)) = self.yarn else { return (extrapolation, 1.0) };
-        let correction = |rotations: f64| -> f64 {
-            dim * (original as f64 / (rotations * 2.0 * std::f64::consts::PI)).ln() / (2.0 * base.ln())
-        };
+        let correction = |rotations: f64| -> f64 { dim * (original as f64 / (rotations * 2.0 * std::f64::consts::PI)).ln() / (2.0 * base.ln()) };
         let low: f64 = correction(32.0).floor().max(0.0);
         let mut high: f64 = correction(1.0).ceil().min(dim - 1.0);
         if low == high {
@@ -269,10 +261,7 @@ impl HFModel {
         for (layer, state) in self.layers.iter().zip(states.iter_mut()) {
             let normed: Vec<f64> = HFModel::rms_norm(&x, &layer.input_norm);
             let mixed: Vec<f64> = match (&layer.mixer, state) {
-                (
-                    HFMixer::Attention { q_proj, k_proj, v_proj, o_proj, q_norm, k_norm },
-                    HFState::Attention { keys, values },
-                ) => {
+                (HFMixer::Attention { q_proj, k_proj, v_proj, o_proj, q_norm, k_norm }, HFState::Attention { keys, values }) => {
                     let d: usize = Shape::HEAD_DIM;
                     let qg: Vec<f64> = q_proj.apply(&normed);
                     let k: Vec<f64> = k_proj.apply(&normed);
@@ -291,10 +280,7 @@ impl HFModel {
                         self.rope(&mut q, position);
                         let gate: &[f64] = &qg[head * 2 * d + d..(head + 1) * 2 * d];
                         let kv: usize = head / (Shape::HEADS / Shape::KV_HEADS);
-                        let scores: Vec<f64> = keys
-                            .iter()
-                            .map(|k| (0..d).map(|i| q[i] * k[kv * d + i]).sum::<f64>() / (d as f64).sqrt())
-                            .collect();
+                        let scores: Vec<f64> = keys.iter().map(|k| (0..d).map(|i| q[i] * k[kv * d + i]).sum::<f64>() / (d as f64).sqrt()).collect();
                         let max: f64 = scores.iter().copied().fold(f64::NEG_INFINITY, f64::max);
                         let e: Vec<f64> = scores.iter().map(|s| (s - max).exp()).collect();
                         let total: f64 = e.iter().sum();
@@ -306,17 +292,7 @@ impl HFModel {
                     o_proj.apply(&out)
                 }
                 (
-                    HFMixer::DeltaNet {
-                        in_proj_qkv,
-                        in_proj_z,
-                        in_proj_b,
-                        in_proj_a,
-                        conv,
-                        dt_bias,
-                        a_log,
-                        norm,
-                        out_proj,
-                    },
+                    HFMixer::DeltaNet { in_proj_qkv, in_proj_z, in_proj_b, in_proj_a, conv, dt_bias, a_log, norm, out_proj },
                     HFState::DeltaNet { conv: past, state },
                 ) => {
                     let (dk, dv, hk, hv) = (Shape::KEY_DIM, Shape::VALUE_DIM, Shape::KEY_HEADS, Shape::VALUE_HEADS);
@@ -342,8 +318,7 @@ impl HFModel {
                     let mut out: Vec<f64> = Vec::new();
                     for head in 0..hv {
                         let kh: usize = head / (hv / hk);
-                        let q: Vec<f64> =
-                            l2(&mixed[kh * dk..(kh + 1) * dk]).iter().map(|v| v / (dk as f64).sqrt()).collect();
+                        let q: Vec<f64> = l2(&mixed[kh * dk..(kh + 1) * dk]).iter().map(|v| v / (dk as f64).sqrt()).collect();
                         let k: Vec<f64> = l2(&mixed[(hk + kh) * dk..(hk + kh + 1) * dk]);
                         let v: &[f64] = &mixed[2 * hk * dk + head * dv..2 * hk * dk + (head + 1) * dv];
                         let softplus: f64 = (a[head] + dt_bias[head]).exp().ln_1p();
@@ -426,11 +401,8 @@ impl HFModel {
         };
         // Tiled value head `t` is grouped head `(t % key_heads) * ratio + t / key_heads`.
         let ratio: usize = Shape::VALUE_HEADS / Shape::KEY_HEADS;
-        let order: Vec<usize> =
-            (0..Shape::VALUE_HEADS).map(|t| (t % Shape::KEY_HEADS) * ratio + t / Shape::KEY_HEADS).collect();
-        let reorder = |v: &[f64], block: usize| -> Vec<f64> {
-            order.iter().flat_map(|o| v[o * block..(o + 1) * block].to_vec()).collect()
-        };
+        let order: Vec<usize> = (0..Shape::VALUE_HEADS).map(|t| (t % Shape::KEY_HEADS) * ratio + t / Shape::KEY_HEADS).collect();
+        let reorder = |v: &[f64], block: usize| -> Vec<f64> { order.iter().flat_map(|o| v[o * block..(o + 1) * block].to_vec()).collect() };
         let (e_dims, e) = matrix(&Linear { rows: Shape::VOCAB, columns: Shape::HIDDEN, w: self.embed.clone() });
         add(&mut w, "token_embd.weight", &e_dims, e, matrix_type);
         add(&mut w, "output_norm.weight", &[Shape::HIDDEN as u64], f32s(&plus_one(&self.norm)), GGMLType::F32);
@@ -452,17 +424,7 @@ impl HFModel {
                     w.tensor(&n("attn_q_norm.weight"), &[d], GGMLType::F32, f32s(&plus_one(q_norm))).unwrap();
                     w.tensor(&n("attn_k_norm.weight"), &[d], GGMLType::F32, f32s(&plus_one(k_norm))).unwrap();
                 }
-                HFMixer::DeltaNet {
-                    in_proj_qkv,
-                    in_proj_z,
-                    in_proj_b,
-                    in_proj_a,
-                    conv,
-                    dt_bias,
-                    a_log,
-                    norm,
-                    out_proj,
-                } => {
+                HFMixer::DeltaNet { in_proj_qkv, in_proj_z, in_proj_b, in_proj_a, conv, dt_bias, a_log, norm, out_proj } => {
                     let (dk, dv) = (Shape::KEY_DIM, Shape::VALUE_DIM);
                     let key_rows: usize = 2 * Shape::KEY_HEADS * dk;
                     // Rows of the value part, and conv channels, reordered per head.
@@ -473,12 +435,10 @@ impl HFModel {
                     put(&mut w, "ssm_beta.weight", &in_proj_b.permute_rows(&order, 1));
                     put(&mut w, "ssm_alpha.weight", &in_proj_a.permute_rows(&order, 1));
                     put(&mut w, "ssm_out.weight", &out_proj.permute_columns(&order, dv));
-                    let conv: Vec<f64> =
-                        qkv_order.iter().flat_map(|c| conv[c * Shape::CONV..(c + 1) * Shape::CONV].to_vec()).collect();
+                    let conv: Vec<f64> = qkv_order.iter().flat_map(|c| conv[c * Shape::CONV..(c + 1) * Shape::CONV].to_vec()).collect();
                     let channels: u64 = qkv_order.len() as u64;
                     let hv: u64 = Shape::VALUE_HEADS as u64;
-                    w.tensor(&n("ssm_conv1d.weight"), &[Shape::CONV as u64, channels], GGMLType::F32, f32s(&conv))
-                        .unwrap();
+                    w.tensor(&n("ssm_conv1d.weight"), &[Shape::CONV as u64, channels], GGMLType::F32, f32s(&conv)).unwrap();
                     w.tensor(&n("ssm_dt.bias"), &[hv], GGMLType::F32, f32s(&reorder(dt_bias, 1))).unwrap();
                     let a: Vec<f64> = reorder(a_log, 1).iter().map(|v| -v.exp()).collect();
                     w.tensor(&n("ssm_a"), &[hv], GGMLType::F32, f32s(&a)).unwrap();
@@ -559,11 +519,7 @@ fn yarn_logits_match_the_reference() {
     let overridden: Arc<dyn Model> = Loaded::model_with(
         &plain,
         "yarn-override",
-        &[
-            "qwen35.rope.scaling.type=str:yarn",
-            "qwen35.rope.scaling.factor=float:4",
-            "qwen35.rope.scaling.original_context_length=int:8",
-        ],
+        &["qwen35.rope.scaling.type=str:yarn", "qwen35.rope.scaling.factor=float:4", "qwen35.rope.scaling.original_context_length=int:8"],
     );
     let tokens: Vec<u32> = TOKENS.iter().cycle().take(30).copied().collect();
     for (name, model) in [("file", from_file), ("overrides", overridden)] {
@@ -580,15 +536,7 @@ fn yarn_logits_match_the_reference() {
 
 #[test]
 fn metadata_overrides_are_parsed_and_checked() {
-    for bad in [
-        "qwen35.x",
-        "qwen35.x=int",
-        "=int:1",
-        "qwen35.x=int:1.5",
-        "qwen35.x=float:nan",
-        "qwen35.x=bool:1",
-        "qwen35.x=u8:1",
-    ] {
+    for bad in ["qwen35.x", "qwen35.x=int", "=int:1", "qwen35.x=int:1.5", "qwen35.x=float:nan", "qwen35.x=bool:1", "qwen35.x=u8:1"] {
         assert!(MetadataOverride::parse(bad).is_err(), "{bad} was accepted");
     }
     assert_eq!(MetadataOverride::parse("a.b=int:-3").unwrap().value, GGUFValue::I64(-3));
@@ -689,10 +637,7 @@ fn verify_prefixes(model: &Arc<dyn Model>, tolerance: f32) {
                 let got = seq.forward(tail).unwrap();
                 assert_eq!(got, branch.forward(tail).unwrap());
                 for (i, (actual, expected)) in got.iter().zip(&wanted).enumerate() {
-                    assert!(
-                        (actual - expected).abs() <= tolerance * (1.0 + expected.abs()),
-                        "kept {kept}/{n}, index {i}, got {actual}, expected {expected}"
-                    );
+                    assert!((actual - expected).abs() <= tolerance * (1.0 + expected.abs()), "kept {kept}/{n}, index {i}, got {actual}, expected {expected}");
                 }
             }
         }
@@ -748,10 +693,7 @@ fn device_logits_match_the_reference() {
                 let got: Vec<f32> = one.forward(&[*token]).unwrap();
                 let scale: f64 = expected.iter().map(|v| v.abs()).fold(1.0, f64::max);
                 let difference: f64 = Loaded::max_difference(&got, &expected);
-                assert!(
-                    difference < tolerance * scale,
-                    "{matrix_type}, position {position}: logits differ by {difference}"
-                );
+                assert!(difference < tolerance * scale, "{matrix_type}, position {position}: logits differ by {difference}");
             }
             // The whole prompt at once (the GEMM and multi-token paths).
             let mut all: Box<dyn Sequence> = Arc::clone(&model).new_sequence(64).unwrap();
@@ -763,10 +705,7 @@ fn device_logits_match_the_reference() {
             let got: Vec<f32> = all.forward(&long).unwrap();
             let scale: f64 = expected.iter().map(|v| v.abs()).fold(1.0, f64::max);
             let difference: f64 = Loaded::max_difference(&got, &expected);
-            assert!(
-                difference < tolerance * scale,
-                "{name}, {matrix_type}, 40 tokens at once: logits differ by {difference}"
-            );
+            assert!(difference < tolerance * scale, "{name}, {matrix_type}, 40 tokens at once: logits differ by {difference}");
         }
     });
 }
@@ -836,10 +775,7 @@ impl Broken {
         std::fs::remove_file(&path).unwrap();
         let overrides: Vec<MetadataOverride> = overrides.iter().map(|o| MetadataOverride::parse(o).unwrap()).collect();
         let device = Devices::cpu(false);
-        Weights::new(Arc::new(split))
-            .and_then(|w| w.with_overrides(&overrides))
-            .and_then(|w| Architectures::load(&w, Arc::clone(&device)))
-            .is_ok()
+        Weights::new(Arc::new(split)).and_then(|w| w.with_overrides(&overrides)).and_then(|w| Architectures::load(&w, Arc::clone(&device))).is_ok()
     }
 
     /// The file `bytes` with the tensor `name` given `dimensions` and no
@@ -916,8 +852,7 @@ fn a_model_with_a_weight_of_no_elements_is_refused() {
     std::fs::write(&path, &bytes).unwrap();
     let split: GGUFSplit = GGUFSplit::open_paths(std::slice::from_ref(&path), GGUFLimits::default()).unwrap();
     std::fs::remove_file(&path).unwrap();
-    let tensors: Vec<(String, Vec<u64>)> =
-        split.files()[0].header().tensors().iter().map(|t| (t.name.clone(), t.dimensions.clone())).collect();
+    let tensors: Vec<(String, Vec<u64>)> = split.files()[0].header().tensors().iter().map(|t| (t.name.clone(), t.dimensions.clone())).collect();
     drop(split);
     assert!(tensors.len() > 10);
     // Each weight in turn with one of its dimensions at 0: a GGUF file may
@@ -935,18 +870,17 @@ fn a_model_with_a_weight_of_no_elements_is_refused() {
 #[test]
 fn a_recurrent_layer_takes_only_shapes_it_can_hold() {
     use ertlm::compute::{DeltaNetShape, GateActivation};
-    let shape =
-        |key_heads: usize, value_heads: usize, key_dim: usize, value_dim: usize, conv_kernel: usize| DeltaNetShape {
-            updates: 1,
-            decay_min: None,
-            key_heads,
-            value_heads,
-            key_dim,
-            value_dim,
-            conv_kernel,
-            eps: 1e-6,
-            gate: GateActivation::Sigmoid,
-        };
+    let shape = |key_heads: usize, value_heads: usize, key_dim: usize, value_dim: usize, conv_kernel: usize| DeltaNetShape {
+        updates: 1,
+        decay_min: None,
+        key_heads,
+        value_heads,
+        key_dim,
+        value_dim,
+        conv_kernel,
+        eps: 1e-6,
+        gate: GateActivation::Sigmoid,
+    };
     // Qwen3.5's own: 16 heads of 128 for keys and values, 4 taps.
     assert!(shape(16, 16, 128, 128, 4).check().is_ok());
     // Value heads in whole groups per key head.
@@ -986,10 +920,8 @@ fn a_model_with_weights_nothing_reads_is_refused() {
     let fewer: ModelFile = ModelFile::read(&bytes).with("qwen35.block_count", blocks(Shape::LAYERS - 1));
     assert!(matches!(fewer.runs(&Devices::cpu(false)), Err(ertlm::EngineError::Unsupported(_))));
     // What the file calls prediction layers only guesses.
-    let predicting: Vec<u8> = ModelFile::read(&bytes)
-        .with("qwen35.block_count", blocks(Shape::LAYERS + 1))
-        .with("qwen35.nextn_predict_layers", blocks(1))
-        .bytes();
+    let predicting: Vec<u8> =
+        ModelFile::read(&bytes).with("qwen35.block_count", blocks(Shape::LAYERS + 1)).with("qwen35.nextn_predict_layers", blocks(1)).bytes();
     ModelFile::takes_only(&predicting, &["blk.4.nextn.eh_proj.weight", "blk.4.ffn_gate.weight"], &["blk.5.x"]);
 }
 

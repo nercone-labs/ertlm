@@ -249,8 +249,7 @@ impl Console {
     }
 
     fn write(mut out: impl Write + IsTerminal, text: &str) -> std::io::Result<()> {
-        let text: Cow<'_, str> =
-            if out.is_terminal() { Console::visible(text, Console::LAYOUT) } else { Cow::Borrowed(text) };
+        let text: Cow<'_, str> = if out.is_terminal() { Console::visible(text, Console::LAYOUT) } else { Cow::Borrowed(text) };
         out.write_all(text.as_bytes())?;
         out.flush()
     }
@@ -301,10 +300,7 @@ impl ModelArgs {
         Ok(DeviceOptions {
             reserve: self.gpu_reserve.map(|size| ModelArgs::gib("--gpu-reserve", size)).transpose()?,
             compact_weights: !self.gpu_full_weights,
-            keep_bytes: self
-                .gpu_keep_mib
-                .checked_mul(1 << 20)
-                .ok_or_else(|| Failure("--gpu-keep-mib is out of range".into()))?,
+            keep_bytes: self.gpu_keep_mib.checked_mul(1 << 20).ok_or_else(|| Failure("--gpu-keep-mib is out of range".into()))?,
             pin_experts: match self.gpu_pin_experts.as_str() {
                 "always" => Some(true),
                 "never" => Some(false),
@@ -386,9 +382,7 @@ impl ModelArgs {
             Console::note(&format!("warning: did not open {device}\n"));
         }
         if let Some(trained) = engine.exceeded_context() {
-            Console::note(&format!(
-                "warning: the model was trained for {trained} tokens; answers get worse beyond them (docs/cli.md, Longer contexts)\n"
-            ));
+            Console::note(&format!("warning: the model was trained for {trained} tokens; answers get worse beyond them (docs/cli.md, Longer contexts)\n"));
         }
         let info = engine.info();
         Console::note(&format!(
@@ -516,9 +510,7 @@ impl Cli {
                     Ok(keys) => {
                         for key in keys.split(',').map(str::trim) {
                             if key.is_empty() {
-                                return Err(Failure(
-                                    "ERTLM_API_KEYS holds an empty key (unset it to serve without keys)".into(),
-                                ));
+                                return Err(Failure("ERTLM_API_KEYS holds an empty key (unset it to serve without keys)".into()));
                             }
                             api_keys.push(key.to_string());
                         }
@@ -528,9 +520,8 @@ impl Cli {
                         return Err(Failure("ERTLM_API_KEYS is not valid UTF-8".into()));
                     }
                 }
-                let id: String = model_id.unwrap_or_else(|| {
-                    model.model.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "model".into())
-                });
+                let id: String =
+                    model_id.unwrap_or_else(|| model.model.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "model".into()));
                 let mut options: ServerOptions = ServerOptions::new(id);
                 sampling.check()?;
                 options.api_keys = api_keys;
@@ -543,26 +534,20 @@ impl Cli {
                 options.write_timeout = write_timeout;
                 options.web_ui = !no_ui;
                 if !host.is_loopback() && options.api_keys.is_empty() {
-                    Console::note(&format!(
-                        "warning: serving on {host} without an API key; anyone who can reach it can use it\n"
-                    ));
+                    Console::note(&format!("warning: serving on {host} without an API key; anyone who can reach it can use it\n"));
                 }
                 options.validate().map_err(Failure)?;
                 APIServer::check_port(&options, port)?;
                 let engine: Arc<Engine> = Arc::new(model.load()?);
                 options.sampler = sampling.config(engine.sampling())?;
-                let runtime: tokio::runtime::Runtime =
-                    tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
+                let runtime: tokio::runtime::Runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
                 let served: Result<(), Failure> = runtime.block_on(async move {
                     let server: APIServer = APIServer::new(engine, options).map_err(Failure)?;
                     let (generations, pending) = (server.generations(), server.pending());
                     let handle = server.serve(&[soyokaze::Port::TCP(port)]).await?;
                     // The port that was bound (port 0 asks for any).
                     let bound: u16 = handle.address().map_or(port, |address| address.port());
-                    Console::note(&format!(
-                        "serving on http://{}:{bound}/\n",
-                        if host.is_ipv6() { format!("[{host}]") } else { host.to_string() }
-                    ));
+                    Console::note(&format!("serving on http://{}:{bound}/\n", if host.is_ipv6() { format!("[{host}]") } else { host.to_string() }));
                     Cli::stop_signal().await?;
                     Console::note("shutting down (a second signal stops at once)\n");
                     // Answers nobody will wait for are not generated.
@@ -610,11 +595,7 @@ impl Cli {
     }
 
     fn info(path: &PathBuf, tensors: bool, single_file: bool) -> Result<(), Failure> {
-        let split: GGUFSplit = if single_file {
-            GGUFSplit::open_paths(std::slice::from_ref(path), GGUFLimits::default())?
-        } else {
-            GGUFSplit::open(path)?
-        };
+        let split: GGUFSplit = if single_file { GGUFSplit::open_paths(std::slice::from_ref(path), GGUFLimits::default())? } else { GGUFSplit::open(path)? };
         let written = Cli::write_info(&split, tensors, &mut std::io::stdout().lock());
         match written {
             // (Whoever read it has seen enough.)
@@ -637,21 +618,10 @@ impl Cli {
         let count: usize = split.tensors().count();
         if tensors {
             for t in split.tensors() {
-                writeln!(
-                    out,
-                    "{:48} {:8} {:?}",
-                    Console::name(&t.info.name),
-                    t.info.element_type.name(),
-                    t.info.dimensions
-                )?;
+                writeln!(out, "{:48} {:8} {:?}", Console::name(&t.info.name), t.info.element_type.name(), t.info.dimensions)?;
             }
         }
-        writeln!(
-            out,
-            "{} file(s), {count} tensors, {:.2} GiB",
-            split.files().len(),
-            split.tensor_bytes() as f64 / (1u64 << 30) as f64
-        )?;
+        writeln!(out, "{} file(s), {count} tensors, {:.2} GiB", split.files().len(), split.tensor_bytes() as f64 / (1u64 << 30) as f64)?;
         Ok(())
     }
 
@@ -679,33 +649,18 @@ impl Cli {
         tokens
     }
 
-    fn request(
-        engine: &Engine,
-        prompt: Vec<u32>,
-        chat: &ChatArgs,
-        sampler: SamplerConfig,
-    ) -> Result<GenerationRequest, Failure> {
+    fn request(engine: &Engine, prompt: Vec<u32>, chat: &ChatArgs, sampler: SamplerConfig) -> Result<GenerationRequest, Failure> {
         let room: usize = engine.context_length().saturating_sub(prompt.len());
         if room == 0 {
-            return Err(Failure(format!(
-                "the prompt has {} tokens; the context is {}",
-                prompt.len(),
-                engine.context_length()
-            )));
+            return Err(Failure(format!("the prompt has {} tokens; the context is {}", prompt.len(), engine.context_length())));
         }
-        let request: GenerationRequest =
-            GenerationRequest::new(prompt, chat.max_tokens.unwrap_or(room).min(room), sampler);
+        let request: GenerationRequest = GenerationRequest::new(prompt, chat.max_tokens.unwrap_or(room).min(room), sampler);
         request.validate().map_err(Failure)?;
         Ok(request)
     }
 
     /// Generate the assistant's next message, printing it as it streams.
-    fn answer(
-        engine: &Engine,
-        conversation: &Conversation,
-        chat: &ChatArgs,
-        sampler: &SamplerConfig,
-    ) -> Result<Message, Failure> {
+    fn answer(engine: &Engine, conversation: &Conversation, chat: &ChatArgs, sampler: &SamplerConfig) -> Result<Message, Failure> {
         let (prompt, mut parser): (Vec<u32>, Box<dyn OutputParser>) = engine.chat_prompt(conversation, "call_")?;
         let request: GenerationRequest = Cli::request(engine, prompt, chat, sampler.clone())?;
         let mut reply: Message = Message::text(Role::Assistant, "");
@@ -733,9 +688,8 @@ impl Cli {
             }
             open
         };
-        let result: GenerationResult = engine.generate(&request, &mut |text: &str| {
-            parser.push(text).into_iter().fold(true, |_, event| show(event, &mut content, &mut reply))
-        })?;
+        let result: GenerationResult =
+            engine.generate(&request, &mut |text: &str| parser.push(text).into_iter().fold(true, |_, event| show(event, &mut content, &mut reply)))?;
         for event in parser.finish() {
             show(event, &mut content, &mut reply);
         }
@@ -794,8 +748,7 @@ mod tests {
         }
         // In pieces as in one.
         let sequence: &str = "x\u{1b}]52;c;aGk=\u{7}y";
-        let pieces: String =
-            sequence.chars().map(|c| Console::visible(&c.to_string(), Console::LAYOUT).into_owned()).collect();
+        let pieces: String = sequence.chars().map(|c| Console::visible(&c.to_string(), Console::LAYOUT).into_owned()).collect();
         assert_eq!(pieces, Console::visible(sequence, Console::LAYOUT));
     }
 }

@@ -22,8 +22,7 @@ struct Fixture;
 impl Fixture {
     const HIDDEN: u64 = 64;
     const FFN: u64 = 96;
-    const SPECIALS: [(&'static str, i32); 5] =
-        [("<|endoftext|>", 3), ("<|im_start|>", 3), ("<|im_end|>", 3), ("<think>", 4), ("</think>", 4)];
+    const SPECIALS: [(&'static str, i32); 5] = [("<|endoftext|>", 3), ("<|im_start|>", 3), ("<|im_end|>", 3), ("<think>", 4), ("</think>", 4)];
     const TEMPLATE: &'static str = "{%- for m in messages %}<|im_start|>{{ m.role }}\n{{ m.content }}<|im_end|>\n{%- endfor %}\
 {%- if add_generation_prompt %}<|im_start|>assistant\n{%- endif %}";
 
@@ -139,19 +138,12 @@ impl Fixture {
         let mut options: ServerOptions = ServerOptions::new("fixture");
         options.api_keys = api_keys;
         options.sampler = SamplerConfig { seed: Some(1), ..SamplerConfig::default() };
-        let handle: ServerHandle =
-            APIServer::new(Fixture::engine(), options).unwrap().serve(&[Port::TCP(0)]).await.unwrap();
+        let handle: ServerHandle = APIServer::new(Fixture::engine(), options).unwrap().serve(&[Port::TCP(0)]).await.unwrap();
         let address: SocketAddr = handle.address().unwrap();
         (handle, format!("http://127.0.0.1:{}", address.port()))
     }
 
-    async fn call(
-        base: &str,
-        method: &str,
-        path: &str,
-        body: Option<Value>,
-        headers: &[(&str, &str)],
-    ) -> (u16, String) {
+    async fn call(base: &str, method: &str, path: &str, body: Option<Value>, headers: &[(&str, &str)]) -> (u16, String) {
         let client: Client = Client::default();
         let url: String = format!("{base}{path}");
         let mut request = match method {
@@ -168,13 +160,7 @@ impl Fixture {
 
     /// Hand `server` a request as a connection would, and read its whole
     /// answer: status, fields and body.
-    async fn ask(
-        server: &APIServer,
-        method: Method,
-        path: &str,
-        headers: &[(&str, &str)],
-        body: Option<Value>,
-    ) -> (u16, Headers, String) {
+    async fn ask(server: &APIServer, method: Method, path: &str, headers: &[(&str, &str)], body: Option<Value>) -> (u16, Headers, String) {
         let mut request: Request = Request::new(method, path);
         for (name, value) in headers {
             request = request.with_header(name.to_string(), value.to_string());
@@ -222,15 +208,12 @@ async fn native_api() {
     let (_, body) = Fixture::call(&base, "POST", "/api/v1/tokenize", Some(json!({"text": "a<|im_end|>"})), &[]).await;
     let plain: Value = serde_json::from_str(&body).unwrap();
     assert!(!plain["tokens"].as_array().unwrap().contains(&json!(258)));
-    let (_, body) =
-        Fixture::call(&base, "POST", "/api/v1/tokenize", Some(json!({"text": "a<|im_end|>", "specials": true})), &[])
-            .await;
+    let (_, body) = Fixture::call(&base, "POST", "/api/v1/tokenize", Some(json!({"text": "a<|im_end|>", "specials": true})), &[]).await;
     let special: Value = serde_json::from_str(&body).unwrap();
     assert_eq!(special["tokens"], json!([97, 258]));
     let (_, body) = Fixture::call(&base, "POST", "/api/v1/detokenize", Some(special.clone()), &[]).await;
     assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["text"], "a<|im_end|>");
-    let (status, body) =
-        Fixture::call(&base, "POST", "/api/v1/generate", Some(json!({"prompt": "hello", "max_tokens": 4})), &[]).await;
+    let (status, body) = Fixture::call(&base, "POST", "/api/v1/generate", Some(json!({"prompt": "hello", "max_tokens": 4})), &[]).await;
     let generated: Value = serde_json::from_str(&body).unwrap();
     assert_eq!(status, 200);
     assert!(generated["usage"]["completion_tokens"].as_u64().unwrap() <= 4);
@@ -268,10 +251,7 @@ async fn openai_api() {
     assert_eq!(completion["choices"][0]["message"]["role"], "assistant");
     assert!(["stop", "length"].contains(&completion["choices"][0]["finish_reason"].as_str().unwrap()));
     let usage: &Value = &completion["usage"];
-    assert_eq!(
-        usage["total_tokens"].as_u64().unwrap(),
-        usage["prompt_tokens"].as_u64().unwrap() + usage["completion_tokens"].as_u64().unwrap()
-    );
+    assert_eq!(usage["total_tokens"].as_u64().unwrap(), usage["prompt_tokens"].as_u64().unwrap() + usage["completion_tokens"].as_u64().unwrap());
     let mut streaming: Value = request.clone();
     streaming["stream"] = json!(true);
     streaming["stream_options"] = json!({"include_usage": true});
@@ -290,14 +270,12 @@ async fn openai_api() {
     assert!(usage_chunk["usage"]["completion_tokens"].is_u64());
     let finish: &Value = &chunks[chunks.len() - 2];
     assert!(finish["choices"][0]["finish_reason"].is_string());
-    let (status, body) =
-        Fixture::call(&base, "POST", "/v1/completions", Some(json!({"model": "fixture", "prompt": "x"})), &[]).await;
+    let (status, body) = Fixture::call(&base, "POST", "/v1/completions", Some(json!({"model": "fixture", "prompt": "x"})), &[]).await;
     let text: Value = serde_json::from_str(&body).unwrap();
     assert_eq!(status, 200);
     assert_eq!(text["object"], "text_completion");
     assert!(text["usage"]["completion_tokens"].as_u64().unwrap() <= 16);
-    let (status, body) =
-        Fixture::call(&base, "POST", "/v1/chat/completions", Some(json!({"model": "fixture"})), &[]).await;
+    let (status, body) = Fixture::call(&base, "POST", "/v1/chat/completions", Some(json!({"model": "fixture"})), &[]).await;
     let error: Value = serde_json::from_str(&body).unwrap();
     assert_eq!(status, 400);
     assert_eq!(error["error"]["type"], "invalid_request_error");
@@ -376,8 +354,7 @@ async fn anthropic_api() {
         }
     }
     assert_eq!(open, None);
-    let (status, body) =
-        Fixture::call(&base, "POST", "/v1/messages/count_tokens", Some(request.clone()), &version).await;
+    let (status, body) = Fixture::call(&base, "POST", "/v1/messages/count_tokens", Some(request.clone()), &version).await;
     assert_eq!(status, 200);
     assert!(serde_json::from_str::<Value>(&body).unwrap()["input_tokens"].as_u64().unwrap() > 0);
     let mut missing: Value = request.clone();
@@ -553,10 +530,7 @@ fn a_cancelled_request_generates_nothing() {
     assert_eq!(result.finish_reason, ertlm::FinishReason::Cancelled);
     assert_eq!(result.usage.completion_tokens, 0);
     // A later request still works, and emit returning false cancels.
-    let request = ertlm::GenerationRequest {
-        ignore_end: true,
-        ..ertlm::GenerationRequest::new(vec![97; 4], 64, SamplerConfig::greedy())
-    };
+    let request = ertlm::GenerationRequest { ignore_end: true, ..ertlm::GenerationRequest::new(vec![97; 4], 64, SamplerConfig::greedy()) };
     let mut calls: usize = 0;
     let result = engine
         .generate(&request, &mut |_| {
@@ -678,27 +652,10 @@ fn options_that_cannot_be_served_are_refused() {
     for host in ["*", "llm.example", "LLM.example.", "llm.example:8080", "192.168.1.5", "[::1]", "[::1]:8080"] {
         assert!(with(&|o| o.allowed_hosts = vec![host.into()]).is_ok(), "{host:?}");
     }
-    for origin in [
-        "",
-        " ",
-        "llm.example",
-        "http://",
-        "://llm.example",
-        "http://llm.example/",
-        "http://a/b",
-        "http://u@a",
-        "nu ll",
-    ] {
+    for origin in ["", " ", "llm.example", "http://", "://llm.example", "http://llm.example/", "http://a/b", "http://u@a", "nu ll"] {
         assert!(with(&|o| o.allowed_origins = vec![origin.into()]).is_err(), "{origin:?}");
     }
-    for origin in [
-        "*",
-        "null",
-        "http://llm.example",
-        "https://llm.example:8443",
-        "chrome-extension://abcdefgh",
-        "http://[::1]:3000",
-    ] {
+    for origin in ["*", "null", "http://llm.example", "https://llm.example:8443", "chrome-extension://abcdefgh", "http://[::1]:3000"] {
         assert!(with(&|o| o.allowed_origins = vec![origin.into()]).is_ok(), "{origin:?}");
     }
 }
@@ -730,44 +687,26 @@ async fn without_api_keys_a_request_for_a_name_a_page_could_point_here_is_refuse
     let server: APIServer = APIServer::new(Fixture::engine(), ServerOptions::new("fixture")).unwrap();
     // No name stands between a request by address and this server, and
     // `localhost` is this machine wherever it is asked.
-    for host in [
-        "127.0.0.1:8080",
-        "127.0.0.1",
-        "[::1]:8080",
-        "192.168.1.5:11434",
-        "localhost:8080",
-        "LocalHost",
-        "localhost.",
-        "api.localhost:8080",
-    ] {
+    for host in ["127.0.0.1:8080", "127.0.0.1", "[::1]:8080", "192.168.1.5:11434", "localhost:8080", "LocalHost", "localhost.", "api.localhost:8080"] {
         let (status, _, _) = Fixture::ask(&server, Method::GET, "/v1/models", &[("host", host)], None).await;
         assert_eq!(status, 200, "{host}");
     }
     // A request without the field is not a browser's.
     let (status, _, _) = Fixture::ask(&server, Method::GET, "/v1/models", &[], None).await;
     assert_eq!(status, 200);
-    for host in [
-        "attacker.example",
-        "attacker.example:8080",
-        "localhost.attacker.example",
-        "127.0.0.1.attacker.example:8080",
-        "notlocalhost",
-        "",
-    ] {
+    for host in ["attacker.example", "attacker.example:8080", "localhost.attacker.example", "127.0.0.1.attacker.example:8080", "notlocalhost", ""] {
         for (method, path) in [(Method::GET, "/v1/models"), (Method::GET, "/api/v1/model")] {
             let (status, _, body) = Fixture::ask(&server, method, path, &[("host", host)], None).await;
             assert_eq!(status, 403, "{host} {path}: {body}");
         }
         // Before anything is done for it.
         let request: Value = json!({"model": "fixture", "prompt": "x", "max_tokens": 1});
-        let (status, _, body) =
-            Fixture::ask(&server, Method::POST, "/v1/completions", &[("host", host)], Some(request)).await;
+        let (status, _, body) = Fixture::ask(&server, Method::POST, "/v1/completions", &[("host", host)], Some(request)).await;
         assert_eq!(status, 403, "{host}: {body}");
         assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["error"]["type"], "permission_error");
     }
     // Whether the server is up is no secret, and is asked by programs.
-    let (status, _, _) =
-        Fixture::ask(&server, Method::GET, "/api/v1/health", &[("host", "attacker.example")], None).await;
+    let (status, _, _) = Fixture::ask(&server, Method::GET, "/api/v1/health", &[("host", "attacker.example")], None).await;
     assert_eq!(status, 200);
     // A name the options allow, however written; or any.
     let mut options: ServerOptions = ServerOptions::new("fixture");
@@ -804,8 +743,7 @@ async fn without_api_keys_a_request_from_another_origin_is_refused() {
         ("127.0.0.1:8080", "", 403),
     ] {
         let headers: [(&str, &str); 2] = [("host", host), ("origin", origin)];
-        let (answered, _, body) =
-            Fixture::ask(&server, Method::POST, "/api/v1/tokenize", &headers, Some(request.clone())).await;
+        let (answered, _, body) = Fixture::ask(&server, Method::POST, "/api/v1/tokenize", &headers, Some(request.clone())).await;
         assert_eq!(answered, status, "{origin} to {host}: {body}");
         if status == 403 {
             assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["error"]["kind"], "forbidden");
@@ -814,16 +752,11 @@ async fn without_api_keys_a_request_from_another_origin_is_refused() {
     let mut options: ServerOptions = ServerOptions::new("fixture");
     options.allowed_origins = vec!["http://127.0.0.1:3000".into(), "chrome-extension://abcdefgh".into()];
     let listed: APIServer = APIServer::new(Fixture::engine(), options).unwrap();
-    for (origin, status) in [
-        ("http://127.0.0.1:3000", 200),
-        ("chrome-extension://abcdefgh", 200),
-        ("http://127.0.0.1:3001", 403),
-        ("chrome-extension://other", 403),
-        ("null", 403),
-    ] {
+    for (origin, status) in
+        [("http://127.0.0.1:3000", 200), ("chrome-extension://abcdefgh", 200), ("http://127.0.0.1:3001", 403), ("chrome-extension://other", 403), ("null", 403)]
+    {
         let headers: [(&str, &str); 2] = [("host", "127.0.0.1:8080"), ("origin", origin)];
-        let (answered, _, _) =
-            Fixture::ask(&listed, Method::POST, "/api/v1/tokenize", &headers, Some(request.clone())).await;
+        let (answered, _, _) = Fixture::ask(&listed, Method::POST, "/api/v1/tokenize", &headers, Some(request.clone())).await;
         assert_eq!(answered, status, "{origin}");
     }
     let mut options: ServerOptions = ServerOptions::new("fixture");
@@ -831,8 +764,7 @@ async fn without_api_keys_a_request_from_another_origin_is_refused() {
     let open: APIServer = APIServer::new(Fixture::engine(), options).unwrap();
     for origin in ["http://attacker.example", "null"] {
         let headers: [(&str, &str); 2] = [("host", "127.0.0.1:8080"), ("origin", origin)];
-        let (status, _, _) =
-            Fixture::ask(&open, Method::POST, "/api/v1/tokenize", &headers, Some(request.clone())).await;
+        let (status, _, _) = Fixture::ask(&open, Method::POST, "/api/v1/tokenize", &headers, Some(request.clone())).await;
         assert_eq!(status, 200, "{origin}");
     }
 }
@@ -918,8 +850,7 @@ async fn a_place_is_taken_before_a_body_is_read() {
 
     let mut options: ServerOptions = ServerOptions::new("fixture");
     options.max_pending = 1;
-    let handle: ServerHandle =
-        APIServer::new(Fixture::engine(), options).unwrap().serve(&[Port::TCP(0)]).await.unwrap();
+    let handle: ServerHandle = APIServer::new(Fixture::engine(), options).unwrap().serve(&[Port::TCP(0)]).await.unwrap();
     let port: u16 = handle.address().unwrap().port();
     let base: String = format!("http://127.0.0.1:{port}");
     // (A body the server does not read in with the request's head.)
@@ -960,11 +891,7 @@ async fn a_place_is_taken_before_a_body_is_read() {
         let mut answer: Vec<u8> = Vec::new();
         tokio::time::timeout(Duration::from_secs(30), slow.read_to_end(&mut answer)).await.unwrap().unwrap();
         let expected: String = format!("HTTP/1.1 {answered}");
-        assert!(
-            answer.starts_with(expected.as_bytes()),
-            "{path}: {}",
-            String::from_utf8_lossy(&answer[..answer.len().min(64)])
-        );
+        assert!(answer.starts_with(expected.as_bytes()), "{path}: {}", String::from_utf8_lossy(&answer[..answer.len().min(64)]));
         let deadline: Instant = Instant::now() + Duration::from_secs(30);
         loop {
             let (status, _) = Fixture::call(&base, "POST", path, Some(small.clone()), &[]).await;
@@ -1035,8 +962,7 @@ async fn a_model_is_found_by_its_id_as_a_path_segment_writes_it() {
     // RFC 3986 section 2.1: an octet outside the unreserved set is written
     // `%` and two hexadecimal digits, of either case (section 2.4: a `/` that
     // is data must be).
-    for path in ["/v1/models/my%20model%2F%CE%B2", "/v1/models/my%20model%2f%ce%b2", "/v1/models/%6dy%20model%2F%CE%B2"]
-    {
+    for path in ["/v1/models/my%20model%2F%CE%B2", "/v1/models/my%20model%2f%ce%b2", "/v1/models/%6dy%20model%2F%CE%B2"] {
         let (status, _, body) = Fixture::ask(&server, Method::GET, path, &[], None).await;
         assert_eq!(status, 200, "{path}: {body}");
         assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["id"], "my model/β");
@@ -1083,15 +1009,13 @@ async fn a_waiting_stream_sends_comments_between_its_events() {
         // stream": a blank line ends an event, and a line that starts with a
         // colon is ignored. A comment is therefore a block of its own
         // between events, and takes nothing from them.
-        let frames: Vec<&str> =
-            body.strip_suffix("\n\n").unwrap_or_else(|| panic!("{path}: ends in a blank line")).split("\n\n").collect();
+        let frames: Vec<&str> = body.strip_suffix("\n\n").unwrap_or_else(|| panic!("{path}: ends in a blank line")).split("\n\n").collect();
         let comments: usize = frames.iter().filter(|frame| frame.starts_with(':')).count();
         for frame in &frames {
             if frame.starts_with(':') {
                 assert!(frame.lines().all(|line| line.starts_with(':')), "{path}: {frame}");
             } else {
-                let data: String =
-                    frame.lines().filter_map(|line| line.strip_prefix("data: ")).collect::<Vec<&str>>().join("\n");
+                let data: String = frame.lines().filter_map(|line| line.strip_prefix("data: ")).collect::<Vec<&str>>().join("\n");
                 assert!(frame.lines().all(|line| line.starts_with("data: ") || line.starts_with("event: ")), "{frame}");
                 assert!(data == "[DONE]" || serde_json::from_str::<Value>(&data).is_ok(), "{path}: {frame}");
             }
@@ -1122,11 +1046,7 @@ async fn a_long_answer_is_its_json_after_white_space() {
     for (path, request, headers) in [
         ("/api/v1/generate", json!({"prompt": "a".repeat(400), "max_tokens": 8}), &[][..]),
         ("/v1/completions", json!({"model": "fixture", "prompt": "b".repeat(400), "max_tokens": 8}), &[][..]),
-        (
-            "/v1/chat/completions",
-            json!({"model": "fixture", "messages": [{"role": "user", "content": "c".repeat(400)}], "max_tokens": 8}),
-            &[][..],
-        ),
+        ("/v1/chat/completions", json!({"model": "fixture", "messages": [{"role": "user", "content": "c".repeat(400)}], "max_tokens": 8}), &[][..]),
         (
             "/v1/messages",
             json!({"model": "fixture", "messages": [{"role": "user", "content": "d".repeat(400)}], "max_tokens": 8}),
@@ -1148,8 +1068,7 @@ async fn a_long_answer_is_its_json_after_white_space() {
         assert_eq!(status, 200);
         assert!(!body.starts_with(' '));
         let direct: Value = serde_json::from_str(&body).unwrap();
-        for field in ["content", "choices", "usage", "finish_reason", "stop_reason", "object", "type", "role", "model"]
-        {
+        for field in ["content", "choices", "usage", "finish_reason", "stop_reason", "object", "type", "role", "model"] {
             let (mut a, mut b): (Value, Value) = (answer[field].clone(), direct[field].clone());
             for usage in [&mut a, &mut b] {
                 // (How long it took is not part of what was answered.)
@@ -1171,10 +1090,7 @@ async fn dropping_the_body_of_a_pending_answer_cancels_generation() {
 
     let engine: Arc<Engine> = Fixture::engine();
     let prepared: Prepared = Prepared {
-        request: ertlm::GenerationRequest {
-            ignore_end: true,
-            ..ertlm::GenerationRequest::new(vec![97; 4], 400, SamplerConfig::greedy())
-        },
+        request: ertlm::GenerationRequest { ignore_end: true, ..ertlm::GenerationRequest::new(vec![97; 4], 400, SamplerConfig::greedy()) },
         parser: Box::new(ertlm_chat::PlainParser),
         single_call: false,
     };
@@ -1182,8 +1098,7 @@ async fn dropping_the_body_of_a_pending_answer_cancels_generation() {
     let admission: Admission = Admission::acquire(&count, 1).unwrap();
     let cancel = Arc::clone(&prepared.request.cancel);
     let heartbeat: Option<Duration> = Some(Duration::from_nanos(1));
-    let response =
-        Runner::respond(&engine, prepared, admission, &Generations::new(), heartbeat, |_, _| json!({})).await;
+    let response = Runner::respond(&engine, prepared, admission, &Generations::new(), heartbeat, |_, _| json!({})).await;
     let Ok(response) = response else { panic!("a generation that runs is answered") };
     // Still generating: the answer is a body to wait for, and the client
     // that stops waiting for it stops the generation.
@@ -1220,18 +1135,8 @@ async fn a_closing_server_answers_that_it_is_instead_of_part_of_an_answer() {
     for (path, request, headers, kind) in [
         ("/api/v1/generate", json!({"prompt": "hello", "max_tokens": 4}), &[][..], "/error/kind"),
         ("/v1/completions", json!({"model": "fixture", "prompt": "hello", "max_tokens": 4}), &[][..], "/error/type"),
-        (
-            "/v1/chat/completions",
-            json!({"model": "fixture", "messages": messages, "max_tokens": 4}),
-            &[][..],
-            "/error/type",
-        ),
-        (
-            "/v1/messages",
-            json!({"model": "fixture", "messages": messages, "max_tokens": 4}),
-            &anthropic[..],
-            "/error/type",
-        ),
+        ("/v1/chat/completions", json!({"model": "fixture", "messages": messages, "max_tokens": 4}), &[][..], "/error/type"),
+        ("/v1/messages", json!({"model": "fixture", "messages": messages, "max_tokens": 4}), &anthropic[..], "/error/type"),
     ] {
         let (status, _, body) = Fixture::ask(&server, Method::POST, path, headers, Some(request.clone())).await;
         assert_eq!(status, 503, "{path}: {body}");
@@ -1246,11 +1151,7 @@ async fn a_closing_server_answers_that_it_is_instead_of_part_of_an_answer() {
         let events: Vec<(Option<String>, String)> = Fixture::events(&body);
         let last: Value = serde_json::from_str(&events.last().expect("an event").1).unwrap();
         assert!(last.get("error").is_some(), "{path}: {body}");
-        assert!(
-            !events
-                .iter()
-                .any(|(name, data)| { data == "[DONE]" || matches!(name.as_deref(), Some("done" | "message_stop")) })
-        );
+        assert!(!events.iter().any(|(name, data)| { data == "[DONE]" || matches!(name.as_deref(), Some("done" | "message_stop")) }));
     }
 }
 
@@ -1278,9 +1179,7 @@ fn json_in_the_arguments_of_tool_calls_counts_against_the_request() {
     };
     let sampler: SamplerConfig = SamplerConfig::default();
     let limit: usize = 1000;
-    let taken = |arguments: &[String]| -> bool {
-        OpenAI::chat_request(request(arguments).as_object().unwrap(), &sampler, limit).is_ok()
-    };
+    let taken = |arguments: &[String]| -> bool { OpenAI::chat_request(request(arguments).as_object().unwrap(), &sampler, limit).is_ok() };
     let values = |arguments: &[String]| -> usize { arguments.iter().map(|a| Params::values(a.as_bytes())).sum() };
     // One call at the bound and one past it; several calls together.
     let (most, more): (Vec<String>, Vec<String>) = (vec![nested(498)], vec![nested(499)]);
@@ -1308,8 +1207,7 @@ async fn a_body_that_does_not_arrive_in_time_is_answered_408_and_gives_its_place
     let mut options: ServerOptions = ServerOptions::new("fixture");
     options.max_pending = 1;
     options.body_timeout = 0.5;
-    let handle: ServerHandle =
-        APIServer::new(Fixture::engine(), options).unwrap().serve(&[Port::TCP(0)]).await.unwrap();
+    let handle: ServerHandle = APIServer::new(Fixture::engine(), options).unwrap().serve(&[Port::TCP(0)]).await.unwrap();
     let port: u16 = handle.address().unwrap().port();
     let base: String = format!("http://127.0.0.1:{port}");
     for (path, length) in [
@@ -1364,8 +1262,7 @@ async fn a_refusal_reaches_a_client_that_is_still_sending_its_request() {
 
     let mut options: ServerOptions = ServerOptions::new("fixture");
     options.api_keys = vec!["secret".into()];
-    let handle: ServerHandle =
-        APIServer::new(Fixture::engine(), options).unwrap().serve(&[Port::TCP(0)]).await.unwrap();
+    let handle: ServerHandle = APIServer::new(Fixture::engine(), options).unwrap().serve(&[Port::TCP(0)]).await.unwrap();
     let port: u16 = handle.address().unwrap().port();
     let body: Vec<u8> = vec![b'a'; 400_000];
     // Refused on its head alone: no key, no such path, the wrong method.
@@ -1388,21 +1285,14 @@ async fn a_refusal_reaches_a_client_that_is_still_sending_its_request() {
         );
         client.write_all(head.as_bytes()).await.unwrap();
         for piece in body.chunks(20_000) {
-            client
-                .write_all(piece)
-                .await
-                .unwrap_or_else(|e| panic!("{path}: the connection was closed on the request: {e}"));
+            client.write_all(piece).await.unwrap_or_else(|e| panic!("{path}: the connection was closed on the request: {e}"));
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         let mut answer: Vec<u8> = Vec::new();
         let read = tokio::time::timeout(Duration::from_secs(30), client.read_to_end(&mut answer)).await.unwrap();
         read.unwrap_or_else(|e| panic!("{path}: the answer was lost: {e}"));
         let expected: String = format!("HTTP/1.1 {status} ");
-        assert!(
-            answer.starts_with(expected.as_bytes()),
-            "{path}: {}",
-            String::from_utf8_lossy(&answer[..answer.len().min(80)])
-        );
+        assert!(answer.starts_with(expected.as_bytes()), "{path}: {}", String::from_utf8_lossy(&answer[..answer.len().min(80)]));
     }
     // A client that asks before it sends (RFC 9110 section 10.1.1) is
     // answered at once, and not asked for a body that would be let go.
@@ -1429,8 +1319,7 @@ async fn head_is_answered_as_get_without_content_and_http_1_0_with_a_whole_answe
 
     let mut options: ServerOptions = ServerOptions::new("fixture");
     options.heartbeat = ServerOptions::MIN_HEARTBEAT;
-    let handle: ServerHandle =
-        APIServer::new(Fixture::engine(), options).unwrap().serve(&[Port::TCP(0)]).await.unwrap();
+    let handle: ServerHandle = APIServer::new(Fixture::engine(), options).unwrap().serve(&[Port::TCP(0)]).await.unwrap();
     let port: u16 = handle.address().unwrap().port();
     let exchange = |request: String| async move {
         let mut client = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
@@ -1448,25 +1337,19 @@ async fn head_is_answered_as_get_without_content_and_http_1_0_with_a_whole_answe
         let (got_head, got_body) = exchange(get).await;
         assert!(got_head.starts_with("http/1.1 200 "), "{path}: {got_head}");
         assert!(!got_body.is_empty(), "{path}");
-        let (head, body) =
-            exchange(format!("HEAD {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n")).await;
+        let (head, body) = exchange(format!("HEAD {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n")).await;
         assert!(head.starts_with("http/1.1 200 "), "{path}: {head}");
         assert_eq!(body, "", "{path}");
-        let field = |head: &str, name: &str| -> Option<String> {
-            head.lines().find_map(|line| line.strip_prefix(name).map(str::to_string))
-        };
+        let field = |head: &str, name: &str| -> Option<String> { head.lines().find_map(|line| line.strip_prefix(name).map(str::to_string)) };
         assert_eq!(field(&head, "content-type:"), field(&got_head, "content-type:"), "{path}");
         if let Some(length) = field(&head, "content-length:") {
             assert_eq!(length.trim(), got_body.len().to_string(), "{path}");
         }
     }
-    let (head, _) =
-        exchange(format!("HEAD /api/v1/generate HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"))
-            .await;
+    let (head, _) = exchange(format!("HEAD /api/v1/generate HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n")).await;
     assert!(head.starts_with("http/1.1 405 "), "{head}");
     assert!(head.lines().any(|line| line.starts_with("allow:") && line.contains("post")), "{head}");
-    let (head, _) =
-        exchange(format!("DELETE /v1/models HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n")).await;
+    let (head, _) = exchange(format!("DELETE /v1/models HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n")).await;
     assert!(head.starts_with("http/1.1 405 "), "{head}");
     let allow: &str = head.lines().find(|line| line.starts_with("allow:")).expect("a 405 carries Allow");
     assert!(allow.contains("get") && allow.contains("head"), "{allow}");
@@ -1547,16 +1430,9 @@ async fn a_stream_ends_with_its_last_event_or_with_an_error() {
         }
     }
     let engine: Arc<Engine> = Fixture::engine();
-    for (fault, end) in [
-        (Fault::None, "[token][held][finish]"),
-        (Fault::ClosingAtTheEnd, "[token][held][finish]"),
-        (Fault::Panic, "[start][error]"),
-    ] {
+    for (fault, end) in [(Fault::None, "[token][held][finish]"), (Fault::ClosingAtTheEnd, "[token][held][finish]"), (Fault::Panic, "[start][error]")] {
         let prepared: Prepared = Prepared {
-            request: ertlm::GenerationRequest {
-                ignore_end: true,
-                ..ertlm::GenerationRequest::new(vec![97; 4], 6, SamplerConfig::greedy())
-            },
+            request: ertlm::GenerationRequest { ignore_end: true, ..ertlm::GenerationRequest::new(vec![97; 4], 6, SamplerConfig::greedy()) },
             parser: Box::new(Late),
             single_call: false,
         };
@@ -1576,9 +1452,7 @@ async fn an_answer_keeps_its_place_until_it_is_sent() {
     let mut options: ServerOptions = ServerOptions::new("fixture");
     options.max_pending = 1;
     let server: APIServer = APIServer::new(Fixture::engine(), options).unwrap();
-    for (path, body) in
-        [("/api/v1/tokenize", json!({"text": "hello"})), ("/api/v1/detokenize", json!({"tokens": [104, 105]}))]
-    {
+    for (path, body) in [("/api/v1/tokenize", json!({"text": "hello"})), ("/api/v1/detokenize", json!({"tokens": [104, 105]}))] {
         // An answer that is ready and not yet read (a client that asks
         // and does not read holds an answer in the server's memory) ...
         let request: Request = Request::new(Method::POST, path).with_body(body.to_string());
@@ -1601,8 +1475,7 @@ async fn without_api_keys_every_host_and_origin_field_must_be_one_that_is_answer
     let ask = |fields: Vec<(&'static str, Vec<u8>)>| {
         let server: &APIServer = &server;
         async move {
-            let mut request: Request =
-                Request::new(Method::POST, "/api/v1/tokenize").with_body(json!({"text": "a"}).to_string());
+            let mut request: Request = Request::new(Method::POST, "/api/v1/tokenize").with_body(json!({"text": "a"}).to_string());
             for (name, value) in fields {
                 request = request.with_header(name, value);
             }
@@ -1632,8 +1505,7 @@ async fn over_a_connection_the_host_and_origin_a_client_sends_are_those_checked(
 
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    let handle: ServerHandle =
-        APIServer::new(Fixture::engine(), ServerOptions::new("fixture")).unwrap().serve(&[Port::TCP(0)]).await.unwrap();
+    let handle: ServerHandle = APIServer::new(Fixture::engine(), ServerOptions::new("fixture")).unwrap().serve(&[Port::TCP(0)]).await.unwrap();
     let port: u16 = handle.address().unwrap().port();
     let status = |fields: String| async move {
         let mut client = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
@@ -1655,9 +1527,7 @@ async fn over_a_connection_the_host_and_origin_a_client_sends_are_those_checked(
     // The name of an absolute request target is the request's host
     // (RFC 9112 section 3.2.2), whatever its Host field says.
     let mut client = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
-    let request: String = format!(
-        "GET http://attacker.example:{port}/v1/models HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
-    );
+    let request: String = format!("GET http://attacker.example:{port}/v1/models HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
     client.write_all(request.as_bytes()).await.unwrap();
     let mut answer: Vec<u8> = Vec::new();
     tokio::time::timeout(Duration::from_secs(30), client.read_to_end(&mut answer)).await.unwrap().unwrap();
@@ -1672,15 +1542,13 @@ async fn count_and_tokenize_accept_text_beyond_the_generation_limit() {
     let n = engine.context_length();
     let server = APIServer::new(engine, ServerOptions::new("fixture")).unwrap();
     let text = "8".repeat(n + 17);
-    let (status, _, body) =
-        Fixture::ask(&server, Method::POST, "/api/v1/tokenize", &[], Some(json!({"text":text}))).await;
+    let (status, _, body) = Fixture::ask(&server, Method::POST, "/api/v1/tokenize", &[], Some(json!({"text":text}))).await;
     assert_eq!(status, 200, "{body}");
     assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["tokens"].as_array().unwrap().len(), n + 17);
 
     let chat = json!({"model":"fixture","max_tokens":1,"messages":[{"role":"user","content":text}]});
     let headers = [("anthropic-version", "2023-06-01")];
-    let (status, _, body) =
-        Fixture::ask(&server, Method::POST, "/v1/messages/count_tokens", &headers, Some(chat.clone())).await;
+    let (status, _, body) = Fixture::ask(&server, Method::POST, "/v1/messages/count_tokens", &headers, Some(chat.clone())).await;
     assert_eq!(status, 200, "{body}");
     assert!(serde_json::from_str::<Value>(&body).unwrap()["input_tokens"].as_u64().unwrap() > n as u64);
 
@@ -1743,12 +1611,7 @@ async fn every_answer_tells_its_timings() {
     let anthropic = [("anthropic-version", "2023-06-01")];
     let messages = json!([{"role": "user", "content": "How long does this take, and how fast is it?"}]);
     let mut totals = (0, 0, 0);
-    for (path, headers) in [
-        ("/api/v1/chat", &[][..]),
-        ("/v1/chat/completions", &[]),
-        ("/v1/messages", &anthropic),
-        ("/v1/completions", &[]),
-    ] {
+    for (path, headers) in [("/api/v1/chat", &[][..]), ("/v1/chat/completions", &[]), ("/v1/messages", &anthropic), ("/v1/completions", &[])] {
         for stream in [false, true] {
             let mut body = json!({"model": "fixture", "messages": messages, "max_tokens": 6, "stream": stream});
             if path == "/v1/completions" {
@@ -1767,8 +1630,7 @@ async fn every_answer_tells_its_timings() {
             };
             let timed: Vec<&Value> = parts.iter().filter_map(|part| part.get("timings")).collect();
             assert_eq!(timed.len(), 1, "{path}, stream {stream}: {text}");
-            let usage =
-                parts.iter().rev().filter_map(|part| part.get("usage")).find(|usage| usage.is_object()).unwrap();
+            let usage = parts.iter().rev().filter_map(|part| part.get("usage")).find(|usage| usage.is_object()).unwrap();
             let count = |key: &str| usage[key].as_u64().unwrap();
             let (prompt, cached, generated) = match path {
                 "/api/v1/chat" => (count("prompt_tokens"), count("cached_tokens"), count("completion_tokens")),
@@ -1796,10 +1658,7 @@ async fn every_answer_tells_its_timings() {
     let state: Value = serde_json::from_str(&body).unwrap();
     assert_eq!(status, 200);
     assert_eq!(state["requests"], json!({"completed": 8, "cancelled": 0, "failed": 0}));
-    assert_eq!(
-        [&state["prompt_tokens"], &state["cached_tokens"], &state["generated_tokens"]],
-        [&json!(totals.0), &json!(totals.1), &json!(totals.2)]
-    );
+    assert_eq!([&state["prompt_tokens"], &state["cached_tokens"], &state["generated_tokens"]], [&json!(totals.0), &json!(totals.1), &json!(totals.2)]);
     assert_eq!(state["cache_hit_rate"], json!(totals.1 as f64 / totals.0 as f64));
     assert_eq!(state["max_pending"], json!(ServerOptions::DEFAULT_MAX_PENDING));
 }
@@ -1838,8 +1697,7 @@ async fn clients_with_different_keys_do_not_share_prompts() {
         async move {
             let body = json!({"messages": [{"role": "user", "content": "A secret of some length to be kept."}],
                 "max_tokens": 1});
-            let (status, _, text) =
-                Fixture::ask(server, Method::POST, "/v1/chat/completions", &[(field, value)], Some(body)).await;
+            let (status, _, text) = Fixture::ask(server, Method::POST, "/v1/chat/completions", &[(field, value)], Some(body)).await;
             assert_eq!(status, 200, "{text}");
             let answer: Value = serde_json::from_str(&text).unwrap();
             answer["usage"]["prompt_tokens_details"]["cached_tokens"].as_u64().unwrap()
@@ -1922,18 +1780,13 @@ async fn over_a_connection_a_body_that_is_too_large_gets_its_answer() {
         String::from_utf8_lossy(&answer).into_owned()
     };
     let text = json!({"text": "a".repeat(400_000)}).to_string();
-    let head = |length: &str| {
-        format!("POST /api/v1/tokenize HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n{length}\r\n\r\n")
-    };
+    let head = |length: &str| format!("POST /api/v1/tokenize HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n{length}\r\n\r\n");
     let mut chunked = Vec::new();
     for piece in text.as_bytes().chunks(5000) {
         chunked.extend(format!("{:x}\r\n", piece.len()).bytes().chain(piece.iter().copied()).chain(*b"\r\n"));
     }
     chunked.extend(b"0\r\n\r\n");
-    for (length, body) in [
-        (format!("Content-Length: {}", text.len()), text.clone().into_bytes()),
-        ("Transfer-Encoding: chunked".to_string(), chunked),
-    ] {
+    for (length, body) in [(format!("Content-Length: {}", text.len()), text.clone().into_bytes()), ("Transfer-Encoding: chunked".to_string(), chunked)] {
         let answer = exchange(head(&length), body).await;
         assert!(answer.starts_with("HTTP/1.1 413 "), "{length}: {answer}");
         assert!(answer.contains(r#""kind":"too_large""#), "{length}: {answer}");
@@ -1978,8 +1831,7 @@ async fn an_answer_ends_after_its_first_call_if_asked_to() {
         let prepared = Prepared { request, parser: Box::new(Calls(0)), single_call };
         let admission = Admission::acquire(&Arc::new(AtomicUsize::new(0)), 1).unwrap();
         let render = |outcome: &ertlm_server::runner::Outcome, result: &ertlm::GenerationResult| json!({"calls": outcome.tool_calls.len(), "content": outcome.content, "reason": result.finish_reason});
-        let mut response =
-            Runner::respond(&engine, prepared, admission, &Generations::new(), None, render).await.unwrap();
+        let mut response = Runner::respond(&engine, prepared, admission, &Generations::new(), None, render).await.unwrap();
         let answer: Value = serde_json::from_str(&response.text().await.unwrap()).unwrap();
         assert_eq!(answer["reason"], reason, "{answer}");
         assert!(answer["calls"].as_u64().unwrap() <= calls, "{answer}");
@@ -2026,10 +1878,7 @@ async fn answer_after_a_pause(write_timeout: f64, pause: std::time::Duration) ->
     let handle: ServerHandle = server.serve(&[Port::TCP(0)]).await.unwrap();
     let port: u16 = handle.address().unwrap().port();
     let body: String = json!({"prompt": "hello", "max_tokens": 480, "stream": true, "temperature": 0}).to_string();
-    let head: String = format!(
-        "POST /v1/completions HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n",
-        body.len()
-    );
+    let head: String = format!("POST /v1/completions HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n", body.len());
     let mut client = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
     client.write_all(format!("{head}{body}").as_bytes()).await.unwrap();
     tokio::time::sleep(pause).await;
@@ -2054,11 +1903,7 @@ async fn a_client_that_takes_nothing_for_too_long_is_let_go() {
 
     let ended = |answer: &str| answer.contains("data: [DONE]") && answer.ends_with("\r\n0\r\n\r\n");
     let pause: Duration = Duration::from_secs(2);
-    let (cut, whole, unlimited) = tokio::join!(
-        answer_after_a_pause(0.5, pause),
-        answer_after_a_pause(60.0, pause),
-        answer_after_a_pause(0.0, pause)
-    );
+    let (cut, whole, unlimited) = tokio::join!(answer_after_a_pause(0.5, pause), answer_after_a_pause(60.0, pause), answer_after_a_pause(0.0, pause));
     // RFC 9112 section 7.1: a chunked body without its last chunk is incomplete.
     assert!(!ended(&cut) && !cut.ends_with("\r\n0\r\n\r\n"));
     assert!(ended(&whole) && ended(&unlimited));
@@ -2071,9 +1916,7 @@ fn consecutive_messages_of_one_role_are_one_turn() {
 
     // The Messages API: "consecutive user or assistant turns in your request will be combined into a
     // single turn".
-    let turns = |messages: Value| -> Vec<Message> {
-        Anthropic::count_request(json!({"messages": messages}).as_object().unwrap()).unwrap().messages
-    };
+    let turns = |messages: Value| -> Vec<Message> { Anthropic::count_request(json!({"messages": messages}).as_object().unwrap()).unwrap().messages };
     let result = |id: &str| json!({"type": "tool_result", "tool_use_id": id, "content": id});
     let read = turns(json!([
         {"role": "user", "content": "one"},
@@ -2085,10 +1928,7 @@ fn consecutive_messages_of_one_role_are_one_turn() {
         {"role": "user", "content": [result("b"), {"type": "text", "text": "four"}]},
         {"role": "user", "content": "five"},
     ]));
-    assert_eq!(
-        read.iter().map(|m| m.role).collect::<Vec<Role>>(),
-        [Role::User, Role::Assistant, Role::Tool, Role::Tool, Role::User]
-    );
+    assert_eq!(read.iter().map(|m| m.role).collect::<Vec<Role>>(), [Role::User, Role::Assistant, Role::Tool, Role::Tool, Role::User]);
     // Texts of two messages are not run together into one word.
     assert_eq!(read[0].joined_text().split_whitespace().collect::<Vec<&str>>(), ["one", "two"]);
     assert_eq!((read[1].joined_text().as_str(), read[1].reasoning.as_deref()), ("three", Some("hm")));

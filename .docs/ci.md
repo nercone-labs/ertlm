@@ -45,7 +45,7 @@ copied as on a card.
 `test-rust-features` (Linux x86_64) builds and tests without any GPU interface and
 with Vulkan alone.
 
-Job `codeql`: CodeQL for Rust, with `ERTLM_KERNEL_DEVICES` empty, so that no kernels are compiled with the
+Job `codeql`: CodeQL for the workflows and for Rust, with `ERTLM_KERNEL_DEVICES` empty, so that no kernels are compiled with the
 program. CodeQL runs `cargo check` and reads what build scripts write. With the
 65 MB of Rust of the kernels the runner stopped, without a message, as it does when its memory (16 GB) runs out: `cargo check`
 alone takes 6.8 GB with them, and 0.9 without (on an M5). Nothing is lost: CodeQL reports on the files of the repository only,

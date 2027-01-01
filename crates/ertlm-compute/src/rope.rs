@@ -36,8 +36,7 @@ impl Rope {
     /// `base^(-2i / dimensions)`.
     pub fn new(dimensions: usize, base: f64) -> Rope {
         assert!(dimensions.is_multiple_of(2));
-        let inverse_frequencies: Vec<f32> =
-            (0..dimensions / 2).map(|i| base.powf(-2.0 * i as f64 / dimensions as f64) as f32).collect();
+        let inverse_frequencies: Vec<f32> = (0..dimensions / 2).map(|i| base.powf(-2.0 * i as f64 / dimensions as f64) as f32).collect();
         Rope { dimensions, base, offset: 0, interleaved: false, inverse_frequencies, magnitude: 1.0 }
     }
 
@@ -52,9 +51,7 @@ impl Rope {
     /// `ext_factor`.
     pub fn with_yarn(mut self, y: Yarn) -> Rope {
         let n: f64 = self.dimensions as f64;
-        let dimension = |beta: f64| -> f64 {
-            n * (y.original_context as f64 / (beta * 2.0 * std::f64::consts::PI)).ln() / (2.0 * self.base.ln())
-        };
+        let dimension = |beta: f64| -> f64 { n * (y.original_context as f64 / (beta * 2.0 * std::f64::consts::PI)).ln() / (2.0 * self.base.ln()) };
         let low: f64 = dimension(y.beta_fast).floor().max(0.0);
         let high: f64 = dimension(y.beta_slow).ceil().min(n - 1.0);
         let scale: f64 = 1.0 / y.factor;
@@ -80,11 +77,7 @@ impl Rope {
 
     /// The two values of pair `i`, relative to the head.
     pub fn pair(&self, i: usize) -> (usize, usize) {
-        if self.interleaved {
-            (self.offset + 2 * i, self.offset + 2 * i + 1)
-        } else {
-            (self.offset + i, self.offset + i + self.dimensions / 2)
-        }
+        if self.interleaved { (self.offset + 2 * i, self.offset + 2 * i + 1) } else { (self.offset + i, self.offset + i + self.dimensions / 2) }
     }
 
     /// Rotate one head (`head.len() >= offset + dimensions`) for `position`.

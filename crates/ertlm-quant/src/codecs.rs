@@ -85,11 +85,7 @@ impl Scalars {
         }
         let exponent: i32 = ((x >> 3) & 0xF) as i32;
         let mantissa: i32 = (x & 0x7) as i32;
-        let raw: f32 = if exponent == 0 {
-            mantissa as f32 * 2f32.powi(-9)
-        } else {
-            (1.0 + mantissa as f32 / 8.0) * 2f32.powi(exponent - 7)
-        };
+        let raw: f32 = if exponent == 0 { mantissa as f32 * 2f32.powi(-9) } else { (1.0 + mantissa as f32 / 8.0) * 2f32.powi(exponent - 7) };
         raw * 0.5
     }
 
@@ -97,11 +93,7 @@ impl Scalars {
     /// `get_scale_min_k4`).
     #[inline(always)]
     pub fn scale_min_k4(j: usize, q: &[u8]) -> (u8, u8) {
-        if j < 4 {
-            (q[j] & 63, q[j + 4] & 63)
-        } else {
-            ((q[j + 4] & 0xF) | ((q[j - 4] >> 6) << 4), (q[j + 4] >> 4) | ((q[j] >> 6) << 4))
-        }
+        if j < 4 { (q[j] & 63, q[j + 4] & 63) } else { ((q[j + 4] & 0xF) | ((q[j - 4] >> 6) << 4), (q[j + 4] >> 4) | ((q[j] >> 6) << 4)) }
     }
 
     /// Round to nearest, ties to even, as ggml's `nearest_int`.
@@ -156,10 +148,7 @@ impl GGMLType {
             Self::Q4_K | Self::Q5_K | Self::Q6_K | Self::Q8_0 => {
                 #[cfg(target_arch = "x86_64")]
                 // (Each by itself: a virtual CPU may have one without another.)
-                if is_x86_feature_detected!("avx2")
-                    && is_x86_feature_detected!("fma")
-                    && is_x86_feature_detected!("f16c")
-                {
+                if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") && is_x86_feature_detected!("f16c") {
                     // SAFETY: AVX2, F16C and FMA were checked above.
                     unsafe { self.decode_packed_avx2(src, dst) };
                     return Ok(());
@@ -405,11 +394,7 @@ impl GGMLType {
         // so fusing the subtraction introduces no change in rounding.
         #[inline(always)]
         fn decode(q: u8, d: f32, min: f32) -> f32 {
-            if cfg!(all(target_arch = "aarch64", target_feature = "neon")) {
-                (q as f32).mul_add(d, -min)
-            } else {
-                d * q as f32 - min
-            }
+            if cfg!(all(target_arch = "aarch64", target_feature = "neon")) { (q as f32).mul_add(d, -min) } else { d * q as f32 - min }
         }
 
         for (block, out) in src.as_chunks::<BYTES>().0.iter().zip(dst.as_chunks_mut::<256>().0) {
@@ -455,12 +440,7 @@ impl GGMLType {
                         let bits = high[j];
                         let a = low[j];
                         let b = low[j + 32];
-                        let codes = [
-                            (a & 15) | ((bits & 3) << 4),
-                            (b & 15) | ((bits & 12) << 2),
-                            (a >> 4) | (bits & 48),
-                            (b >> 4) | ((bits >> 2) & 48),
-                        ];
+                        let codes = [(a & 15) | ((bits & 3) << 4), (b & 15) | ((bits & 12) << 2), (a >> 4) | (bits & 48), (b >> 4) | ((bits >> 2) & 48)];
                         for g in 0..4 {
                             result[j + 32 * g] = scales[g] * (codes[g] as i32 - 32) as f32;
                         }
@@ -520,8 +500,7 @@ impl GGMLType {
         let qh: &[u8] = &b[66..74];
         let scales: &[u8] = &b[74..82];
         for ib32 in 0..8 {
-            let db: [f32; 2] =
-                [d * (0.5 + (scales[ib32] & 0xF) as f32) * 0.25, d * (0.5 + (scales[ib32] >> 4) as f32) * 0.25];
+            let db: [f32; 2] = [d * (0.5 + (scales[ib32] & 0xF) as f32) * 0.25, d * (0.5 + (scales[ib32] >> 4) as f32) * 0.25];
             for l in 0..4 {
                 let index: usize = qs[ib32 * 4 + l] as usize | (((qh[ib32] as usize) << (8 - 2 * l)) & 0x300);
                 let grid: u64 = Tables::IQ2S_GRID[index];
@@ -560,10 +539,7 @@ impl GGMLType {
         let scales: &[u8] = &b[106..110];
         let mut o: usize = 0;
         for ib32 in (0..8).step_by(2) {
-            let db: [f32; 2] = [
-                d * (1 + 2 * (scales[ib32 / 2] & 0xF) as i32) as f32,
-                d * (1 + 2 * (scales[ib32 / 2] >> 4) as i32) as f32,
-            ];
+            let db: [f32; 2] = [d * (1 + 2 * (scales[ib32 / 2] & 0xF) as i32) as f32, d * (1 + 2 * (scales[ib32 / 2] >> 4) as i32) as f32];
             for (half, scale) in db.iter().enumerate() {
                 let ib: usize = ib32 + half;
                 let h: usize = qh[ib] as usize;
@@ -624,8 +600,7 @@ impl GGMLType {
                 q[3] as usize | (((h[1] as usize) << 4) & 0x700),
             ];
             let delta = |bit: bool| -> f32 { if bit { -Self::IQ1_DELTA } else { Self::IQ1_DELTA } };
-            let deltas: [f32; 4] =
-                [delta(h[0] & 0x08 != 0), delta(h[0] & 0x80 != 0), delta(h[1] & 0x08 != 0), delta(h[1] & 0x80 != 0)];
+            let deltas: [f32; 4] = [delta(h[0] & 0x08 != 0), delta(h[0] & 0x80 != 0), delta(h[1] & 0x08 != 0), delta(h[1] & 0x80 != 0)];
             for l in 0..4 {
                 let dl: f32 = if l < 2 { dl1 } else { dl2 };
                 let grid: u64 = Tables::IQ1S_GRID[index[l]];

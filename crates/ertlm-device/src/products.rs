@@ -51,9 +51,7 @@ impl ProductPlan {
         if info.kind == DeviceKind::CPU {
             // A workgroup is one subgroup, which needs no barriers. (Halves
             // would only be converted.)
-            let whole = |shape: &&TileShape| {
-                shape.a == Scalar::F32 && shape.b == Scalar::F32 && shape.inner.is_multiple_of(Run::LENGTH as u32)
-            };
+            let whole = |shape: &&TileShape| shape.a == Scalar::F32 && shape.b == Scalar::F32 && shape.inner.is_multiple_of(Run::LENGTH as u32);
             let share = Share::Values(lanes);
             return match tiles.iter().find(whole).copied() {
                 Some(tile) => ProductPlan {
@@ -188,9 +186,7 @@ impl ProductPlan {
         match tokens {
             ..17 => ProductPlan { token_parts: 1, part_tokens: 16, ..self },
             17..=SLICE => ProductPlan { token_parts: 1, ..self },
-            _ if tokens > 2 * SLICE && tile.rows == 16 => {
-                ProductPlan { token_parts: 4, part_rows: 2 * ProductPlan::SLICE, ..self }
-            }
+            _ if tokens > 2 * SLICE && tile.rows == 16 => ProductPlan { token_parts: 4, part_rows: 2 * ProductPlan::SLICE, ..self },
             _ => self,
         }
     }
@@ -328,13 +324,7 @@ impl<const N: usize> FewProducts<N> {
     /// The input rows are those of `x` that start at `starts`: with
     /// [`Share::Words`] as [`CodedInputs`] lays them out. Nothing is read
     /// unless `needed`.
-    pub fn compute(
-        &self,
-        rows: &[Bytes],
-        x: View<f32>,
-        starts: [Expr<u32>; N],
-        needed: Expr<bool>,
-    ) -> Vec<Vector<Expr<f32>, N>> {
+    pub fn compute(&self, rows: &[Bytes], x: View<f32>, starts: [Expr<u32>; N], needed: Expr<bool>) -> Vec<Vector<Expr<f32>, N>> {
         let sums: Vec<_> = rows.iter().map(|_| Flow::variable(Vector::<f32, N>::splat(0.0).constant())).collect();
         let all = self.columns / Run::LENGTH as u32;
         let of_runs = |runs: KernelRange<u32>| {
@@ -395,8 +385,7 @@ fn code_inputs(x: &[f32], columns: u32, codes: &mut [i8], out: &mut [f32]) {
         let run = eight * 8 + i;
         let from = run * 32 + lane;
         let is_there = run < columns / 32;
-        let values: [Expr<f32>; 4] =
-            std::array::from_fn(|i| if is_there { x.at(row * columns + from + i as u32 * 8).get() } else { 0.0 });
+        let values: [Expr<f32>; 4] = std::array::from_fn(|i| if is_there { x.at(row * columns + from + i as u32 * 8).get() } else { 0.0 });
         let most = Subgroup::max(host!(values.iter().fold(0.0f32.constant(), |most, value| most.max(value.abs()))));
         // (`max` would hide a NaN.)
         let sum = host!(values[0] + values[1] + values[2] + values[3]);
@@ -443,9 +432,7 @@ fn few_tokens<const N: usize>(
     let products = FewProducts::<N>::new(format, shape.columns, share, lanes);
     let starts: [Expr<u32>; N] = std::array::from_fn(|t| host!(t as u32) * products.stride());
     // SAFETY: as above.
-    let totals = unsafe {
-        Language::unchecked(|| host!(products.compute(&rows, x, starts, Language::lt(first_row, shape.rows))))
-    };
+    let totals = unsafe { Language::unchecked(|| host!(products.compute(&rows, x, starts, Language::lt(first_row, shape.rows)))) };
     #[unroll]
     for (r, totals) in (0u32..).zip(totals) {
         if part == 0 && first_row + r < shape.rows {
@@ -501,14 +488,7 @@ fn short_rows(weights: u64, shape: ProductShape, x: &[f32], out: &mut [f32], #[c
 
 /// Row `row` of the matrix at `weights` times one packed input row, computed
 /// in `f32` throughout.
-fn exact_product<S: Float>(
-    format: BlockFormat,
-    weights: Expr<u64>,
-    shape: ProductShapeValue,
-    row: Expr<u32>,
-    input: View<S>,
-    start: Expr<u32>,
-) -> Expr<f32> {
+fn exact_product<S: Float>(format: BlockFormat, weights: Expr<u64>, shape: ProductShapeValue, row: Expr<u32>, input: View<S>, start: Expr<u32>) -> Expr<f32> {
     let sum = Flow::variable(0.0f32.constant());
     // SAFETY: called with rows below the shape's.
     let bytes = unsafe { Bytes::at(weights + row.cast::<u64>() * shape.row_bytes.cast::<u64>(), shape.grids) };
@@ -673,9 +653,7 @@ pub(crate) unsafe fn products_of_tile<S: Float, const M: usize>(
                             let (line, column) = host!(Tiled::place(plan.lanes, tile.columns, turn));
                             let token = token_slice + t * tile.rows + line;
                             let row = first_row + row_slice + r * tile.columns + column;
-                            let found: [Expr<f32>; M] = std::array::from_fn(|m| {
-                                results.at((slice * matrices + m as u32) * size + element).get()
-                            });
+                            let found: [Expr<f32>; M] = std::array::from_fn(|m| results.at((slice * matrices + m as u32) * size + element).get());
                             finish(token, row, found);
                         }
                     }
@@ -697,16 +675,12 @@ pub(crate) unsafe fn products_of_tile<S: Float, const M: usize>(
                 for turn in 0..(depth * plan.tokens()).div_ceil(plan.threads()) {
                     let item = me + turn * plan.threads();
                     let (token, column) = (item / depth, item % depth);
-                    staged[column * plan.tokens() + token] = if token < count {
-                        input[(first_token + token) * stride + first_column + column] as f32
-                    } else {
-                        0.0
-                    };
+                    staged[column * plan.tokens() + token] =
+                        if token < count { input[(first_token + token) * stride + first_column + column] as f32 } else { 0.0 };
                 }
                 Group::barrier();
                 for column in 0..depth {
-                    let tokens: Vec<Expr<f32>> =
-                        (0..micro).map(|t| staged.at(column * plan.tokens() + token_lane + t * side).get()).collect();
+                    let tokens: Vec<Expr<f32>> = (0..micro).map(|t| staged.at(column * plan.tokens() + token_lane + t * side).get()).collect();
                     #[unroll]
                     for (r, sums) in (0u32..).zip(sums.iter()) {
                         #[unroll]
@@ -848,16 +822,7 @@ fn many_tokens<S: Float>(
 /// `f16` it is divided by a power of two, so that no value overflows and the
 /// large ones keep their precision however large or small the row.
 #[kernel(workgroup = 128)]
-fn pack_inputs<S: Float>(
-    x: &[f32],
-    rows: &[u32],
-    columns: u32,
-    stride: u32,
-    tokens: u32,
-    values: &mut [S],
-    scales: &mut [f32],
-    #[constant] gathers: bool,
-) {
+fn pack_inputs<S: Float>(x: &[f32], rows: &[u32], columns: u32, stride: u32, tokens: u32, values: &mut [S], scales: &mut [f32], #[constant] gathers: bool) {
     let token = Group::id().x;
     let me = Local::index();
     let from = if gathers { rows[token] } else { token };
@@ -877,11 +842,7 @@ fn pack_inputs<S: Float>(
     let exponent = if Factor::is_half::<S>() { Factor::exponent(whole) } else { 0i32.constant() };
     let inverse = Factor::power(-exponent);
     for i in (me..stride).step_by(128) {
-        values[token * stride + i] = if token < tokens && i < columns {
-            (x[from * columns + i] * inverse).cast::<S>()
-        } else {
-            S::from_f64(0.0).constant()
-        };
+        values[token * stride + i] = if token < tokens && i < columns { (x[from * columns + i] * inverse).cast::<S>() } else { S::from_f64(0.0).constant() };
     }
     if me == 0 {
         scales[token] = Factor::power(exponent) / Factor::of::<S>();
@@ -910,13 +871,7 @@ fn unpack_blocks(weights: u64, grids: u64, out: &mut [f32], #[constant] format: 
 
 impl Device {
     /// Decode `blocks` blocks of `element_type` from `weights` into `out`.
-    pub fn dequantize(
-        &self,
-        element_type: GGMLType,
-        weights: &DeviceBuffer,
-        blocks: usize,
-        out: &mut DeviceBuffer,
-    ) -> Result<(), DeviceError> {
+    pub fn dequantize(&self, element_type: GGMLType, weights: &DeviceBuffer, blocks: usize, out: &mut DeviceBuffer) -> Result<(), DeviceError> {
         let format = BlockFormat::try_from(element_type)?;
         self.owns(weights, "dequantize input")?;
         if weights.bytes() < Size::product(&[blocks, format.bytes()], "dequantize input")? {
@@ -1069,9 +1024,7 @@ impl Device {
         let input = input.floats()?;
         let (tables, grids) = self.grids(format)?;
         // (The kernels compute a matrix's rows each by itself.)
-        let parts = products.iter().flat_map(|product| {
-            Device::portions(product.rows, plan.rows() as usize, &[columns, n]).map(move |rows| (product, rows))
-        });
+        let parts = products.iter().flat_map(|product| Device::portions(product.rows, plan.rows() as usize, &[columns, n]).map(move |rows| (product, rows)));
         for (product, rows) in parts {
             let shape = ProductShape {
                 rows: Size::index(rows.len(), "rows")?,
@@ -1117,13 +1070,7 @@ impl Device {
     }
 
     /// The first `rows` rows of `x`, as products with few tokens take them.
-    pub(crate) fn few_inputs<'a>(
-        &self,
-        x: &'a DeviceBuffer,
-        rows: usize,
-        columns: usize,
-        share: Share,
-    ) -> Result<FewInputs<'a>, DeviceError> {
+    pub(crate) fn few_inputs<'a>(&self, x: &'a DeviceBuffer, rows: usize, columns: usize, share: Share) -> Result<FewInputs<'a>, DeviceError> {
         if share != Share::Words {
             return Ok(FewInputs::Plain(x));
         }

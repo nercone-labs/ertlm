@@ -144,30 +144,12 @@ impl Model4 {
             put(&mut w, &n("attn_sinks.weight"), &[Shape::HEADS as u64], 1.0, r);
             put(&mut w, &n("attn_q_a.weight"), &[h64, Shape::Q_RANK as u64], lin(h), r);
             near_one(&mut w, &n("attn_q_a_norm.weight"), Shape::Q_RANK, r);
-            put(
-                &mut w,
-                &n("attn_q_b.weight"),
-                &[Shape::Q_RANK as u64, (Shape::HEADS * d) as u64],
-                lin(Shape::Q_RANK),
-                r,
-            );
+            put(&mut w, &n("attn_q_b.weight"), &[Shape::Q_RANK as u64, (Shape::HEADS * d) as u64], lin(Shape::Q_RANK), r);
             put(&mut w, &n("attn_kv.weight"), &[h64, d64], lin(h), r);
             near_one(&mut w, &n("attn_kv_a_norm.weight"), d, r);
             let group: u64 = (Shape::HEADS * d / Shape::GROUPS) as u64;
-            put(
-                &mut w,
-                &n("attn_output_a.weight"),
-                &[group, (Shape::OUT_RANK * Shape::GROUPS) as u64],
-                lin(group as usize),
-                r,
-            );
-            put(
-                &mut w,
-                &n("attn_output_b.weight"),
-                &[(Shape::GROUPS * Shape::OUT_RANK) as u64, h64],
-                lin(Shape::GROUPS * Shape::OUT_RANK),
-                r,
-            );
+            put(&mut w, &n("attn_output_a.weight"), &[group, (Shape::OUT_RANK * Shape::GROUPS) as u64], lin(group as usize), r);
+            put(&mut w, &n("attn_output_b.weight"), &[(Shape::GROUPS * Shape::OUT_RANK) as u64, h64], lin(Shape::GROUPS * Shape::OUT_RANK), r);
             for part in ["hc_attn", "hc_ffn"] {
                 put(&mut w, &n(&format!("{part}_fn.weight")), &[s64 * h64, mix], lin(s * h), r);
                 put(&mut w, &n(&format!("{part}_base.weight")), &[mix], 0.5, r);
@@ -196,13 +178,7 @@ impl Model4 {
                     .map(|k| (((k / Shape::USED) * 3 + (k % Shape::USED) * 5) % Shape::EXPERTS) as i32)
                     .flat_map(|e| e.to_le_bytes())
                     .collect();
-                w.tensor(
-                    &n("ffn_gate_tid2eid.weight"),
-                    &[Shape::USED as u64, Shape::VOCAB as u64],
-                    GGMLType::I32,
-                    table,
-                )
-                .unwrap();
+                w.tensor(&n("ffn_gate_tid2eid.weight"), &[Shape::USED as u64, Shape::VOCAB as u64], GGMLType::I32, table).unwrap();
             } else {
                 put(&mut w, &n("exp_probs_b.bias"), &[Shape::EXPERTS as u64], 0.3, r);
             }
@@ -290,10 +266,7 @@ fn logits_match_llama_cpp() {
             for (p, token) in TOKENS.iter().enumerate() {
                 let got: Vec<f32> = one.forward(&[*token]).unwrap();
                 let difference: f32 = max_difference(&got, &reference[p * v..(p + 1) * v]);
-                assert!(
-                    difference < 2e-3,
-                    "{name}, experts on the device at most {limit:?}, position {p}: logits differ by {difference}"
-                );
+                assert!(difference < 2e-3, "{name}, experts on the device at most {limit:?}, position {p}: logits differ by {difference}");
             }
             for split in [5, 64, TOKENS.len()] {
                 let mut chunked: Box<dyn Sequence> = Arc::clone(&model).new_sequence(TOKENS.len()).unwrap();
@@ -302,10 +275,7 @@ fn logits_match_llama_cpp() {
                     got = chunked.forward(chunk).unwrap();
                 }
                 let difference: f32 = max_difference(&got, &reference[(TOKENS.len() - 1) * v..]);
-                assert!(
-                    difference < 2e-3,
-                    "{name}, experts on the device at most {limit:?}, chunks of {split}: logits differ by {difference}"
-                );
+                assert!(difference < 2e-3, "{name}, experts on the device at most {limit:?}, chunks of {split}: logits differ by {difference}");
             }
         });
     }
@@ -371,11 +341,7 @@ fn a_changed_file_is_refused_or_runs() {
 #[test]
 fn a_model_with_weights_nothing_reads_is_refused() {
     // (Layer 0 routes by token: a bias for its choice changes nothing.)
-    ModelFile::takes_only(
-        &Model4::bytes(),
-        &["blk.0.exp_probs_b.bias"],
-        &["blk.0.attn_q_a.bias", "blk.2.nextn.eh_proj.weight", "x"],
-    );
+    ModelFile::takes_only(&Model4::bytes(), &["blk.0.exp_probs_b.bias"], &["blk.0.attn_q_a.bias", "blk.2.nextn.eh_proj.weight", "x"]);
 }
 
 #[test]

@@ -40,8 +40,8 @@ use std::sync::Arc;
 
 use ertlm_compute::operands::{HeadLayout, HeadNorm, HeadRope, KeyChoice};
 use ertlm_compute::{
-    AttentionShape, AttentionSource, Backend, Compression, Compressor, ExpertGate, ExpertMatrices, Experts, Gating,
-    KeyGroups, Matrix, PagedKV, PagedKeys, Rope, Routing, SharedExpert, Tensor, Weight, Yarn,
+    AttentionShape, AttentionSource, Backend, Compression, Compressor, ExpertGate, ExpertMatrices, Experts, Gating, KeyGroups, Matrix, PagedKV, PagedKeys,
+    Rope, Routing, SharedExpert, Tensor, Weight, Yarn,
 };
 use ertlm_gguf::GGUFValue;
 
@@ -241,8 +241,7 @@ impl DeepSeek4Config {
             Some(_) => w.per_layer_f32("swiglu_clamp_shexp", layers)?,
             None => swiglu_limit.clone(),
         };
-        let embedding: &ertlm_gguf::GGUFTensorInfo =
-            w.split().tensor("token_embd.weight").ok_or_else(|| invalid("missing token_embd.weight".into()))?.info;
+        let embedding: &ertlm_gguf::GGUFTensorInfo = w.split().tensor("token_embd.weight").ok_or_else(|| invalid("missing token_embd.weight".into()))?.info;
         let scale: f64 = w.finite("expert_weights_scale")?;
         let config: DeepSeek4Config = DeepSeek4Config {
             layers,
@@ -308,11 +307,7 @@ impl DeepSeek4Config {
         ];
         sizes.extend(self.expert_feed_forward.iter().map(|f| ("expert_feed_forward", *f)));
         if self.compress_ratios.iter().any(|r| *r != 0 && *r != 128) {
-            sizes.extend([
-                ("indexer_heads", self.indexer_heads),
-                ("indexer_dim", self.indexer_dim),
-                ("indexer_top_k", self.indexer_top_k),
-            ]);
+            sizes.extend([("indexer_heads", self.indexer_heads), ("indexer_dim", self.indexer_dim), ("indexer_top_k", self.indexer_top_k)]);
         }
         for (name, size) in sizes {
             if size == 0 || size > DeepSeek4Config::MAX_DIMENSION {
@@ -327,16 +322,9 @@ impl DeepSeek4Config {
         }
         let invalid = |m: String| Err(EngineError::Invalid(m));
         if self.experts_used > self.experts || self.hash_layers > self.layers {
-            return invalid(format!(
-                "{} of {} experts, {} hash layers",
-                self.experts_used, self.experts, self.hash_layers
-            ));
+            return invalid(format!("{} of {} experts, {} hash layers", self.experts_used, self.experts, self.hash_layers));
         }
-        if self.shared_experts > 64
-            || self.streams > 64
-            || self.sinkhorn_iterations > 1000
-            || self.streams * self.hidden > DeepSeek4Config::MAX_DIMENSION
-        {
+        if self.shared_experts > 64 || self.streams > 64 || self.sinkhorn_iterations > 1000 || self.streams * self.hidden > DeepSeek4Config::MAX_DIMENSION {
             return invalid(format!("{} shared experts, {} streams", self.shared_experts, self.streams));
         }
         if self.rope_dimensions == 0
@@ -346,8 +334,7 @@ impl DeepSeek4Config {
         {
             return invalid(format!("rope over {} values of heads of {}", self.rope_dimensions, self.head_dim));
         }
-        if !self.heads.is_multiple_of(self.output_groups) || self.heads * self.head_dim > DeepSeek4Config::MAX_DIMENSION
-        {
+        if !self.heads.is_multiple_of(self.output_groups) || self.heads * self.head_dim > DeepSeek4Config::MAX_DIMENSION {
             return invalid(format!("{} heads in {} output groups", self.heads, self.output_groups));
         }
         Ok(())
@@ -374,19 +361,14 @@ impl DeepSeek4Model {
         let c: DeepSeek4Config = DeepSeek4Config::from_weights(weights)?;
         let b: &Backend = &backend;
         // (The windows of recent positions fit in what caches leave free.)
-        let compressed: Vec<(usize, usize)> =
-            c.compress_ratios.iter().filter(|r| **r > 0).map(|r| (c.head_dim, *r)).collect();
-        let indexed: Vec<(usize, usize)> =
-            c.compress_ratios.iter().filter(|r| **r == 4).map(|r| (c.indexer_dim, *r)).collect();
+        let compressed: Vec<(usize, usize)> = c.compress_ratios.iter().filter(|r| **r > 0).map(|r| (c.head_dim, *r)).collect();
+        let indexed: Vec<(usize, usize)> = c.compress_ratios.iter().filter(|r| **r == 4).map(|r| (c.indexer_dim, *r)).collect();
         b.plan_kv_cache(&[], c.context_length)?;
         b.plan_row_cache(&compressed, c.context_length)?;
         b.plan_indexer_cache(&indexed, c.context_length)?;
-        let matrix = |name: &str, columns: usize, rows: usize| -> Result<Weight, EngineError> {
-            Ok(b.weight(&weights.matrix(name, columns, rows)?)?)
-        };
+        let matrix = |name: &str, columns: usize, rows: usize| -> Result<Weight, EngineError> { Ok(b.weight(&weights.matrix(name, columns, rows)?)?) };
         let host = |name: &str, shape: &[usize]| weights.vector(name, shape);
-        let vector =
-            |name: &str, shape: &[usize]| -> Result<Tensor, EngineError> { Ok(b.tensor(&host(name, shape)?)?) };
+        let vector = |name: &str, shape: &[usize]| -> Result<Tensor, EngineError> { Ok(b.tensor(&host(name, shape)?)?) };
         let (h, d, s) = (c.hidden, c.head_dim, c.streams);
         let hyper = |prefix: &str, head: bool| -> Result<HyperWeights, EngineError> {
             let mixes: usize = if head { s } else { (2 + s) * s };
@@ -452,13 +434,9 @@ impl DeepSeek4Model {
             };
             let hash: bool = i < c.hash_layers;
             let fixed: Option<Vec<usize>> = if hash {
-                let table: Vec<i64> =
-                    weights.integer_table(&name("ffn_gate_tid2eid.weight"), c.experts_used, c.vocabulary)?;
+                let table: Vec<i64> = weights.integer_table(&name("ffn_gate_tid2eid.weight"), c.experts_used, c.vocabulary)?;
                 if table.iter().any(|e| *e < 0 || *e as usize >= c.experts) {
-                    return Err(EngineError::Invalid(format!(
-                        "{}: an expert out of range",
-                        name("ffn_gate_tid2eid.weight")
-                    )));
+                    return Err(EngineError::Invalid(format!("{}: an expert out of range", name("ffn_gate_tid2eid.weight"))));
                 }
                 Some(table.into_iter().map(|e| e as usize).collect())
             } else {
@@ -492,12 +470,7 @@ impl DeepSeek4Model {
                 shared_width: shared,
             };
             experts.push(weights.experts(&format!("blk.{i}.ffn"), h, ff, c.experts)?);
-            layers.push(Layer {
-                attention_hyper: hyper(&name("hc_attn"), false)?,
-                attention,
-                ffn_hyper: hyper(&name("hc_ffn"), false)?,
-                ffn,
-            });
+            layers.push(Layer { attention_hyper: hyper(&name("hc_attn"), false)?, attention, ffn_hyper: hyper(&name("hc_ffn"), false)?, ffn });
         }
         let embedding: Matrix = weights.matrix("token_embd.weight", h, c.vocabulary)?;
         let output: Weight = matrix("output.weight", h, c.vocabulary)?;
@@ -515,17 +488,7 @@ impl DeepSeek4Model {
             vocabulary_size: c.vocabulary,
             tensor_bytes: weights.split().tensor_bytes(),
         };
-        Ok(DeepSeek4Model {
-            ones: b.tensor(&vec![1.0; s * h])?,
-            embedding,
-            layers,
-            head_hyper,
-            output_norm,
-            output,
-            info,
-            backend,
-            config: c,
-        })
+        Ok(DeepSeek4Model { ones: b.tensor(&vec![1.0; s * h])?, embedding, layers, head_hyper, output_norm, output, info, backend, config: c })
     }
 
     pub fn config(&self) -> &DeepSeek4Config {
@@ -551,14 +514,7 @@ impl DeepSeek4Model {
         Ok((x, Some((b.tensor(&post)?, b.tensor(&comb)?))))
     }
 
-    fn attention(
-        &self,
-        w: &AttentionWeights,
-        x: &Tensor,
-        n: usize,
-        start: usize,
-        cache: &mut LayerCache,
-    ) -> Result<Tensor, EngineError> {
+    fn attention(&self, w: &AttentionWeights, x: &Tensor, n: usize, start: usize, cache: &mut LayerCache) -> Result<Tensor, EngineError> {
         let c: &DeepSeek4Config = &self.config;
         let b: &Backend = &self.backend;
         let (d, heads) = (c.head_dim, c.heads);
@@ -599,8 +555,7 @@ impl DeepSeek4Model {
             _ => None,
         };
         let window = c.window;
-        let mut sources =
-            vec![AttentionSource { cache: &mut cache.window.rows, per_row: 1, window, selection: None, tails: false }];
+        let mut sources = vec![AttentionSource { cache: &mut cache.window.rows, per_row: 1, window, selection: None, tails: false }];
         if let Some((_, rows)) = &mut cache.compressed {
             let (window, selection) = (usize::MAX, chosen.as_ref());
             sources.push(AttentionSource { cache: rows, per_row: ratio, window, selection, tails: false });
@@ -660,13 +615,7 @@ impl DeepSeek4Model {
         Ok(LayerCache { window: cache.window.fork(), compressed, index })
     }
 
-    fn feed_forward(
-        &self,
-        w: &FeedForwardWeights,
-        x: &Tensor,
-        n: usize,
-        tokens: &[u32],
-    ) -> Result<Tensor, EngineError> {
+    fn feed_forward(&self, w: &FeedForwardWeights, x: &Tensor, n: usize, tokens: &[u32]) -> Result<Tensor, EngineError> {
         let c: &DeepSeek4Config = &self.config;
         let b: &Backend = &self.backend;
         let mut logits: Tensor = b.zeros(n * c.experts)?;
@@ -677,14 +626,8 @@ impl DeepSeek4Model {
         });
         let mut y: Tensor = b.zeros(n * c.hidden)?;
         let experts: &Experts = w.experts.as_ref().expect("experts are placed at load");
-        let shared: SharedExpert<'_> = SharedExpert {
-            gate: &w.shared_gate,
-            up: &w.shared_up,
-            down: &w.shared_down,
-            width: w.shared_width,
-            limit: w.shared_limit,
-            gate_logits: None,
-        };
+        let shared: SharedExpert<'_> =
+            SharedExpert { gate: &w.shared_gate, up: &w.shared_up, down: &w.shared_down, width: w.shared_width, limit: w.shared_limit, gate_logits: None };
         b.moe(x, n, &logits, fixed.as_deref(), experts, &w.routing, Some(shared), &mut y)?;
         Ok(y)
     }
@@ -697,14 +640,7 @@ impl Model for DeepSeek4Model {
 
     fn new_sequence(self: Arc<Self>, capacity: usize) -> Result<Box<dyn Sequence>, EngineError> {
         let caches: Vec<LayerCache> = self.layers.iter().map(|l| self.new_cache(l)).collect::<Result<_, _>>()?;
-        Ok(Box::new(DeepSeek4Sequence {
-            model: self,
-            caches,
-            length: 0,
-            capacity,
-            broken: false,
-            states_touched: false,
-        }))
+        Ok(Box::new(DeepSeek4Sequence { model: self, caches, length: 0, capacity, broken: false, states_touched: false }))
     }
 }
 

@@ -93,9 +93,7 @@ impl ExpertGate {
     /// The limit as the kernels take it, 0 for none; checked.
     pub(crate) fn limit(self) -> Result<f32, DeviceError> {
         match self {
-            ExpertGate::SwiGLU { limit: Some(limit) } if limit.is_nan() || limit <= 0.0 => {
-                Err(DeviceError::argument("swiglu: a limit must be positive"))
-            }
+            ExpertGate::SwiGLU { limit: Some(limit) } if limit.is_nan() || limit <= 0.0 => Err(DeviceError::argument("swiglu: a limit must be positive")),
             ExpertGate::SwiGLU { limit } => Ok(limit.unwrap_or(0.0)),
             ExpertGate::ClampedSquare => Ok(0.0),
         }
@@ -199,10 +197,7 @@ impl DeltaNetShape {
             || self.decay_min.is_some_and(|least| least.is_nan() || least > 0.0)
             || !self.value_heads.is_multiple_of(self.key_heads)
             || self.state_values().is_none_or(|values| values > DeltaNetShape::MAX_STATE_VALUES)
-            || self
-                .conv_kernel
-                .checked_mul(self.channels())
-                .is_none_or(|values| values > DeltaNetShape::MAX_STATE_VALUES)
+            || self.conv_kernel.checked_mul(self.channels()).is_none_or(|values| values > DeltaNetShape::MAX_STATE_VALUES)
         {
             return Err(DeviceError::Argument(format!(
                 "a Gated DeltaNet of {} key heads of {}, {} value heads of {} and {} convolution taps \

@@ -81,37 +81,26 @@ impl Synthetic {
                 matrix(&mut w, &n("ssm_out.weight"), inner, h);
                 w.tensor(&n("ssm_a"), &[hv], GGMLType::F32, f32s(vec![-1.0; hv as usize])).unwrap();
                 w.tensor(&n("ssm_dt.bias"), &[hv], GGMLType::F32, f32s(vec![0.0; hv as usize])).unwrap();
-                w.tensor(
-                    &n("ssm_conv1d.weight"),
-                    &[4, channels],
-                    GGMLType::F32,
-                    f32s(vec![0.25; 4 * channels as usize]),
-                )
-                .unwrap();
+                w.tensor(&n("ssm_conv1d.weight"), &[4, channels], GGMLType::F32, f32s(vec![0.25; 4 * channels as usize])).unwrap();
                 w.tensor(&n("ssm_norm.weight"), &[Synthetic::STATE], GGMLType::F32, ones(Synthetic::STATE)).unwrap();
             } else {
-                let (q, kv): (u64, u64) =
-                    (Synthetic::HEADS * Synthetic::HEAD_DIM, Synthetic::KV_HEADS * Synthetic::HEAD_DIM);
+                let (q, kv): (u64, u64) = (Synthetic::HEADS * Synthetic::HEAD_DIM, Synthetic::KV_HEADS * Synthetic::HEAD_DIM);
                 matrix(&mut w, &n("attn_q.weight"), h, 2 * q);
                 matrix(&mut w, &n("attn_k.weight"), h, kv);
                 matrix(&mut w, &n("attn_v.weight"), h, kv);
                 matrix(&mut w, &n("attn_output.weight"), q, h);
-                w.tensor(&n("attn_q_norm.weight"), &[Synthetic::HEAD_DIM], GGMLType::F32, ones(Synthetic::HEAD_DIM))
-                    .unwrap();
-                w.tensor(&n("attn_k_norm.weight"), &[Synthetic::HEAD_DIM], GGMLType::F32, ones(Synthetic::HEAD_DIM))
-                    .unwrap();
+                w.tensor(&n("attn_q_norm.weight"), &[Synthetic::HEAD_DIM], GGMLType::F32, ones(Synthetic::HEAD_DIM)).unwrap();
+                w.tensor(&n("attn_k_norm.weight"), &[Synthetic::HEAD_DIM], GGMLType::F32, ones(Synthetic::HEAD_DIM)).unwrap();
             }
         }
-        let path: PathBuf =
-            std::env::temp_dir().join(format!("ertlm-bench-{}-{}.gguf", std::process::id(), matrix_type.name()));
+        let path: PathBuf = std::env::temp_dir().join(format!("ertlm-bench-{}-{}.gguf", std::process::id(), matrix_type.name()));
         let mut file = std::io::BufWriter::new(std::fs::File::create(&path).unwrap());
         w.write_to(&mut file).unwrap();
         path
     }
 
     fn device() -> Backend {
-        let choice: DeviceChoice =
-            DeviceChoice::parse(&std::env::var("ERTLM_BENCH_DEVICE").unwrap_or_else(|_| "cpu".into())).unwrap();
+        let choice: DeviceChoice = DeviceChoice::parse(&std::env::var("ERTLM_BENCH_DEVICE").unwrap_or_else(|_| "cpu".into())).unwrap();
         Backend::open(choice, DeviceOptions::default()).unwrap()
     }
 }
@@ -128,8 +117,7 @@ fn main() {
         let path: PathBuf = Synthetic::write(matrix_type);
         let split: GGUFSplit = GGUFSplit::open_paths(std::slice::from_ref(&path), GGUFLimits::default()).unwrap();
         std::fs::remove_file(&path).unwrap();
-        let model: Arc<dyn Model> =
-            Architectures::load(&Weights::new(Arc::new(split)).unwrap(), Arc::clone(&device)).unwrap();
+        let model: Arc<dyn Model> = Architectures::load(&Weights::new(Arc::new(split)).unwrap(), Arc::clone(&device)).unwrap();
         bench.run(&format!("{name} prompt, 128 tokens ({})", device.name()), Work::Tokens(128), || {
             let mut sequence: Box<dyn Sequence> = Arc::clone(&model).new_sequence(4096).unwrap();
             sequence.forward(&tokens).unwrap()
